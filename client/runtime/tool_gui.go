@@ -391,6 +391,9 @@ func (m *toolManager) refreshGUI(ctx context.Context, agent string) {
 	m.diagnostic(agent, "gui", "probe", "local", fmt.Sprintf("elapsed_ms=%d", time.Since(started).Milliseconds()), err)
 	if err == nil {
 		m.recordGUI(agent, info)
+		if agent == "claude" && m.goos == "windows" && info.Path != "" {
+			_ = m.checkWorkspace(ctx, false, false)
+		}
 	}
 }
 
@@ -549,6 +552,7 @@ func (m *toolManager) launchGUI(agent, secret, origin string) error {
 	}
 	return startGUI(info, agent, env)
 }
+
 type darwinGUIPrepared struct {
 	AppPath string
 	AppName string
@@ -688,6 +692,7 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 	defer m.guiMu.Unlock() // Windows deployments and application replacement are serialized.
 	if info, e := inspectGUI(ctx, agent); e == nil && info.Path != "" && !update {
 		m.refreshGUI(ctx, agent)
+		m.repairWorkspaceAfterInstall(ctx, agent, progress)
 		return nil
 	}
 	if err := checkGUIDisk(agent, homeDir(), freeDiskBytes); err != nil {
@@ -707,6 +712,12 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 		return err
 	}
 	m.refreshGUI(ctx, agent)
-	return m.verifyGUIInstallState(agent, update, targetVersion)
+	if err := m.verifyGUIInstallState(agent, update, targetVersion); err != nil {
+		return err
+	}
+	if !update {
+		m.repairWorkspaceAfterInstall(ctx, agent, progress)
+	}
+	return nil
 }
 func (m *toolManager) managedCLIPath(agent string) string { return filepath.Join(m.root, "bin", agent) }

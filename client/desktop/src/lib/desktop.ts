@@ -14,6 +14,8 @@ export type Action =
   | "install-suite"
   | "update-tool"
   | "check-updates"
+  | "check-workspace"
+  | "enable-workspace"
   | "launch-gui"
   | "cancel-install"
   | "launch"
@@ -270,6 +272,7 @@ export interface DesktopState {
     inspected?: boolean;
     // False until the desktop-app check finished; the CLI may be known earlier.
     guiInspected?: boolean;
+    workspace?: { state: string; detail: string };
     note?: string;
     cliInstall?: {status: string; source?: string; phase?: string; message?: string; notice?: string; failure?: {code: string; nativeCode?: string; message: string; retryable?: boolean}};
     guiInstall?: {status: string; source?: string; phase?: string; message?: string; notice?: string; failure?: {code: string; nativeCode?: string; message: string; retryable?: boolean}};

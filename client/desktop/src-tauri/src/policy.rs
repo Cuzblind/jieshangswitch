@@ -17,6 +17,8 @@ pub enum Action {
     UpdateTool,
     CheckUpdates,
     LaunchGui,
+    CheckWorkspace,
+    EnableWorkspace,
     CancelInstall,
     Launch,
     Check,
@@ -71,6 +73,8 @@ impl Action {
             Self::InstallSuite => "install-suite",
             Self::UpdateTool => "update-tool",
             Self::CheckUpdates => "check-updates",
+            Self::CheckWorkspace => "check-workspace",
+            Self::EnableWorkspace => "enable-workspace",
             Self::LaunchGui => "launch-gui",
             Self::CancelInstall => "cancel-install",
             Self::Launch => "launch",
@@ -128,6 +132,8 @@ impl Action {
                 | Self::InstallSuite
                 | Self::UpdateTool
                 | Self::LaunchGui
+                | Self::CheckWorkspace
+                | Self::EnableWorkspace
                 | Self::Launch
                 | Self::Check
                 | Self::TestChat

@@ -38,6 +38,7 @@ type Env struct {
 	InstallDesktop     func(context.Context, string, string, func(string)) error
 	ToolSnapshot       func() []ToolStatus
 	InspectTools       func()
+	WorkspaceCheck     func(context.Context, bool, bool) error
 	CheckToolUpdates   func(context.Context) error
 	InstallDiagnostics func(agent string) string
 	SyncGUIModels      func(agent, origin, secret string, cat *DesktopCatalogPayload) error

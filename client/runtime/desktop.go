@@ -114,6 +114,7 @@ func DesktopEnv() (Env, error) {
 	e.InstallDesktop = tools.install
 	e.InstallCLI = func(agent string) error { return tools.installCLI(context.Background(), agent, false, func(string) {}) }
 	e.ToolSnapshot, e.InspectTools, e.CheckToolUpdates = tools.snapshot, tools.inspect, tools.checkUpdates
+	e.WorkspaceCheck = tools.checkWorkspace
 	e.InstallDiagnostics = tools.diagnostics
 	e.Launch, e.LaunchGUI = tools.launchCLI, tools.launchGUI
 	e.Edited = func() bool { return editedSinceWrite() || desktopGUIEdited() }
@@ -509,6 +510,11 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			return errors.New("没能打开助手，请再试一次或联系客服")
 		}
 		a.setView(View{Screen: "home", Agent: r.Agent, Notice: "已请求打开 " + agentName(r.Agent) + "，请在新窗口中继续。"})
+	case "check-workspace", "enable-workspace":
+		if r.Agent != "claude" || a.env.GOOS != "windows" || a.env.WorkspaceCheck == nil {
+			return errors.New("此操作仅适用于 Windows 上的 Claude 桌面版")
+		}
+		return a.env.WorkspaceCheck(context.Background(), r.Action == "enable-workspace", r.Action == "check-workspace")
 	case "launch-gui":
 		secret, ok := a.env.Configured(r.Agent, a.origin)
 		if !ok {

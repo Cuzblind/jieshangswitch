@@ -18,6 +18,7 @@ import (
 )
 
 type ToolStatus struct {
+	Workspace       *workspaceStatus `json:"workspace,omitempty"`
 	Agent           string           `json:"agent"`
 	CLIInstalled    bool             `json:"cliInstalled"`
 	GUIInstalled    bool             `json:"guiInstalled"`
@@ -41,6 +42,7 @@ type toolManager struct {
 	origin           string
 	download         *toolDownloader
 	mu               sync.Mutex
+	workspaceMu      sync.Mutex
 	nodeMu           sync.Mutex
 	configOnce       sync.Once
 	guiMu            sync.Mutex

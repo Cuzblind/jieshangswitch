@@ -59,6 +59,20 @@ beforeEach(() => {
 });
 
 describe("home layout", () => {
+  it("offers workspace repair on installed Windows Claude and keeps the CLI available", async () => {
+    const state = fixture({ os: "Windows 11", tools: [tool({ workspace: { state: "disabled", detail: "需要启用虚拟机平台" } }), tool({ agent: "codex" })] });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Claude Code" }));
+    await userEvent.click(await card.findByRole("button", { name: "启用工作区组件" }));
+    expect(api.action).toHaveBeenLastCalledWith("enable-workspace", "claude", false);
+    await userEvent.click(card.getByRole("button", { name: "检查工作区" }));
+    expect(api.action).toHaveBeenLastCalledWith("check-workspace", "claude", false);
+    expect(card.getByRole("button", { name: "打开命令行 · Claude Code" })).toBeEnabled();
+    expect(within(screen.getByRole("article", { name: "Codex" })).queryByText("检查工作区")).toBeNull();
+  });
+
   it("promotes desktop install as the primary action while keeping CLI usable", async () => {
     const missingGUI = fixture({ tools: [tool({ guiInstalled: false, guiVersion: undefined })] });
     api.state.mockResolvedValue(missingGUI);

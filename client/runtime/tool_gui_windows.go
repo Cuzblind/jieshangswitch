@@ -81,7 +81,11 @@ func elevatedAppxScript(msix, result, sid string) string {
 
 // elevatedAppxPayload encodes the script for powershell -EncodedCommand.
 func elevatedAppxPayload(msix, result, sid string) string {
-	units := utf16.Encode([]rune(elevatedAppxScript(msix, result, sid)))
+	return encodePowerShell(elevatedAppxScript(msix, result, sid))
+}
+
+func encodePowerShell(script string) string {
+	units := utf16.Encode([]rune(script))
 	raw := make([]byte, 0, len(units)*2)
 	for _, u := range units {
 		raw = append(raw, byte(u), byte(u>>8))

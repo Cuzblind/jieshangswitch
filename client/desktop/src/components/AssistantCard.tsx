@@ -323,6 +323,7 @@ export function AssistantCard({
   const retryDisabled = busy || unavailable || !!task?.busy;
   const checking = tool?.inspected === false;
   // The desktop-app check finishes seconds after the CLI one.
+  const windowsClaude = agent === "claude" && state?.os?.toLowerCase().startsWith("windows");
   const guiChecking = checking || tool?.guiInspected === false;
   const needsInstall = missingTool(tool) && !tool?.cliInstalled;
   const needsDesktop = !guiChecking && !!tool?.cliInstalled && tool.guiAvailable && !tool.guiInstalled;
@@ -443,7 +444,7 @@ export function AssistantCard({
                 ) : (
                   <span className={cn(typeClass("micro"), "inline-flex items-center gap-1 text-success")}>
                     <CheckCircle2 size={12} aria-hidden="true" />
-                    组件已就绪
+                    {windowsClaude ? "应用已安装" : "组件已就绪"}
                   </span>
                 )}
               </div>
@@ -484,6 +485,18 @@ export function AssistantCard({
                   <li>自动同步本档最新主力模型，无需手改配置文件</li>
                   <li>原有官方设置自动备份，随时可在「设置」一键恢复</li>
                 </ul>
+              </div>
+            )}
+
+            {windowsClaude && tool?.guiInstalled && !task?.busy && (
+              <div className="flex flex-col gap-2 rounded-lg bg-surface-2 px-3 py-2">
+                {tool.workspace && <p role="status" className={typeClass("caption")}>{tool.workspace.detail}</p>}
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="ghost" size="compact" disabled={off} onClick={() => act("check-workspace", agent)}>检查工作区</Button>
+                  {["disabled", "services"].includes(tool.workspace?.state ?? "") && (
+                    <Button variant="secondary" size="compact" disabled={off} onClick={() => act("enable-workspace", agent)}>启用工作区组件</Button>
+                  )}
+                </div>
               </div>
             )}
 
