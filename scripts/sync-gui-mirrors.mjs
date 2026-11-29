@@ -285,15 +285,15 @@ async function verifyLiveManifest(liveUrl, localPath) {
   let lastMismatch = "";
   let liveObj = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const sep = liveUrl.includes("?") ? "&" : "?";
-    const fetchUrl = `${liveUrl}${sep}_verify=${Date.now()}`;
-    const res = await fetch(fetchUrl, {
+    // Probe the installed client's exact URL. Cloudflare exact routes also match the query string.
+    const res = await fetch(liveUrl, {
+      redirect: "manual",
       headers: {
         "User-Agent": "JieshangAI-MirrorSync/1.0",
         "Cache-Control": "no-cache",
       },
     });
-    if (!res.ok) {
+    if (res.status !== 200) {
       lastMismatch = `GET ${liveUrl} failed: HTTP ${res.status}`;
     } else {
       const text = await res.text();
