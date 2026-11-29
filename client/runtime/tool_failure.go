@@ -114,7 +114,11 @@ func processFailure(stage, source, output string, err error) *InstallFailure {
 		case strings.Contains(lower, "eacces"), strings.Contains(lower, "eperm"):
 			code, message = "filesystem", "命令行安装目录被占用或拒绝访问，请查看安装诊断。"
 		case strings.Contains(lower, "enotfound"), strings.Contains(lower, "etimedout"), strings.Contains(lower, "econnreset"), strings.Contains(lower, "econnrefused"):
-			code, message = "network", "国内 npm 镜像连接失败，可恢复下载后重试。"
+			if source == "official" {
+				code, message = "network", "官方 npm 源连接失败，请检查网络后重试。"
+			} else {
+				code, message = "network", "国内 npm 镜像连接失败，可恢复下载后重试。"
+			}
 		case strings.Contains(lower, "certificate"), strings.Contains(lower, "unable_to_verify"):
 			code, message = "tls", "下载证书验证失败，请检查系统时间和网络证书。"
 		}
@@ -163,6 +167,7 @@ type ComponentStatus struct {
 	Source    string          `json:"source,omitempty"`
 	Phase     string          `json:"phase"`
 	Message   string          `json:"message"`
+	Notice    string          `json:"notice,omitempty"`
 	Failure   *InstallFailure `json:"failure,omitempty"`
 	UpdatedAt string          `json:"updatedAt"`
 }
@@ -178,15 +183,27 @@ func (m *toolManager) component(agent, kind, status, line string, failure *Insta
 	if old != nil && old.Status == "running" {
 		c.Source = old.Source
 		c.Phase = old.Phase
+		c.Notice = old.Notice
 	}
-	if kind == "cli" {
+	if kind == "cli" && c.Source == "" {
 		c.Source = "npmmirror"
 	}
 	switch {
 	case strings.Contains(line, "离线"):
 		c.Source = "offline"
+		c.Notice = ""
+	case strings.Contains(line, "加速镜像"), strings.Contains(line, "代理加速源"):
+		c.Source = "mirror"
+	case strings.Contains(line, "微软商店直连源"), strings.Contains(line, "微软直连源"):
+		c.Source = "rg-adguard"
 	case strings.Contains(line, "微软商店"):
 		c.Source = "msstore"
+	case strings.Contains(line, "国内镜像暂不可用"), strings.Contains(line, "切换官方"):
+		c.Source = "official"
+		c.Notice = line
+	case strings.Contains(line, "从国内镜像"):
+		c.Source = "npmmirror"
+		c.Notice = ""
 	case strings.Contains(line, "官方"):
 		c.Source = "official"
 	}

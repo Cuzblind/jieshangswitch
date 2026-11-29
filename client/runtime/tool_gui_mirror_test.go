@@ -15,29 +15,26 @@ import (
 	"testing"
 )
 
-func TestMirrorGUIReleaseURLsAndSubdomainPolicy(t *testing.T) {
+func TestThirdPartyAgentsMirrorRemovedAndPlatformKeysValid(t *testing.T) {
 	cases := []struct {
-		goos, arch, agent, wantURL, wantFmt string
+		goos, arch, agent, wantKey, wantFmt string
 	}{
-		{"darwin", "arm64", "claude", "https://claudeapp.agentsmirror.com/latest/mac", "dmg"},
-		{"darwin", "amd64", "claude", "https://claudeapp.agentsmirror.com/latest/mac", "dmg"},
-		{"windows", "amd64", "claude", "https://claudeapp.agentsmirror.com/latest/win-x64", "msix"},
-		{"windows", "arm64", "claude", "https://claudeapp.agentsmirror.com/latest/win-arm64", "msix"},
-		{"darwin", "arm64", "codex", "https://codexapp.agentsmirror.com/latest/mac-arm64", "dmg"},
-		{"darwin", "amd64", "codex", "https://codexapp.agentsmirror.com/latest/mac-intel", "dmg"},
-		{"windows", "amd64", "codex", "https://codexapp.agentsmirror.com/latest/win-x64", "msix"},
-		{"windows", "arm64", "codex", "https://codexapp.agentsmirror.com/latest/win-arm64", "msix"},
+		{"darwin", "arm64", "claude", "mac", "dmg"},
+		{"darwin", "amd64", "claude", "mac", "dmg"},
+		{"windows", "amd64", "claude", "win-x64", "msix"},
+		{"windows", "arm64", "claude", "win-arm64", "msix"},
+		{"darwin", "arm64", "codex", "mac-arm64", "dmg"},
+		{"darwin", "amd64", "codex", "mac-intel", "dmg"},
+		{"windows", "amd64", "codex", "win-x64", "msix"},
+		{"windows", "arm64", "codex", "win-arm64", "msix"},
 	}
 	for _, tc := range cases {
-		rel, err := mirrorGUIRelease(tc.goos, tc.arch, tc.agent)
+		key, format, err := guiPlatformKey(tc.goos, tc.arch, tc.agent)
 		if err != nil {
 			t.Fatalf("%+v: unexpected err %v", tc, err)
 		}
-		if rel.URL != tc.wantURL || rel.Format != tc.wantFmt {
-			t.Fatalf("%+v: got (%q, %q), want (%q, %q)", tc, rel.URL, rel.Format, tc.wantURL, tc.wantFmt)
-		}
-		if !allowedDownloadURL(rel.URL) {
-			t.Fatalf("mirror URL rejected by allowlist: %s", rel.URL)
+		if key != tc.wantKey || format != tc.wantFmt {
+			t.Fatalf("%+v: got (%q, %q), want (%q, %q)", tc, key, format, tc.wantKey, tc.wantFmt)
 		}
 	}
 
@@ -45,32 +42,30 @@ func TestMirrorGUIReleaseURLsAndSubdomainPolicy(t *testing.T) {
 		{"linux", "amd64", "claude"},
 		{"windows", "amd64", "gemini"},
 	} {
-		if _, err := mirrorGUIRelease(tc.goos, tc.arch, tc.agent); err == nil {
+		if _, _, err := guiPlatformKey(tc.goos, tc.arch, tc.agent); err == nil {
 			t.Fatalf("unsupported mirror target accepted: %+v", tc)
 		}
 	}
 
-	for _, allowed := range []string{
-		"https://codexapp-r2.agentsmirror.com/latest/win-x64",
+	// Third-party charity mirror domains must never be hardcoded or allowlisted.
+	for _, blocked := range []string{
+		"https://claudeapp.agentsmirror.com/latest/mac",
+		"https://codexapp.agentsmirror.com/latest/win-x64",
 		"https://codexapp-r2.agentsmirror.com/latest/mac-arm64",
 		"https://claudeapp-r2.agentsmirror.com/latest/mac",
-	} {
-		if !allowedDownloadURL(allowed) {
-			t.Fatalf("expected agentsmirror R2 subdomain to be allowed: %s", allowed)
-		}
-	}
-	for _, blocked := range []string{
+		"https://fgws3-ocloud.ihep.ac.cn/20830-codex/latest/win-x64",
 		"https://agentsmirror.com/latest/mac",
-		"https://evil.agentsmirror.com/latest/mac",
-		"https://a.codexapp.agentsmirror.com/latest/mac",
 	} {
 		if allowedDownloadURL(blocked) {
-			t.Fatalf("unexpectedly allowed untrusted host: %s", blocked)
+			t.Fatalf("third-party charity mirror must be rejected: %s", blocked)
 		}
+	}
+	if !allowedDownloadURL("https://registry.npmjs.org/@anthropic-ai/claude-code/latest") {
+		t.Fatal("official npm registry fallback must be allowed")
 	}
 }
 
-func TestOverrideGUIMirrorsJSON(t *testing.T) {
+func TestOverrideGUIMirrorsJSONAndFallback(t *testing.T) {
 	var hits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/client-dist/gui-mirrors.json" {
@@ -78,13 +73,21 @@ func TestOverrideGUIMirrorsJSON(t *testing.T) {
 			return
 		}
 		hits++
-		_ = json.NewEncoder(w).Encode(map[string]map[string]string{
-			"claude": {
-				"mac":     "https://proxy.example.com/claude/mac.dmg",
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"claude": map[string]string{
+				"mac":     "https://dl.jieshangai.com/gui/claude/mac.zip",
 				"win-x64": "http://insecure.example.com/claude.msix",
 			},
-			"codex": {
-				"win-x64": "https://proxy.example.com/codex/win-x64.msix",
+			"codex": map[string]string{
+				"mac-arm64": "https://dl.jieshangai.com/gui/codex/mac-arm64.zip",
+			},
+			"fallback": map[string]map[string]string{
+				"claude": {
+					"win-x64": "https://dl.jieshangai.com/gui/claude/win-x64.msix",
+				},
+				"codex": {
+					"win-x64": "https://dl.jieshangai.com/gui/codex/win-x64.msix",
+				},
 			},
 		})
 	}))
@@ -92,7 +95,7 @@ func TestOverrideGUIMirrorsJSON(t *testing.T) {
 
 	m := &toolManager{root: t.TempDir(), goos: "darwin", arch: "arm64", origin: srv.URL}
 	rel, ok := m.overrideGUIRelease(context.Background(), "claude")
-	if !ok || rel.URL != "https://proxy.example.com/claude/mac.dmg" || rel.Format != "dmg" {
+	if !ok || rel.URL != "https://dl.jieshangai.com/gui/claude/mac.zip" || rel.Format != "zip" {
 		t.Fatalf("unexpected override result: ok=%v rel=%+v", ok, rel)
 	}
 	// Second call hits 5m cache without another network request.
@@ -100,13 +103,16 @@ func TestOverrideGUIMirrorsJSON(t *testing.T) {
 		t.Fatalf("expected cached mirror config (hits=%d)", hits)
 	}
 
-	// Non-HTTPS URL must be rejected.
+	// Non-HTTPS URL in primary must be rejected; fallback HTTPS URL must still work and reuse cache.
 	mWin := &toolManager{root: t.TempDir(), goos: "windows", arch: "amd64", origin: srv.URL}
 	if _, ok := mWin.overrideGUIRelease(context.Background(), "claude"); ok {
 		t.Fatal("expected http:// override URL to be rejected")
 	}
-	if rel, ok := mWin.overrideGUIRelease(context.Background(), "codex"); !ok || rel.URL != "https://proxy.example.com/codex/win-x64.msix" {
-		t.Fatalf("expected codex win-x64 override, got ok=%v rel=%+v", ok, rel)
+	if rel, ok := mWin.fallbackOverrideGUIRelease(context.Background(), "claude"); !ok || rel.URL != "https://dl.jieshangai.com/gui/claude/win-x64.msix" {
+		t.Fatalf("expected claude win-x64 fallback mirror, got ok=%v rel=%+v", ok, rel)
+	}
+	if rel, ok := mWin.fallbackOverrideGUIRelease(context.Background(), "codex"); !ok || rel.URL != "https://dl.jieshangai.com/gui/codex/win-x64.msix" {
+		t.Fatalf("expected codex win-x64 fallback mirror, got ok=%v rel=%+v", ok, rel)
 	}
 
 	// Missing 404 file silently falls back without error.
@@ -115,6 +121,50 @@ func TestOverrideGUIMirrorsJSON(t *testing.T) {
 	m404 := &toolManager{root: t.TempDir(), goos: "darwin", arch: "arm64", origin: emptySrv.URL}
 	if _, ok := m404.overrideGUIRelease(context.Background(), "claude"); ok {
 		t.Fatal("expected 404 mirror config to return ok=false")
+	}
+}
+
+func TestUpdateAvailableSkipsExternalUnmanagedInstalls(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("RELAY_HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	m := newToolManager()
+	m.goos = "darwin"
+	m.put(ToolStatus{
+		Agent:        "claude",
+		CLIInstalled: true,
+		CLIExternal:  true,
+		CLIVersion:   "2.0.0",
+		LatestCLI:    "2.1.0",
+		GUIInstalled: true,
+		GUIExternal:  true,
+		GUIVersion:   "4.0.0",
+		LatestGUI:    "7.0.0",
+	})
+	m.put(ToolStatus{
+		Agent:        "codex",
+		CLIInstalled: true,
+		CLIExternal:  false,
+		CLIVersion:   "0.160.0",
+		LatestCLI:    "0.172.0",
+		GUIInstalled: true,
+		GUIExternal:  true,
+		GUIVersion:   "26.1.0",
+		LatestGUI:    "26.2.0",
+	})
+	snap := m.snapshot()
+	if snap[0].UpdateAvailable {
+		t.Fatalf("unmanaged claude must not advertise one-click update: %+v", snap[0])
+	}
+	if !snap[1].UpdateAvailable {
+		t.Fatalf("managed codex CLI must advertise one-click update: %+v", snap[1])
+	}
+	if isManagedGUIPath("darwin", "/Applications/Claude.app") {
+		t.Fatal("/Applications/Claude.app must not be treated as managed")
+	}
+	if !isManagedGUIPath("darwin", filepath.Join(home, "Applications", "Claude.app")) {
+		t.Fatal("~/Applications/Claude.app must be treated as managed")
 	}
 }
 

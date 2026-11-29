@@ -50,4 +50,23 @@ describe("McpPanel", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("名称=值");
     expect(run).not.toHaveBeenCalled();
   });
+
+  it("imports a standard mcpServers JSON snippet and warns when Claude is running", async () => {
+    const run = vi.fn().mockResolvedValue(true);
+    render(<McpPanel agent="claude" servers={[]} busy={false} claudeRunning run={run} />);
+    expect(screen.getByText("检测到 Claude Code 正在运行")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "从 JSON 导入" }));
+    const jsonBox = screen.getByLabelText(/粘贴标准 MCP JSON/);
+    await userEvent.click(jsonBox);
+    await userEvent.paste('{"mcpServers":{"fetch":{"command":"uvx","args":["mcp-server-fetch"]}}}');
+    await userEvent.click(screen.getByRole("button", { name: "解析并填充表单" }));
+
+    expect(screen.getByLabelText("名称")).toHaveValue("fetch");
+    expect(screen.getByLabelText("命令")).toHaveValue("uvx");
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(run).toHaveBeenCalledWith("mcp-save", {
+      mcp: { id: "", name: "fetch", type: "stdio", command: "uvx", args: ["mcp-server-fetch"], env: {} },
+    });
+  });
 });

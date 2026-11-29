@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { CheckCircle2, Circle, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { typeClass } from "@/lib/size-context";
@@ -14,7 +15,8 @@ const sources: Record<string, string> = {
   msstore: "微软商店",
   official: "官方安装包",
   offline: "离线包",
-  "rg-adguard": "微软商店直连源",
+  mirror: "官方加速镜像",
+  "rg-adguard": "微软官方 CDN",
   npmmirror: "国内镜像",
 };
 
@@ -22,23 +24,34 @@ const sources: Record<string, string> = {
 export function InstallSteps({
   phase,
   source,
+  notice,
   line,
+  action,
   busy,
 }: {
   phase?: string;
   source?: string;
+  notice?: string;
   line?: string;
+  action?: ReactNode;
   busy: boolean;
 }) {
-  const active = steps.findIndex((s) => s.phase === phase);
+  const normalizedPhase = phase === "permission" ? "install" : phase;
+  const active = steps.findIndex((s) => s.phase === normalizedPhase);
   const current = active < 0 ? 0 : active;
+  const showNotice = !!notice && (!line || !line.includes(notice));
   return (
-    <div className="flex flex-col gap-2 rounded-lg border border-border bg-surface-2 px-3 py-2.5">
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex flex-col gap-2 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <ol aria-label="安装步骤" className="m-0 flex flex-wrap items-center gap-3 p-0 list-none">
           {steps.map((step, index) => {
             const done = !busy ? false : index < current;
             const running = busy && index === current;
+            const stepLabel = step.phase === "install" && phase === "permission" ? "授权安装" : step.label;
             return (
               <li
                 key={step.phase}
@@ -55,7 +68,7 @@ export function InstallSteps({
                 ) : (
                   <Circle size={13} className="text-muted-foreground/60 shrink-0" aria-hidden="true" />
                 )}
-                <span>{step.label}</span>
+                <span>{stepLabel}</span>
               </li>
             );
           })}
@@ -66,7 +79,15 @@ export function InstallSteps({
           </Badge>
         )}
       </div>
-      {line && <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>{line}</p>}
+      {showNotice && (
+        <p className={cn(typeClass("caption"), "m-0 text-foreground")}>{notice}</p>
+      )}
+      {(line || action) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+          {line && <p className={cn(typeClass("caption"), "m-0 min-w-0 flex-1 tabular-nums text-muted-foreground")}>{line}</p>}
+          {action && <div className="flex shrink-0 items-center gap-1">{action}</div>}
+        </div>
+      )}
     </div>
   );
 }

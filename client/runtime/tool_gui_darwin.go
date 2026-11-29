@@ -5,6 +5,7 @@ package clientruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,9 +35,8 @@ func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (strin
 	return r.Version, err
 }
 
-// update only steers the Windows Store channel; the macOS path always uses
-// the offline/mirror/cask sources in order.
-func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, update bool, progress func(string)) error {
+// update steers targetVersion validation; the macOS path checks offline/mirror/cask in order.
+func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, update bool, targetVersion string, progress func(string)) error {
 	info, _ := inspectGUI(ctx, agent)
 	if info.Path != "" {
 		if !pathInside(homeDir(), info.Path) {
@@ -52,7 +52,7 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 	}
 	if file == "" {
 		if rel, ok := m.overrideGUIRelease(ctx, agent); ok {
-			progress("正在从代理加速源获取官方桌面版……")
+			progress("正在从加速镜像获取官方桌面版……")
 			if dl, dlErr := m.overrideDownloader().file(ctx, rel.URL, "", progress); dlErr == nil {
 				r, file = rel, dl
 			} else {
@@ -61,21 +61,17 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 		}
 	}
 	if file == "" {
-		// downloads.claude.ai is unreachable from mainland China; the mirror
-		// serves the official archive from a reachable node.
-		// Its identity is still gated by the codesign/TeamID/spctl checks below.
-		if rel, mirrorErr := mirrorGUIRelease(m.goos, m.arch, agent); mirrorErr == nil {
-			progress("正在从国内镜像获取官方桌面版……")
-			if mirrored, dlErr := m.download.file(ctx, rel.URL, "", progress); dlErr == nil {
-				r, file = rel, mirrored
+		if rel, ok := m.fallbackOverrideGUIRelease(ctx, agent); ok {
+			progress("正在从备用加速镜像获取官方桌面版……")
+			if dl, dlErr := m.overrideDownloader().file(ctx, rel.URL, "", progress); dlErr == nil {
+				r, file = rel, dl
 			} else {
-				m.diagnostic(agent, "gui", "download", "agentsmirror", "", dlErr)
+				m.diagnostic(agent, "gui", "download", "fallback-mirror", "", dlErr)
 			}
-		} else {
-			m.diagnostic(agent, "gui", "metadata", "agentsmirror", "", mirrorErr)
 		}
 	}
 	if file == "" {
+		progress("正在获取官方桌面版安装包……")
 		r, e = m.latestGUI(ctx, agent)
 		if e != nil {
 			return e
@@ -132,6 +128,13 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 	}
 	if _, e = runToolCommand(ctx, "/usr/sbin/spctl", []string{"--assess", "--type", "execute", app}, nil, false); e != nil {
 		return errors.New("macOS 没有通过官方应用的安全验证")
+	}
+	if update && targetVersion != "" {
+		verOut, verErr := runToolCommand(ctx, "/usr/libexec/PlistBuddy", []string{"-c", "Print :CFBundleShortVersionString", filepath.Join(app, "Contents", "Info.plist")}, nil, false)
+		pkgVer := strings.TrimSpace(verOut)
+		if verErr == nil && !versionMeetsTarget(pkgVer, targetVersion) {
+			return fmt.Errorf("安装包版本 %s 低于目标版本 %s，已保留当前已安装版本", pkgVer, targetVersion)
+		}
 	}
 	dir := filepath.Join(homeDir(), "Applications")
 	if e = os.MkdirAll(dir, 0700); e != nil {

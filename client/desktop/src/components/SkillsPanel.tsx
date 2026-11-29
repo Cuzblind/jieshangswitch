@@ -60,6 +60,7 @@ export function SkillsPanel({
   onGoHome?: () => void;
 }) {
   const target = agent === "claude" ? "~/.claude/skills" : "~/.codex/skills";
+  const [sectionTab, setSectionTab] = useState<"all" | "installed" | "store">("all");
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [sortBy, setSortBy] = useState<CatalogSort>("recommended");
   const [searchQuery, setSearchQuery] = useState("");
@@ -120,14 +121,47 @@ export function SkillsPanel({
     setCopyHint(`请手动复制：${cmd}`);
   }
 
+  const showLocal = sectionTab !== "store";
+  const showStore = showCatalogSection && sectionTab !== "installed";
+  const entitlement = catalog?.entitlement;
+  const showUnlockProgress =
+    !!entitlement &&
+    !entitlement.premium_unlocked &&
+    entitlement.threshold_fen > 0;
+  const paidYuan = entitlement ? Math.round((entitlement.paid_fen / 100) * 100) / 100 : 0;
+  const thresholdYuan = entitlement ? Math.round((entitlement.threshold_fen / 100) * 100) / 100 : 0;
+  const remainingYuan = Math.max(0, Math.round(((entitlement?.threshold_fen ?? 0) - (entitlement?.paid_fen ?? 0)) / 100 * 100) / 100);
+  const unlockPct =
+    entitlement && entitlement.threshold_fen > 0
+      ? Math.min(100, Math.max(0, Math.round((entitlement.paid_fen / entitlement.threshold_fen) * 100)))
+      : 0;
+
   return (
     <section aria-label="Skills" className="flex flex-col gap-5">
-      <div className="flex flex-col gap-3">
+      {showCatalogSection && (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
-            启用后复制到 {target}，新开的会话会自动加载。纳入管理后，可以在 {other(agent)} 里一键启用同一个 Skill。
-          </p>
-          {/* The path is chosen in the system picker; the page never sends one. */}
+          <div className="inline-flex items-center gap-0.5 rounded-lg bg-surface-2 p-0.5 ring-1 ring-border" role="group" aria-label="Skills 视图切换">
+            {(
+              [
+                { id: "all", label: "总览" },
+                { id: "installed", label: `已安装 (${skills.length})` },
+                { id: "store", label: `官方广场${catalog ? ` (${catalog.items.length})` : ""}` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                aria-pressed={sectionTab === tab.id}
+                onClick={() => setSectionTab(tab.id)}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-xs font-medium transition-none",
+                  sectionTab === tab.id ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
           <Button
             variant="tertiary"
             size="compact"
@@ -137,6 +171,27 @@ export function SkillsPanel({
           >
             从 zip 导入
           </Button>
+        </div>
+      )}
+
+      {showLocal && (
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
+            启用后复制到 {target}，新开的会话会自动加载。纳入管理后，可以在 {other(agent)} 里一键启用同一个 Skill。
+          </p>
+          {!showCatalogSection && (
+            /* The path is chosen in the system picker; the page never sends one. */
+            <Button
+              variant="tertiary"
+              size="compact"
+              leadingIcon={FileArchive}
+              disabled={busy}
+              onClick={() => void run("skill-import-zip", "")}
+            >
+              从 zip 导入
+            </Button>
+          )}
         </div>
 
         {skills.length === 0 && (
@@ -231,8 +286,9 @@ export function SkillsPanel({
           </Elevated>
         )}
       </div>
+      )}
 
-      {showCatalogSection && (
+      {showStore && (
         <section aria-label="官方 Skill 广场" className="flex flex-col gap-3 pt-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -336,6 +392,31 @@ export function SkillsPanel({
             </Elevated>
           ) : (
             <>
+              {showUnlockProgress && (
+                <Elevated offset={2} shadowLevel={1} className="rounded-xl">
+                  <Card className="flex flex-row flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3" aria-label="精品 Skill 解锁进度" role="region">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                          累计充值满 ¥{thresholdYuan} 解锁全部精品 Skill
+                        </span>
+                        <span className={cn(typeClass("micro"), "tabular-nums text-muted-foreground")}>
+                          已累计 ¥{paidYuan} · 还差 ¥{remainingYuan}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full max-w-md overflow-hidden rounded-full bg-surface-3">
+                        <div className="h-full rounded-full bg-fluid-accent" style={{ width: `${unlockPct}%` }} />
+                      </div>
+                    </div>
+                    {onRecharge && (
+                      <Button variant="tertiary" size="compact" leadingIcon={Lock} disabled={busy} onClick={onRecharge}>
+                        去网页充值解锁
+                      </Button>
+                    )}
+                  </Card>
+                </Elevated>
+              )}
+
               {catalog && catalog.categories.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Skill 分类筛选">
                   <Button
@@ -424,7 +505,7 @@ export function SkillsPanel({
                                 )}
                               </div>
                               {item.summary && (
-                                <p className={cn(typeClass("caption"), "mt-0.5 mb-0 truncate text-muted-foreground")}>
+                                <p className={cn(typeClass("caption"), "mt-0.5 mb-0 line-clamp-2 text-muted-foreground")}>
                                   {item.summary}
                                 </p>
                               )}

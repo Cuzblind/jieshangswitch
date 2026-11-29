@@ -21,6 +21,8 @@ type ToolStatus struct {
 	Agent           string           `json:"agent"`
 	CLIInstalled    bool             `json:"cliInstalled"`
 	GUIInstalled    bool             `json:"guiInstalled"`
+	CLIExternal     bool             `json:"cliExternal,omitempty"`
+	GUIExternal     bool             `json:"guiExternal,omitempty"`
 	CLIVersion      string           `json:"cliVersion,omitempty"`
 	GUIVersion      string           `json:"guiVersion,omitempty"`
 	LatestCLI       string           `json:"latestCli,omitempty"`
@@ -43,7 +45,7 @@ type toolManager struct {
 	configOnce       sync.Once
 	guiMu            sync.Mutex
 	mirrorMu         sync.Mutex
-	mirrorCache      map[string]map[string]string
+	mirrorCache      *guiMirrorConfig
 	mirrorCheckedAt  time.Time
 	states           map[string]ToolStatus
 	entries          map[string]toolEntry
@@ -53,6 +55,8 @@ type toolManager struct {
 	node             string
 	isolate          bool                                     // Offline preparation never adopts the build machine's installs.
 	probeCLI         func(agent string) (toolEntry, cliProbe) // tests replace the --version run
+	npmRegistries    []string                                 // tests override [npmMirror, npmOfficial]
+	nodeBases        []string                                 // tests override Node.js distribution mirrors
 }
 type toolEntry struct {
 	Program string   `json:"program"`
@@ -110,8 +114,8 @@ func newToolManager() *toolManager {
 		if data, e := os.ReadFile(filepath.Join(root, a, "inspected.json")); e == nil && json.Unmarshal(data, &last) == nil && len(last.CLIVersion) <= 100 && len(last.GUIVersion) <= 100 {
 			st := m.states[a]
 			st.Inspected = true
-			st.CLIInstalled, st.CLIVersion = last.CLIInstalled, last.CLIVersion
-			st.GUIInstalled, st.GUIVersion = last.GUIInstalled, last.GUIVersion
+			st.CLIInstalled, st.CLIVersion, st.CLIExternal = last.CLIInstalled, last.CLIVersion, last.CLIExternal
+			st.GUIInstalled, st.GUIVersion, st.GUIExternal = last.GUIInstalled, last.GUIVersion, last.GUIExternal
 			st.GUIInspected = last.GUIInspected
 			m.states[a] = st
 		}
@@ -129,9 +133,11 @@ func (m *toolManager) snapshot() []ToolStatus {
 	out := []ToolStatus{m.states["claude"], m.states["codex"]}
 	for i := range out {
 		s := &out[i]
-		// An unknown installed version is not an update; it only means the probe has not finished.
-		s.UpdateAvailable = (s.CLIVersion != "" && newerVersion(s.LatestCLI, s.CLIVersion)) ||
-			(s.GUIVersion != "" && newerVersion(s.LatestGUI, s.GUIVersion))
+		// Only advertise one-click updates for components we actually manage;
+		// system-installed apps (/Applications) or external CLIs cannot be replaced in-place.
+		cliUpdatable := s.CLIVersion != "" && !s.CLIExternal && newerVersion(s.LatestCLI, s.CLIVersion)
+		guiUpdatable := s.GUIVersion != "" && !s.GUIExternal && newerVersion(s.LatestGUI, s.GUIVersion)
+		s.UpdateAvailable = cliUpdatable || guiUpdatable
 	}
 	return out
 }
@@ -233,9 +239,11 @@ func (m *toolManager) cliReady(agent string) bool {
 		s.Inspected = true
 		s.CLIInstalled = result == cliFound
 		s.CLIVersion = ""
+		s.CLIExternal = false
 		if s.CLIInstalled {
 			m.entries[agent] = e
 			s.CLIVersion = e.Version
+			s.CLIExternal = filepath.IsAbs(e.Program) && !pathInside(m.root, e.Program)
 		}
 	}
 	m.states[agent] = s
@@ -253,8 +261,10 @@ func (m *toolManager) cliReady(agent string) bool {
 type inspection struct {
 	CLIInstalled bool   `json:"cliInstalled"`
 	CLIVersion   string `json:"cliVersion,omitempty"`
+	CLIExternal  bool   `json:"cliExternal,omitempty"`
 	GUIInstalled bool   `json:"guiInstalled"`
 	GUIVersion   string `json:"guiVersion,omitempty"`
+	GUIExternal  bool   `json:"guiExternal,omitempty"`
 	GUIInspected bool   `json:"guiInspected"`
 }
 
@@ -263,7 +273,7 @@ type inspection struct {
 func (m *toolManager) saveInspection(agent string) {
 	m.mu.Lock()
 	s := m.states[agent]
-	data, _ := json.Marshal(inspection{s.CLIInstalled, s.CLIVersion, s.GUIInstalled, s.GUIVersion, s.GUIInspected})
+	data, _ := json.Marshal(inspection{s.CLIInstalled, s.CLIVersion, s.CLIExternal, s.GUIInstalled, s.GUIVersion, s.GUIExternal, s.GUIInspected})
 	m.mu.Unlock()
 	_ = os.MkdirAll(filepath.Join(m.root, agent), 0700)
 	_ = writePrivateFile(filepath.Join(m.root, agent, "inspected.json"), data)
@@ -346,17 +356,54 @@ func (m *toolManager) probeCLIProcess(agent string) (toolEntry, cliProbe) {
 	e.Version = v
 	return e, cliFound
 }
-func (m *toolManager) environment() []string {
+func (m *toolManager) npmRegistryList() []string {
+	if len(m.npmRegistries) > 0 {
+		return m.npmRegistries
+	}
+	return []string{npmMirror, npmOfficial}
+}
+
+func (m *toolManager) nodeMirrorBases() []string {
+	if len(m.nodeBases) > 0 {
+		return m.nodeBases
+	}
+	return []string{"https://npmmirror.com/mirrors/node/", "https://nodejs.org/dist/"}
+}
+
+func (m *toolManager) npmConfigPaths(registry string) (userConfig, globalConfig string) {
+	globalConfig = filepath.Join(m.root, "npm-globalrc")
+	regs := m.npmRegistryList()
+	name := "npmrc-mirror"
+	if len(regs) > 1 && registry != regs[0] {
+		name = "npmrc-official"
+	} else if registry == npmOfficial {
+		name = "npmrc-official"
+	}
+	userConfig = filepath.Join(m.root, name)
+	_ = os.MkdirAll(m.root, 0700)
+	content := "registry=" + registry + "\n@openai:registry=" + registry + "\n@anthropic-ai:registry=" + registry + "\n"
+	_ = writePrivateFile(userConfig, []byte(content))
 	m.configOnce.Do(func() {
-		_ = os.MkdirAll(m.root, 0700)
-		_ = writePrivateFile(filepath.Join(m.root, "npmrc"), []byte("registry="+npmMirror+"\n@openai:registry="+npmMirror+"\n@anthropic-ai:registry="+npmMirror+"\n"))
-		_ = writePrivateFile(filepath.Join(m.root, "npm-globalrc"), nil)
+		_ = writePrivateFile(globalConfig, nil)
 	})
+	if _, err := os.Stat(globalConfig); err != nil {
+		_ = writePrivateFile(globalConfig, nil)
+	}
+	return userConfig, globalConfig
+}
+
+func (m *toolManager) environment() []string {
+	regs := m.npmRegistryList()
+	return m.environmentForRegistry(regs[0])
+}
+
+func (m *toolManager) environmentForRegistry(registry string) []string {
+	userConfig, globalConfig := m.npmConfigPaths(registry)
 	env := []string{}
 	for _, kv := range cmdEnv() {
 		k, _, _ := strings.Cut(kv, "=")
 		k = strings.ToUpper(k)
-		if k == "PATH" || strings.HasPrefix(k, "ANTHROPIC_") || strings.HasPrefix(k, "OPENAI_") || strings.HasPrefix(k, "RELAY_") || strings.HasPrefix(k, "JIESHANGAI_") || strings.Contains(k, "TOKEN") || strings.Contains(k, "SECRET") {
+		if k == "PATH" || strings.HasPrefix(k, "ANTHROPIC_") || strings.HasPrefix(k, "OPENAI_") || strings.HasPrefix(k, "RELAY_") || strings.HasPrefix(k, "JIESHANGAI_") || strings.HasPrefix(k, "NPM_CONFIG_") || strings.Contains(k, "TOKEN") || strings.Contains(k, "SECRET") {
 			continue
 		}
 		env = append(env, kv)
@@ -368,18 +415,42 @@ func (m *toolManager) environment() []string {
 	if node != "" {
 		extra = filepath.Dir(node) + string(os.PathListSeparator) + extra
 	}
-	return append(env, "PATH="+extra+string(os.PathListSeparator)+augmentedPath(), "DISABLE_AUTOUPDATER=1", "npm_config_registry="+npmMirror, "npm_config_cache="+filepath.Join(m.root, "npm-cache"), "npm_config_userconfig="+filepath.Join(m.root, "npmrc"), "npm_config_globalconfig="+filepath.Join(m.root, "npm-globalrc"), "npm_config_maxsockets=3", "npm_config_ignore_scripts=false", "npm_config_include=optional", "npm_config_allow_scripts=@anthropic-ai/claude-code")
+	return append(env,
+		"PATH="+extra+string(os.PathListSeparator)+augmentedPath(),
+		"DISABLE_AUTOUPDATER=1",
+		"npm_config_registry="+registry,
+		"npm_config_cache="+filepath.Join(m.root, "npm-cache"),
+		"npm_config_userconfig="+userConfig,
+		"npm_config_globalconfig="+globalConfig,
+		"npm_config_maxsockets=3",
+		"npm_config_ignore_scripts=false",
+		"npm_config_include=optional",
+		"npm_config_allow_scripts=@anthropic-ai/claude-code",
+	)
+}
+func (m *toolManager) latestFrom(ctx context.Context, agent string) (npmRelease, string, error) {
+	var lastErr error
+	for _, registry := range m.npmRegistryList() {
+		var r npmRelease
+		err := m.download.metadata(ctx, registry+"/"+packageName(agent)+"/latest", &r)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return r, "", ctx.Err()
+			}
+			continue
+		}
+		if r.Name != packageName(agent) || !safeVersion(r.Version) || !m.download.allow(r.Dist.Tarball) {
+			lastErr = errors.New("安装源返回了无效的软件信息")
+			continue
+		}
+		return r, registry, nil
+	}
+	return npmRelease{}, "", lastErr
 }
 func (m *toolManager) latest(ctx context.Context, agent string) (npmRelease, error) {
-	var r npmRelease
-	err := m.download.metadata(ctx, npmMirror+"/"+packageName(agent)+"/latest", &r)
-	if err != nil {
-		return r, err
-	}
-	if r.Name != packageName(agent) || !safeVersion(r.Version) || !allowedDownloadURL(r.Dist.Tarball) {
-		return r, errors.New("安装源返回了无效的软件信息")
-	}
-	return r, nil
+	r, _, err := m.latestFrom(ctx, agent)
+	return r, err
 }
 func safeVersion(v string) bool {
 	if len(v) == 0 || len(v) > 64 || v[0] < '0' || v[0] > '9' {
@@ -417,25 +488,6 @@ func (m *toolManager) ensureNode(ctx context.Context, progress func(string)) (st
 			repair = true
 		}
 	}
-	progress("正在准备私有 Node.js，无需安装系统环境……")
-	var releases []struct {
-		Version string `json:"version"`
-		LTS     any    `json:"lts"`
-	}
-	// The app selects the latest patch of the compatible LTS major, not "latest".
-	if err := m.download.metadata(ctx, "https://npmmirror.com/mirrors/node/index.json", &releases); err != nil {
-		return "", err
-	}
-	v := ""
-	for _, r := range releases {
-		if strings.HasPrefix(r.Version, "v24.") {
-			v = r.Version
-			break
-		}
-	}
-	if v == "" || !safeVersion(strings.TrimPrefix(v, "v")) {
-		return "", errInstallDependency
-	}
 	arch := map[string]string{"amd64": "x64", "arm64": "arm64"}[m.arch]
 	osname := map[string]string{"windows": "win", "darwin": "darwin", "linux": "linux"}[m.goos]
 	if arch == "" || osname == "" {
@@ -445,65 +497,131 @@ func (m *toolManager) ensureNode(ctx context.Context, progress func(string)) (st
 	if m.goos == "windows" {
 		format = "zip"
 	}
-	name := "node-" + v + "-" + osname + "-" + arch + "." + format
-	base := "https://npmmirror.com/mirrors/node/" + v + "/"
-	// Checksums accompany the mirrored official Node distribution.
-	checks, err := m.download.text(ctx, base+"SHASUMS256.txt", 128<<10)
-	if err != nil {
-		return "", err
-	}
-	sha := ""
-	for _, l := range strings.Split(string(checks), "\n") {
-		f := strings.Fields(l)
-		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == name {
-			sha = f[0]
-		}
-	}
-	if len(sha) != 64 {
-		return "", errors.New("没有找到运行环境校验信息")
-	}
-	file, err := m.download.file(ctx, base+name, sha, progress)
-	if err != nil {
-		return "", err
-	}
-	dest := filepath.Join(m.root, "node", v)
-	stage, err := os.MkdirTemp(filepath.Join(m.root, "node"), "stage-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(stage)
-	if err = extractToolArchive(file, stage, format); err != nil {
-		return "", err
-	}
-	inside := "node-" + v + "-" + osname + "-" + arch
 	program := "bin/node"
 	if m.goos == "windows" {
 		program = "node.exe"
 	}
-	if repair {
-		if _, e := os.Stat(dest); e == nil {
-			if e = os.Rename(dest, dest+".broken-"+fmt.Sprint(time.Now().UnixNano())); e != nil {
-				return "", e
+	progress("正在准备私有 Node.js，无需安装系统环境……")
+	nodeBases := m.nodeMirrorBases()
+	var lastErr error
+	// Each source owns its full pipeline (index.json -> SHASUMS256.txt -> archive -> SHA-256 -> extract -> probe).
+	// If the primary mirror fails at any stage, fall back cleanly to the official Node.js source unless the user cancelled.
+	for idx, candidate := range nodeBases {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if idx > 0 {
+			progress("国内镜像暂不可用，正在从 Node.js 官方源继续下载")
+		}
+		var releases []struct {
+			Version string `json:"version"`
+			LTS     any    `json:"lts"`
+		}
+		if err := m.download.metadata(ctx, candidate+"index.json", &releases); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		v := ""
+		for _, r := range releases {
+			if strings.HasPrefix(r.Version, "v24.") {
+				v = r.Version
+				break
 			}
 		}
-	}
-	if err = os.Rename(filepath.Join(stage, inside), dest); err != nil {
-		if _, e := os.Stat(filepath.Join(dest, filepath.FromSlash(program))); e != nil {
+		if v == "" || !safeVersion(strings.TrimPrefix(v, "v")) {
+			lastErr = errInstallDependency
+			continue
+		}
+		name := "node-" + v + "-" + osname + "-" + arch + "." + format
+		base := candidate + v + "/"
+		// Checksums accompany each Node distribution source and are verified against that source's archive.
+		checks, err := m.download.text(ctx, base+"SHASUMS256.txt", 128<<10)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		sha := ""
+		for _, l := range strings.Split(string(checks), "\n") {
+			f := strings.Fields(l)
+			if len(f) == 2 && strings.TrimPrefix(f[1], "*") == name {
+				sha = f[0]
+			}
+		}
+		if len(sha) != 64 {
+			lastErr = errors.New("没有找到运行环境校验信息")
+			continue
+		}
+		file, err := m.download.file(ctx, base+name, sha, progress)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		dest := filepath.Join(m.root, "node", v)
+		if err = os.MkdirAll(filepath.Join(m.root, "node"), 0700); err != nil {
 			return "", err
 		}
+		stage, err := os.MkdirTemp(filepath.Join(m.root, "node"), "stage-")
+		if err != nil {
+			return "", err
+		}
+		if err = extractToolArchive(file, stage, format); err != nil {
+			_ = os.RemoveAll(stage)
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		inside := "node-" + v + "-" + osname + "-" + arch
+		if repair {
+			if _, e := os.Stat(dest); e == nil {
+				if e = os.Rename(dest, dest+".broken-"+fmt.Sprint(time.Now().UnixNano())); e != nil {
+					_ = os.RemoveAll(stage)
+					return "", e
+				}
+			}
+		}
+		if err = os.Rename(filepath.Join(stage, inside), dest); err != nil {
+			if _, e := os.Stat(filepath.Join(dest, filepath.FromSlash(program))); e != nil {
+				_ = os.RemoveAll(stage)
+				lastErr = err
+				continue
+			}
+		}
+		_ = os.RemoveAll(stage)
+		node := filepath.Join(dest, filepath.FromSlash(program))
+		if _, err = runToolCommand(ctx, node, []string{"--version"}, nil, false); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			lastErr = errInstallDependency
+			continue
+		}
+		b, _ := json.Marshal(map[string]string{"path": node})
+		if err = writePrivateFile(active, b); err != nil {
+			return "", err
+		}
+		m.mu.Lock()
+		m.node = node
+		m.mu.Unlock()
+		return node, nil
 	}
-	node := filepath.Join(dest, filepath.FromSlash(program))
-	if _, err = runToolCommand(ctx, node, []string{"--version"}, nil, false); err != nil {
-		return "", errInstallDependency
+	if ctx.Err() != nil {
+		return "", ctx.Err()
 	}
-	b, _ := json.Marshal(map[string]string{"path": node})
-	if err = writePrivateFile(active, b); err != nil {
-		return "", err
+	if lastErr != nil {
+		return "", lastErr
 	}
-	m.mu.Lock()
-	m.node = node
-	m.mu.Unlock()
-	return node, nil
+	return "", errInstallDependency
 }
 func (m *toolManager) installCLI(ctx context.Context, agent string, update bool, progress func(string)) error {
 	// The user may have installed or removed the CLI elsewhere since the last probe.
@@ -521,7 +639,7 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 			return err
 		}
 	}
-	release, err := m.latest(ctx, agent)
+	release, registry, err := m.latestFrom(ctx, agent)
 	if err != nil {
 		return err
 	}
@@ -553,24 +671,51 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 		return err
 	}
 	defer os.RemoveAll(stage)
-	progress("正在从国内镜像安装 " + agentName(agent) + " 命令行版本……")
-	args := []string{npm, "install", "--global", "--prefix", stage, "--registry", npmMirror, "--ignore-scripts=false", "--include=optional", "--no-audit", "--no-fund", "--fetch-retries=1", "--fetch-timeout=30000", packageName(agent) + "@" + release.Version}
-	out, commandErr := runToolCommand(ctx, node, args, m.environment(), true)
-	m.diagnostic(agent, "cli", "npm", "npmmirror", out, commandErr)
+	allRegs := m.npmRegistryList()
+	primaryReg := allRegs[0]
+	registries := []string{registry}
+	if registry == primaryReg && len(allRegs) > 1 {
+		registries = append(registries, allRegs[1:]...)
+	}
+	var out string
+	var commandErr error
+	usedSource := "npmmirror"
+	for idx, reg := range registries {
+		isPrimary := reg == primaryReg
+		if idx > 0 {
+			progress("国内 npm 镜像连接异常，切换官方 npm 源重试……")
+		} else if isPrimary {
+			progress("正在从国内镜像安装 " + agentName(agent) + " 命令行版本……")
+		} else {
+			progress("正在从官方 npm 源安装 " + agentName(agent) + " 命令行版本……")
+		}
+		if isPrimary {
+			usedSource = "npmmirror"
+		} else {
+			usedSource = "official"
+		}
+		env := m.environmentForRegistry(reg)
+		args := []string{npm, "install", "--global", "--prefix", stage, "--registry", reg, "--ignore-scripts=false", "--include=optional", "--no-audit", "--no-fund", "--fetch-retries=1", "--fetch-timeout=30000", packageName(agent) + "@" + release.Version}
+		out, commandErr = runToolCommand(ctx, node, args, env, true)
+		m.diagnostic(agent, "cli", "npm", usedSource, out, commandErr)
+		if commandErr == nil || ctx.Err() != nil {
+			break
+		}
+	}
 	if err = commandErr; err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return processFailure("npm", "npmmirror", out, err)
+		return processFailure("npm", usedSource, out, err)
 	}
 	entry, err := npmEntry(stage, node, agent, m.goos)
 	if err != nil {
 		return err
 	}
 	verifyOut, verifyErr := runToolCommand(ctx, entry.Program, append(append([]string{}, entry.Args...), "--version"), m.environment(), false)
-	m.diagnostic(agent, "cli", "verify", "npmmirror", verifyOut, verifyErr)
+	m.diagnostic(agent, "cli", "verify", usedSource, verifyOut, verifyErr)
 	if verifyErr != nil {
-		return processFailure("verify", "npmmirror", verifyOut, verifyErr)
+		return processFailure("verify", usedSource, verifyOut, verifyErr)
 	}
 	dest, err := os.MkdirTemp(base, release.Version+"-")
 	if err != nil {
@@ -595,6 +740,7 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	m.entries[agent] = entry
 	s := m.states[agent]
 	s.CLIInstalled = true
+	s.CLIExternal = false
 	s.CLIVersion = release.Version
 	s.Inspected = true
 	m.states[agent] = s
@@ -681,16 +827,23 @@ func (d *toolDownloader) text(ctx context.Context, raw string, limit int64) ([]b
 	if !d.allow(raw) {
 		return nil, errors.New("download source rejected")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	r, _ := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	r, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, raw, nil)
 	res, e := d.client.Do(r)
 	if e != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, errInstallNetwork
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
 		return nil, errInstallNetwork
 	}
-	return io.ReadAll(io.LimitReader(res.Body, limit))
+	data, err := io.ReadAll(io.LimitReader(res.Body, limit))
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return data, err
 }

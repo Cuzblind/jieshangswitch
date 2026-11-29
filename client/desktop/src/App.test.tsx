@@ -493,8 +493,9 @@ describe("desktop assistant flow", () => {
     expect(screen.getByText("DeepSeek R1")).toBeInTheDocument();
     expect(screen.getByText("默认")).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "查看价格说明" }));
+    await userEvent.click(screen.getByRole("button", { name: "比较线路价格" }));
     expect(api.action).toHaveBeenCalledWith("open-pricing", undefined, false);
+    expect(api.switchTier).not.toHaveBeenCalled();
   });
 
   it("shows low-balance banner, working directory selector, starter prompt copy, and diagnostic export", async () => {
@@ -704,12 +705,170 @@ describe("desktop assistant flow", () => {
     await userEvent.click(within(claudeCard).getByRole("button", { name: "glm-5.3" }));
     expect(api.selectModel).toHaveBeenLastCalledWith("claude", { mode: "cn", model: "glm-5.3" });
 
-    // Navigate to Models page: verify 优选线路 (not 稳定线路) and 设为默认 button works
+    // Navigate to Models page: verify 当前线路 · 优选 (not 稳定线路) and 设为默认 button works
     await userEvent.click(screen.getByRole("button", { name: "可用模型" }));
-    expect(await screen.findByText("优选线路")).toBeInTheDocument();
+    expect(await screen.findByText("当前线路 · 优选")).toBeInTheDocument();
     expect(screen.queryByText("稳定线路")).toBeNull();
     const setDefaultBtns = screen.getAllByRole("button", { name: "设为默认" });
     await userEvent.click(setDefaultBtns[0]);
     expect(api.selectModel).toHaveBeenLastCalledWith("claude", { model: "claude-sonnet-5-5", mode: undefined });
+  });
+
+  it("resets ModelsPage filters across assistant/catalog changes and shows empty search recovery", async () => {
+    let publish!: (state: DesktopState) => void;
+    api.subscribe.mockImplementation(async (callback) => {
+      publish = callback;
+      return api.unlisten;
+    });
+    const bothConnected: DesktopState = {
+      ...fixture(),
+      revision: 1,
+      statuses: [
+        {
+          agent: "claude",
+          name: "Claude Code",
+          state: "ok",
+          badge: "能用了",
+          tier: "balanced",
+          tiers: [
+            { name: "economy", label: "省钱" },
+            { name: "balanced", label: "均衡", recommended: true },
+            { name: "stable", label: "优选" },
+          ],
+        },
+        {
+          agent: "codex",
+          name: "Codex",
+          state: "ok",
+          badge: "能用了",
+          tier: "balanced",
+          tiers: [
+            { name: "economy", label: "省钱" },
+            { name: "balanced", label: "均衡", recommended: true },
+          ],
+        },
+      ],
+      catalogs: {
+        claude: {
+          enabled: true,
+          version: 1,
+          agent: "claude_code",
+          tier: "balanced",
+          default_model: "claude-sonnet-4-5",
+          models: [
+            { id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5", vendor: "Anthropic" },
+            { id: "deepseek-v3.2", display_name: "DeepSeek V3.2", vendor: "DeepSeek", is_cn_alternative: true },
+          ],
+        },
+        codex: {
+          enabled: true,
+          version: 1,
+          agent: "codex",
+          tier: "balanced",
+          default_model: "gpt-5.4",
+          models: [{ id: "gpt-5.4", display_name: "GPT 5.4", vendor: "OpenAI" }],
+        },
+      },
+    };
+    api.state.mockResolvedValue(bothConnected);
+    api.catalog.mockResolvedValue(bothConnected);
+
+    render(<App />);
+    // Home card shows explicit billing disclosure next to tier selector
+    expect((await screen.findAllByText(/切换后，此助手的后续请求按新线路计费/)).length).toBeGreaterThanOrEqual(1);
+
+    await userEvent.click(screen.getByRole("button", { name: "可用模型" }));
+    expect(await screen.findByText("当前线路 · 均衡")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "切换线路查看模型" })).toBeNull();
+
+    // 1. Select CN filter on Claude -> switch to Codex -> GPT 5.4 immediately visible
+    await userEvent.click(screen.getByRole("button", { name: "国产省钱平替" }));
+    expect(screen.queryByText("Claude Sonnet 4.5")).toBeNull();
+    expect(screen.getByText("DeepSeek V3.2")).toBeInTheDocument();
+
+    const agentSwitcher = screen.getByRole("group", { name: "选择助手" });
+    await userEvent.click(within(agentSwitcher).getByRole("button", { name: "Codex" }));
+    expect(await screen.findByText("GPT 5.4")).toBeInTheDocument();
+
+    // 2. Search with no match -> shows 没有匹配的模型 + 清除筛选
+    const search = screen.getByRole("searchbox", { name: "搜索可用模型" });
+    await userEvent.type(search, "no-such-model-xyz");
+    expect(screen.getByText("没有匹配的模型")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect(screen.getByText("GPT 5.4")).toBeInTheDocument();
+
+    // 3. Switch back to Claude, select CN filter, then catalog updates to a tier with NO CN models -> auto-falls back to all models
+    await userEvent.click(within(agentSwitcher).getByRole("button", { name: "Claude Code" }));
+    await userEvent.click(await screen.findByRole("button", { name: "国产省钱平替" }));
+    expect(screen.queryByText("Claude Sonnet 4.5")).toBeNull();
+
+    act(() => {
+      publish({
+        ...bothConnected,
+        revision: 2,
+        catalogs: {
+          ...bothConnected.catalogs,
+          claude: {
+            enabled: true,
+            version: 2,
+            agent: "claude_code",
+            tier: "stable",
+            default_model: "claude-sonnet-4-5",
+            models: [{ id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5", vendor: "Anthropic" }],
+          },
+        },
+      });
+    });
+    expect(await screen.findByText("Claude Sonnet 4.5")).toBeInTheDocument();
+    expect(api.switchTier).not.toHaveBeenCalled();
+  });
+
+  it("shows locked tier and reason on home card and retains Node fallback notice in InstallSteps", async () => {
+    api.state.mockResolvedValue({
+      ...fixture(),
+      statuses: [
+        {
+          agent: "claude",
+          name: "Claude Code",
+          state: "ok",
+          badge: "能用了",
+          tier: "balanced",
+          tierLocked: true,
+          tierLockReason: "团队已锁定默认线路，如需调整请联系管理员。",
+          tiers: [{ name: "balanced", label: "均衡", recommended: true }],
+        },
+        { agent: "codex", name: "Codex", state: "nocli", badge: "还没安装" },
+      ],
+      tools: [
+        {
+          agent: "codex",
+          cliInstalled: false,
+          guiInstalled: false,
+          guiAvailable: true,
+          inspected: true,
+          guiInspected: true,
+          cliInstall: {
+            status: "running",
+            source: "official",
+            phase: "download",
+            notice: "国内镜像暂不可用，正在从 Node.js 官方源继续下载",
+            message: "正在下载：10.0 / 30.0 MB（33%） · 2.0 MB/s",
+          },
+        },
+      ],
+      installTasks: [{ agent: "codex", busy: true, line: "CLI · 正在下载：10.0 / 30.0 MB（33%） · 2.0 MB/s" }],
+    });
+
+    render(<App />);
+    const claudeCard = await screen.findByRole("article", { name: "Claude Code" });
+    expect(within(claudeCard).getByText("当前线路 · 均衡")).toBeInTheDocument();
+    expect(within(claudeCard).getByText("团队已锁定")).toBeInTheDocument();
+    expect(within(claudeCard).getByText("团队已锁定默认线路，如需调整请联系管理员。")).toBeInTheDocument();
+    expect(within(claudeCard).queryByRole("group", { name: "Claude Code 线路档位" })).toBeNull();
+
+    const codexCard = screen.getByRole("article", { name: "Codex" });
+    expect(within(codexCard).getByText("来源：官方安装包")).toBeInTheDocument();
+    expect(within(codexCard).getByText("国内镜像暂不可用，正在从 Node.js 官方源继续下载")).toBeInTheDocument();
+    expect(within(codexCard).getByText(/10\.0 \/ 30\.0 MB/)).toBeInTheDocument();
   });
 });

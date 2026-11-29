@@ -29,12 +29,12 @@ func TestToolDownloadPolicy(t *testing.T) {
 			t.Fatal(u)
 		}
 	}
-	for _, u := range []string{npmMirror + "/@openai/codex/latest", "https://downloads.claude.ai/releases/a.msix", "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix", "https://store.rg-adguard.net/api/GetFiles", "https://tlu.dl.delivery.mp.microsoft.com/filestreamingservice/files/a?P1=1", "https://claudeapp.agentsmirror.com/latest/mac", "https://codexapp.agentsmirror.com/latest/win-x64", "https://fgws3-ocloud.ihep.ac.cn/20830-codex/latest/win-x64?X-Amz-Signature=abc"} {
+	for _, u := range []string{npmMirror + "/@openai/codex/latest", npmOfficial + "/@openai/codex/latest", "https://downloads.claude.ai/releases/a.msix", "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix", "https://store.rg-adguard.net/api/GetFiles", "https://tlu.dl.delivery.mp.microsoft.com/filestreamingservice/files/a?P1=1"} {
 		if !allowedDownloadURL(u) {
 			t.Fatal(u)
 		}
 	}
-	for _, u := range []string{"https://agentsmirror.com/latest/win-x64", "https://codexapp.agentsmirror.com.evil.example/a", "https://fgws3-ocloud.ihep.ac.cn:8443/a"} {
+	for _, u := range []string{"https://agentsmirror.com/latest/win-x64", "https://claudeapp.agentsmirror.com/latest/mac", "https://codexapp.agentsmirror.com/latest/win-x64", "https://fgws3-ocloud.ihep.ac.cn/20830-codex/latest/win-x64"} {
 		if allowedDownloadURL(u) {
 			t.Fatal(u)
 		}
@@ -486,7 +486,7 @@ func TestInstallFailureKeepsElevationHintWhenNativeCodePresent(t *testing.T) {
 	// concatenated. The retry hint must survive — the bare native-code message
 	// used to overwrite it because the switch runs after the marker check.
 	combined := "Add-AppxPackage : 0x80073D28\nJIESHANGAI_ELEVATION_FAILED uac-dismissed"
-	f := processFailure("install", "agentsmirror", combined, errors.New("exit status 1"))
+	f := processFailure("install", "mirror", combined, errors.New("exit status 1"))
 	if f.Code != "permission" || !f.Retryable {
 		t.Fatalf("unexpected elevation failure: %+v", f)
 	}

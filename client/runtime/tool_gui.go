@@ -56,42 +56,54 @@ func guiPlatformKey(goos, arch, agent string) (string, string, error) {
 	return osToken + "-" + archToken, format, nil
 }
 
-// mirrorGUIRelease points at a third-party mirror of the vendors' own desktop
-// archives. claude.ai geo-blocks mainland-China IPs and downloads.claude.ai is
-// unreachable there, while the mirror serves the official packages from a
-// domestic/R2 node. These "latest" URLs carry no checksum; cache reuse depends
-// on ETag revalidation and the package is still gated by validateMSIX /
-// Add-AppxPackage on Windows and codesign/spctl on macOS after download.
-func mirrorGUIRelease(goos, arch, agent string) (guiRelease, error) {
-	key, format, err := guiPlatformKey(goos, arch, agent)
-	if err != nil {
-		return guiRelease{}, err
-	}
-	host := "https://claudeapp.agentsmirror.com/latest/"
-	if agent == "codex" {
-		host = "https://codexapp.agentsmirror.com/latest/"
-	}
-	return guiRelease{URL: host + key, Format: format}, nil
+type guiMirrorConfig struct {
+	Primary  map[string]map[string]string
+	Fallback map[string]map[string]string
 }
 
-// overrideGUIRelease checks an optional operator-maintained JSON file at
+func parseGUIMirrorConfig(r io.Reader) *guiMirrorConfig {
+	var raw map[string]json.RawMessage
+	if err := json.NewDecoder(io.LimitReader(r, 64<<10)).Decode(&raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+	cfg := &guiMirrorConfig{
+		Primary:  map[string]map[string]string{},
+		Fallback: map[string]map[string]string{},
+	}
+	for k, v := range raw {
+		if k == "fallback" {
+			var fb map[string]map[string]string
+			if json.Unmarshal(v, &fb) == nil {
+				cfg.Fallback = fb
+			}
+			continue
+		}
+		var agentMap map[string]string
+		if json.Unmarshal(v, &agentMap) == nil && len(agentMap) > 0 {
+			cfg.Primary[k] = agentMap
+		}
+	}
+	if len(cfg.Primary) == 0 && len(cfg.Fallback) == 0 {
+		return nil
+	}
+	return cfg
+}
+
+// loadGUIMirrorConfig fetches the optional operator-maintained JSON file at
 // <origin>/client-dist/gui-mirrors.json (2s timeout, cached 5m, silent when absent).
-// This allows switching mirrors or pointing to a reverse proxy without shipping a
-// new client binary, while keeping OS signature verification mandatory.
-func (m *toolManager) overrideGUIRelease(ctx context.Context, agent string) (guiRelease, bool) {
+// Top-level agent maps act as primary acceleration mirrors (e.g. Cloudflare R2 / COS / OSS),
+// while the optional "fallback" object provides a zero-cost backup behind platform CDNs
+// (such as Microsoft's China CDN on Windows). OS signature verification stays mandatory.
+func (m *toolManager) loadGUIMirrorConfig(ctx context.Context) *guiMirrorConfig {
 	origin := strings.TrimRight(strings.TrimSpace(m.origin), "/")
 	if origin == "" {
-		return guiRelease{}, false
-	}
-	key, format, err := guiPlatformKey(m.goos, m.arch, agent)
-	if err != nil {
-		return guiRelease{}, false
+		return nil
 	}
 	m.mirrorMu.Lock()
-	if time.Since(m.mirrorCheckedAt) < 5*time.Minute {
+	if !m.mirrorCheckedAt.IsZero() && time.Since(m.mirrorCheckedAt) < 5*time.Minute {
 		cfg := m.mirrorCache
 		m.mirrorMu.Unlock()
-		return pickOverrideRelease(cfg, agent, key, format)
+		return cfg
 	}
 	m.mirrorMu.Unlock()
 
@@ -99,7 +111,7 @@ func (m *toolManager) overrideGUIRelease(ctx context.Context, agent string) (gui
 	defer cancel()
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, origin+"/client-dist/gui-mirrors.json", nil)
 	if err != nil {
-		return guiRelease{}, false
+		return nil
 	}
 	req.Header.Set("User-Agent", "JieshangAI-Installer/0.2")
 	client := &http.Client{
@@ -109,18 +121,42 @@ func (m *toolManager) overrideGUIRelease(ctx context.Context, agent string) (gui
 		},
 	}
 	resp, err := client.Do(req)
-	var cfg map[string]map[string]string
+	var cfg *guiMirrorConfig
 	if err == nil {
 		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
-			_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&cfg)
+			cfg = parseGUIMirrorConfig(resp.Body)
 		}
 	}
 	m.mirrorMu.Lock()
 	m.mirrorCache = cfg
 	m.mirrorCheckedAt = time.Now()
 	m.mirrorMu.Unlock()
-	return pickOverrideRelease(cfg, agent, key, format)
+	return cfg
+}
+
+func (m *toolManager) overrideGUIRelease(ctx context.Context, agent string) (guiRelease, bool) {
+	key, format, err := guiPlatformKey(m.goos, m.arch, agent)
+	if err != nil {
+		return guiRelease{}, false
+	}
+	cfg := m.loadGUIMirrorConfig(ctx)
+	if cfg == nil {
+		return guiRelease{}, false
+	}
+	return pickOverrideRelease(cfg.Primary, agent, key, format)
+}
+
+func (m *toolManager) fallbackOverrideGUIRelease(ctx context.Context, agent string) (guiRelease, bool) {
+	key, format, err := guiPlatformKey(m.goos, m.arch, agent)
+	if err != nil {
+		return guiRelease{}, false
+	}
+	cfg := m.loadGUIMirrorConfig(ctx)
+	if cfg == nil {
+		return guiRelease{}, false
+	}
+	return pickOverrideRelease(cfg.Fallback, agent, key, format)
 }
 
 func pickOverrideRelease(cfg map[string]map[string]string, agent, key, format string) (guiRelease, bool) {
@@ -324,10 +360,21 @@ func (m *toolManager) refreshGUI(ctx context.Context, agent string) {
 	}
 }
 
+func isManagedGUIPath(goos, p string) bool {
+	if p == "" {
+		return false
+	}
+	if goos == "darwin" {
+		return pathInside(homeDir(), p)
+	}
+	return true
+}
+
 func (m *toolManager) recordGUI(agent string, info guiInfo) {
 	m.mu.Lock()
 	s := m.states[agent]
 	s.GUIInstalled = info.Path != ""
+	s.GUIExternal = s.GUIInstalled && !isManagedGUIPath(m.goos, info.Path)
 	s.GUIVersion = info.Version
 	s.GUIInspected = true
 	if s.GUIInstalled {
@@ -386,11 +433,13 @@ func (m *toolManager) install(ctx context.Context, agent, component string, prog
 			m.component(agent, kind, "running", "正在准备安装", nil)
 			report := func(line string) { m.component(agent, kind, "running", line, nil); progress(label + " · " + line) }
 			var err error
+			s := m.state(agent)
 			if kind == "cli" {
-				err = m.installCLI(ctx, agent, update, report)
+				if !update || (!s.CLIExternal && newerVersion(s.LatestCLI, s.CLIVersion)) {
+					err = m.installCLI(ctx, agent, update, report)
+				}
 			} else {
-				s := m.state(agent)
-				if !update || newerVersion(s.LatestGUI, s.GUIVersion) {
+				if !update || (!s.GUIExternal && newerVersion(s.LatestGUI, s.GUIVersion)) {
 					err = m.installGUI(ctx, agent, update, report)
 				}
 			}
@@ -466,6 +515,21 @@ func (m *toolManager) launchGUI(agent, secret, origin string) error {
 	}
 	return startGUI(info, agent, env)
 }
+func (m *toolManager) verifyGUIInstallState(agent string, update bool, targetVersion string) error {
+	st := m.state(agent)
+	if !st.GUIInstalled {
+		return errors.New("桌面版安装后未通过检测")
+	}
+	if update && targetVersion != "" && !versionMeetsTarget(st.GUIVersion, targetVersion) {
+		got := st.GUIVersion
+		if got == "" {
+			got = "未知版本"
+		}
+		return fmt.Errorf("桌面版更新后实际版本为 %s，未达到目标版本 %s，已保留当前安装", got, targetVersion)
+	}
+	return nil
+}
+
 func (m *toolManager) installGUI(ctx context.Context, agent string, update bool, progress func(string)) error {
 	m.guiMu.Lock()
 	defer m.guiMu.Unlock() // Windows deployments and application replacement are serialized.
@@ -476,14 +540,21 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 	if err := checkGUIDisk(agent, homeDir(), freeDiskBytes); err != nil {
 		return err
 	}
-	if err := m.installGUIPlatform(ctx, agent, update, progress); err != nil {
+	targetVersion := ""
+	if update {
+		targetVersion = strings.TrimSpace(m.state(agent).LatestGUI)
+		if targetVersion == "" {
+			if v, err := m.latestGUIVersion(ctx, agent); err == nil {
+				targetVersion = strings.TrimSpace(v)
+				m.recordLatest(agent, "", targetVersion)
+			}
+		}
+	}
+	if err := m.installGUIPlatform(ctx, agent, update, targetVersion, progress); err != nil {
 		return err
 	}
 	m.refreshGUI(ctx, agent)
-	if !m.state(agent).GUIInstalled {
-		return errors.New("桌面版安装后未通过检测")
-	}
-	return nil
+	return m.verifyGUIInstallState(agent, update, targetVersion)
 }
 func (m *toolManager) guiRunning(agent string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

@@ -701,19 +701,26 @@ type balanceMeta struct {
 	today        *TodayUsageSummary
 }
 
+type tierMeta struct {
+	tier       string
+	tiers      []TierOption
+	locked     bool
+	lockReason string
+}
+
 // fetchBalance reads the balance and, with it, whether the web stopped this
 // connection (401 + stopped:true → 已停用).
 func (a *App) fetchBalance(secret string) (*Balance, *balanceMeta, connState) {
-	bal, meta, _, _, cs := a.fetchBalanceAndTier(secret)
+	bal, meta, _, cs := a.fetchBalanceAndTier(secret)
 	return bal, meta, cs
 }
 
-func (a *App) fetchBalanceAndTier(secret string) (*Balance, *balanceMeta, string, []TierOption, connState) {
+func (a *App) fetchBalanceAndTier(secret string) (*Balance, *balanceMeta, tierMeta, connState) {
 	req, _ := http.NewRequest(http.MethodGet, a.origin+"/api/install/balance", nil)
 	req.Header.Set("Authorization", "Bearer "+secret)
 	resp, err := a.env.HTTP.Do(req)
 	if err != nil {
-		return nil, nil, "", nil, connNetwork
+		return nil, nil, tierMeta{}, connNetwork
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -722,12 +729,14 @@ func (a *App) fetchBalanceAndTier(secret string) (*Balance, *balanceMeta, string
 		AccountDisabled bool `json:"account_disabled"`
 		Message         string
 		Data            struct {
-			BalanceCNY   json.RawMessage `json:"balance_cny"`
-			Low          bool            `json:"balance_low"`
-			Tier         string          `json:"tier"`
-			Tiers        []TierOption    `json:"tiers"`
-			AccountLabel string          `json:"account_label"`
-			Workspace    *struct {
+			BalanceCNY     json.RawMessage `json:"balance_cny"`
+			Low            bool            `json:"balance_low"`
+			Tier           string          `json:"tier"`
+			Tiers          []TierOption    `json:"tiers"`
+			TierLocked     bool            `json:"tier_locked"`
+			TierLockReason string          `json:"tier_lock_reason"`
+			AccountLabel   string          `json:"account_label"`
+			Workspace      *struct {
 				Kind   string `json:"kind"`
 				Label  string `json:"label"`
 				TeamID int    `json:"team_id"`
@@ -738,22 +747,28 @@ func (a *App) fetchBalanceAndTier(secret string) (*Balance, *balanceMeta, string
 		}
 	}
 	decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out)
+	tm := tierMeta{
+		tier:       out.Data.Tier,
+		tiers:      out.Data.Tiers,
+		locked:     out.Data.TierLocked,
+		lockReason: strings.TrimSpace(out.Data.TierLockReason),
+	}
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized && out.Stopped:
-		return nil, nil, "", nil, connStopped
+		return nil, nil, tierMeta{}, connStopped
 	case resp.StatusCode == http.StatusForbidden && out.AccountDisabled:
-		return nil, nil, "", nil, connDisabled
+		return nil, nil, tierMeta{}, connDisabled
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return nil, nil, "", nil, connExpired
+		return nil, nil, tierMeta{}, connExpired
 	case resp.StatusCode == http.StatusServiceUnavailable:
 		// Hi-fi: keep「能用了」, show soft balance line.
 		msg := strings.TrimSpace(out.Message)
 		if msg == "" {
 			msg = "暂时读不到余额，过一会儿再试。"
 		}
-		return &Balance{Text: msg}, nil, out.Data.Tier, out.Data.Tiers, connOK
+		return &Balance{Text: msg}, nil, tm, connOK
 	case resp.StatusCode != http.StatusOK || decErr != nil || !out.Success:
-		return nil, nil, "", nil, connNetwork
+		return nil, nil, tierMeta{}, connNetwork
 	}
 	meta := &balanceMeta{
 		accountLabel: strings.TrimSpace(out.Data.AccountLabel),
@@ -779,9 +794,9 @@ func (a *App) fetchBalanceAndTier(secret string) (*Balance, *balanceMeta, string
 	s := strings.Trim(string(out.Data.BalanceCNY), `"`)
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
-		return nil, meta, out.Data.Tier, out.Data.Tiers, connOK
+		return nil, meta, tm, connOK
 	}
-	return balanceView(f, out.Data.Low), meta, out.Data.Tier, out.Data.Tiers, connOK
+	return balanceView(f, out.Data.Low), meta, tm, connOK
 }
 
 func normalizeUsageRange(raw string) string {
@@ -938,8 +953,10 @@ func (a *App) switchTier(agent, group string) (string, error) {
 		Success bool   `json:"success"`
 		Message string `json:"message"`
 		Data    struct {
-			Tier  string       `json:"tier"`
-			Tiers []TierOption `json:"tiers"`
+			Tier           string       `json:"tier"`
+			Tiers          []TierOption `json:"tiers"`
+			TierLocked     bool         `json:"tier_locked"`
+			TierLockReason string       `json:"tier_lock_reason"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil || resp.StatusCode != http.StatusOK || !out.Success {
@@ -951,6 +968,23 @@ func (a *App) switchTier(agent, group string) (string, error) {
 	a.connectionMu.Lock()
 	a.invalidateConnectionData()
 	a.connectionMu.Unlock()
+	// Apply the gateway's returned tier state immediately so the UI reflects the
+	// authoritative PUT response even before any follow-up balance refresh completes.
+	a.mu.Lock()
+	for i := range a.statuses {
+		if a.statuses[i].Agent == agent {
+			if strings.TrimSpace(out.Data.Tier) != "" {
+				a.statuses[i].Tier = out.Data.Tier
+			}
+			if len(out.Data.Tiers) > 0 {
+				a.statuses[i].Tiers = append([]TierOption(nil), out.Data.Tiers...)
+			}
+			a.statuses[i].TierLocked = out.Data.TierLocked
+			a.statuses[i].TierLockReason = strings.TrimSpace(out.Data.TierLockReason)
+			break
+		}
+	}
+	a.mu.Unlock()
 	label := group
 	for _, t := range out.Data.Tiers {
 		if t.Name == out.Data.Tier && t.Label != "" {
@@ -970,16 +1004,10 @@ func balanceView(f float64, low bool) *Balance {
 		// W20: one D35 sentence only — no stacked short+long.
 		return &Balance{Text: fmt.Sprintf("欠 ¥%.2f，%s", -c, debtPromptTail()), Low: true, Red: true}
 	case c == 0:
-		hint := "余额用完了，联系客服续上"
-		if !hasSupport() {
-			hint = "余额用完了，开通续费后再用"
-		}
+		hint := "余额已用完，充值后自动恢复"
 		return &Balance{Text: "余额 ¥0.00", Low: true, Hint: hint, Red: true}
 	case c < 10:
-		hint := "余额快用完了，联系客服续上"
-		if !hasSupport() {
-			hint = "余额快用完了，记得续费"
-		}
+		hint := "余额偏低，建议提前充值"
 		return &Balance{Text: fmt.Sprintf("余额 ¥%.2f", c), Low: true, Hint: hint}
 	}
 	return &Balance{Text: fmt.Sprintf("余额 ¥%.2f", c), Low: low}
@@ -1463,7 +1491,7 @@ func (a *App) refreshStatus(withBalance bool) {
 			st.State, st.Badge, st.Button, st.Action = "none", badgeUnconnected, "帮我接上 "+n, "connect"
 		default:
 			// one call per assistant: balance + tier + stopped/expired (boss: on open + manual refresh)
-			b, m, tier, tiers, cs := a.fetchBalanceAndTier(secret)
+			b, m, tm, cs := a.fetchBalanceAndTier(secret)
 			switch cs {
 			case connStopped:
 				st.State, st.Badge, st.Button, st.Action = "stopped", "已停用", "重新接上 "+n, "connect"
@@ -1472,7 +1500,7 @@ func (a *App) refreshStatus(withBalance bool) {
 				st.Note = "这个账户已停用，助手暂时用不了。"
 			case connOK:
 				st.State, st.Badge, st.Button, st.Action = "ok", "能用了", "恢复成原来的样子", "restore"
-				st.Tier, st.Tiers = tier, tiers
+				st.Tier, st.Tiers, st.TierLocked, st.TierLockReason = tm.tier, tm.tiers, tm.locked, tm.lockReason
 				// Bind balance, workspace, accountLabel, today summary, and usage logs
 				// atomically to the same single selected wallet connection.
 				if walletAgent == "" {

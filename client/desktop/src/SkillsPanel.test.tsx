@@ -146,6 +146,7 @@ describe("SkillsPanel", () => {
     );
 
     expect(screen.getByText("官方 Skill 广场")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "精品 Skill 解锁进度" })).toHaveTextContent("累计充值满 ¥30");
     expect(screen.getByText("已安装")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "一键安装 · 论文写作" })).toBeNull();
 

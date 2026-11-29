@@ -2,10 +2,12 @@ package clientruntime
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"net/url"
@@ -16,7 +18,23 @@ import (
 
 var storeMirrorRowPattern = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
 var storeMirrorLinkPattern = regexp.MustCompile(`(?is)<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>\s*([^<]+)\s*</a>`)
+var storeMirrorVersionPattern = regexp.MustCompile(`_([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)_`)
 var sha1Pattern = regexp.MustCompile(`(?i)\b[0-9a-f]{40}\b`)
+var errPackageVersionBelowTarget = errors.New("package version below target")
+
+// versionMeetsTarget reports whether actual reaches or exceeds target.
+// An empty target imposes no minimum version (fresh install).
+func versionMeetsTarget(actual, target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return true
+	}
+	actual = strings.TrimSpace(actual)
+	if actual == "" {
+		return false
+	}
+	return !newerVersion(target, actual)
+}
 
 func allowedMicrosoftCDNHTTP(raw string) bool {
 	u, err := url.Parse(raw)
@@ -109,7 +127,11 @@ func parseStoreMirrorMSIX(body []byte, arch string) (guiRelease, error) {
 		if len(hashes) > 0 {
 			sha1sum = strings.ToLower(hashes[len(hashes)-1])
 		}
-		return guiRelease{URL: u.String(), FallbackURL: fallbackURL, SHA1: sha1sum, Format: "msix"}, nil
+		version := ""
+		if vm := storeMirrorVersionPattern.FindStringSubmatch(name); len(vm) == 2 {
+			version = vm[1]
+		}
+		return guiRelease{URL: u.String(), FallbackURL: fallbackURL, SHA1: sha1sum, Version: version, Format: "msix"}, nil
 	}
 	return guiRelease{}, errors.New("微软商店直连源没有返回适合当前架构的官方安装包")
 }
@@ -169,15 +191,132 @@ func checkMSIXIdentity(identity msixIdentity, agent, arch string) error {
 	return nil
 }
 
-func validateMSIX(file, agent, arch string) error {
+func validateMSIXVersion(file, agent, arch, minVersion string) (msixIdentity, error) {
 	z, e := zip.OpenReader(file)
 	if e != nil {
-		return errors.New("官方安装包格式无效")
+		return msixIdentity{}, errors.New("官方安装包格式无效")
 	}
 	defer z.Close()
 	identity, e := readMSIXIdentity(z.File)
 	if e != nil {
-		return e
+		return msixIdentity{}, e
 	}
-	return checkMSIXIdentity(identity, agent, arch)
+	if e = checkMSIXIdentity(identity, agent, arch); e != nil {
+		return msixIdentity{}, e
+	}
+	if minVersion != "" && !versionMeetsTarget(identity.Version, minVersion) {
+		return identity, fmt.Errorf("%w: 安装包版本 %s 低于目标版本 %s", errPackageVersionBelowTarget, identity.Version, minVersion)
+	}
+	return identity, nil
+}
+
+func validateMSIX(file, agent, arch string) error {
+	_, err := validateMSIXVersion(file, agent, arch, "")
+	return err
+}
+
+type winGUICandidate struct {
+	Source     string
+	DiagSource string
+	StartNote  string
+	Resolve    func(ctx context.Context) (file string, rel guiRelease, ok bool, err error)
+	ProbeVer   func(ctx context.Context, rel guiRelease) (string, error)
+	Download   func(ctx context.Context, rel guiRelease, minVersion string) (string, error)
+}
+
+// selectWindowsGUICandidate walks Windows package sources in priority order,
+// enforcing identity, architecture, and minimum targetVersion when updating.
+// Sources that only carry an older version are skipped so a newer mirror (e.g. R2)
+// or official vendor package is picked; if no source reaches targetVersion,
+// existing installations stay untouched and an explicit error is returned.
+func selectWindowsGUICandidate(
+	ctx context.Context,
+	agent, arch, targetVersion string,
+	candidates []winGUICandidate,
+	progress func(string),
+	diag func(stage, source string, err error),
+) (string, string, error) {
+	var lastErr error
+	sawStaleVersion := false
+
+	for _, c := range candidates {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		file, rel, ok, resolveErr := c.Resolve(ctx)
+		if resolveErr != nil {
+			if ctx.Err() != nil {
+				return "", "", ctx.Err()
+			}
+			if diag != nil {
+				diag("metadata", c.DiagSource, resolveErr)
+			}
+			lastErr = resolveErr
+			continue
+		}
+		if !ok {
+			continue
+		}
+		// Local pre-packaged file (e.g. offline bundle): validate before accepting.
+		if file != "" {
+			if _, err := validateMSIXVersion(file, agent, arch, targetVersion); err != nil {
+				if errors.Is(err, errPackageVersionBelowTarget) {
+					sawStaleVersion = true
+				}
+				if diag != nil {
+					diag("verify", c.DiagSource, err)
+				}
+				lastErr = err
+				continue
+			}
+			return file, c.Source, nil
+		}
+		// Fast pre-download version check: skip sources known to be older than targetVersion.
+		if targetVersion != "" {
+			knownVer := strings.TrimSpace(rel.Version)
+			if knownVer == "" && c.ProbeVer != nil {
+				if probed, err := c.ProbeVer(ctx, rel); err == nil {
+					knownVer = strings.TrimSpace(probed)
+				}
+			}
+			if knownVer != "" && !versionMeetsTarget(knownVer, targetVersion) {
+				err := fmt.Errorf("%w: %s 当前为 %s，低于目标版本 %s", errPackageVersionBelowTarget, c.DiagSource, knownVer, targetVersion)
+				sawStaleVersion = true
+				if diag != nil {
+					diag("version-skip", c.DiagSource, err)
+				}
+				lastErr = err
+				continue
+			}
+		}
+		if c.StartNote != "" && progress != nil {
+			progress(c.StartNote)
+		}
+		dlFile, dlErr := c.Download(ctx, rel, targetVersion)
+		if dlErr != nil {
+			if ctx.Err() != nil {
+				return "", "", ctx.Err()
+			}
+			if errors.Is(dlErr, errPackageVersionBelowTarget) {
+				sawStaleVersion = true
+			}
+			if diag != nil {
+				diag("download", c.DiagSource, dlErr)
+			}
+			lastErr = dlErr
+			continue
+		}
+		return dlFile, c.Source, nil
+	}
+
+	if ctx.Err() != nil {
+		return "", "", ctx.Err()
+	}
+	if targetVersion != "" && sawStaleVersion {
+		return "", "", fmt.Errorf("可用安装源暂未提供目标版本 %s，已保留当前已安装版本", targetVersion)
+	}
+	if lastErr != nil {
+		return "", "", lastErr
+	}
+	return "", "", errors.New("没有找到可用的官方桌面安装包")
 }

@@ -18,34 +18,19 @@ import (
 	"time"
 )
 
-const npmMirror = "https://registry.npmmirror.com"
+const (
+	npmMirror   = "https://registry.npmmirror.com"
+	npmOfficial = "https://registry.npmjs.org"
+)
 
 var downloadHosts = map[string]bool{
 	"registry.npmmirror.com": true, "npmmirror.com": true, "cdn.npmmirror.com": true,
+	"registry.npmjs.org": true,
 	"nodejs.org": true, "formulae.brew.sh": true, "mirrors.tuna.tsinghua.edu.cn": true,
 	"downloads.claude.ai": true, "claude.ai": true, "persistent.oaistatic.com": true,
 	"store.rg-adguard.net":         true,
 	"dl.delivery.mp.microsoft.com": true, "tlu.dl.delivery.mp.microsoft.com": true,
 	"api.github.com": true, "raw.githubusercontent.com": true,
-	// Third-party mirror of the vendors' own desktop archives, manifest
-	// identity compared on 2026-10-29 and reachable directly from mainland China
-	// where claude.ai is geo-blocked. Package integrity is still enforced after
-	// download by the MSIX identity/signature and macOS codesign/spctl checks.
-	"claudeapp.agentsmirror.com": true, "codexapp.agentsmirror.com": true,
-	"claudeapp-r2.agentsmirror.com": true, "codexapp-r2.agentsmirror.com": true,
-	// Presigned redirect target of the mirror's mainland-China object-storage node.
-	"fgws3-ocloud.ihep.ac.cn": true,
-}
-
-func isAgentsMirrorSubdomain(host string) bool {
-	if !strings.HasSuffix(host, ".agentsmirror.com") {
-		return false
-	}
-	sub := strings.TrimSuffix(host, ".agentsmirror.com")
-	if sub == "" || strings.Contains(sub, ".") {
-		return false
-	}
-	return strings.HasPrefix(sub, "claudeapp") || strings.HasPrefix(sub, "codexapp")
 }
 
 func allowedDownloadURL(raw string) bool {
@@ -54,7 +39,7 @@ func allowedDownloadURL(raw string) bool {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	return downloadHosts[host] || isAgentsMirrorSubdomain(host)
+	return downloadHosts[host]
 }
 
 // allowedOverrideMirrorURL allows HTTPS URLs configured by the site operator in
@@ -120,19 +105,28 @@ func (d *toolDownloader) metadata(ctx context.Context, raw string, target any) e
 	if !d.allow(raw) {
 		return errors.New("download source rejected")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	r, _ := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	r, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, raw, nil)
 	r.Header.Set("User-Agent", "JieshangAI-Installer/0.2")
 	response, err := d.client.Do(r)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("%w: metadata", errInstallNetwork)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("%w: metadata status %d", errInstallNetwork, response.StatusCode)
 	}
-	return json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(target)
+	if err := json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(target); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	return nil
 }
 
 type stalledBody struct {

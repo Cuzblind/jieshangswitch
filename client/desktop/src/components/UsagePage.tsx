@@ -1,4 +1,4 @@
-import { memo, useRef } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Coins, Hash, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -184,6 +184,11 @@ function RangeTabs({
 
 const ActivityHeatmap = memo(function ActivityHeatmap({ days }: { days?: UsageHeatmapDay[] }) {
   const { weeks, monthMarkers } = buildHeatmapWeeks(days ?? []);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [weeks.length]);
   return (
     <Elevated offset={2} shadowLevel={1} className="rounded-xl">
       <Card className="flex flex-col gap-3 rounded-xl p-4" aria-label="年度活跃度热力图" role="region">
@@ -194,13 +199,13 @@ const ActivityHeatmap = memo(function ActivityHeatmap({ days }: { days?: UsageHe
           <div className="flex items-center gap-1.5">
             <span className={cn(typeClass("micro"), "text-muted-foreground")}>少</span>
             {([0, 1, 2, 3, 4] as const).map((lvl) => (
-              <span key={lvl} className={cn("size-2.5 rounded-[2px]", HEATMAP_LEVEL_CLASS[lvl])} aria-hidden="true" />
+              <span key={lvl} className={cn("size-[9px] rounded-[2px]", HEATMAP_LEVEL_CLASS[lvl])} aria-hidden="true" />
             ))}
             <span className={cn(typeClass("micro"), "text-muted-foreground")}>多</span>
           </div>
         </div>
 
-        <div className="overflow-x-auto pb-1">
+        <div ref={scrollRef} className="overflow-x-auto pb-1">
           <TooltipProvider delayDuration={80} skipDelayDuration={250} disableHoverableContent>
             <div className="inline-flex flex-col gap-1.5 min-w-max">
               <div className="relative h-4">
@@ -208,7 +213,7 @@ const ActivityHeatmap = memo(function ActivityHeatmap({ days }: { days?: UsageHe
                   <span
                     key={`${m.weekIndex}-${m.label}`}
                     className={cn(typeClass("micro"), "absolute text-muted-foreground")}
-                    style={{ left: `${m.weekIndex * 13}px` }}
+                    style={{ left: `${m.weekIndex * 11}px` }}
                   >
                     {m.label}
                   </span>
@@ -217,7 +222,7 @@ const ActivityHeatmap = memo(function ActivityHeatmap({ days }: { days?: UsageHe
               <div
                 role="grid"
                 aria-label="近 365 天活跃度日历，使用方向键浏览日期"
-                className="flex gap-[3px]"
+                className="flex gap-[2px]"
                 onKeyDown={(e) => {
                   const target = e.target as HTMLElement | null;
                   const idxAttr = target?.getAttribute("data-heatmap-idx");
@@ -244,7 +249,7 @@ const ActivityHeatmap = memo(function ActivityHeatmap({ days }: { days?: UsageHe
                 {weeks.map((week, wi) => {
                   const baseIdx = wi * 7;
                   return (
-                    <div key={wi} className="flex flex-col gap-[3px]">
+                    <div key={wi} className="flex flex-col gap-[2px]">
                       {week.map((cell, di) => {
                         const flatIdx = baseIdx + di;
                         return (
@@ -262,7 +267,7 @@ const ActivityHeatmap = memo(function ActivityHeatmap({ days }: { days?: UsageHe
                               data-heatmap-idx={flatIdx}
                               aria-label={`${cell.date} ${cell.requests} 次请求`}
                               className={cn(
-                                "block size-[10px] rounded-[2px] transition-opacity duration-80 hover:opacity-80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                                "block size-[9px] rounded-[2px] transition-opacity duration-80 hover:opacity-80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                                 HEATMAP_LEVEL_CLASS[cell.level],
                               )}
                             />
@@ -298,8 +303,31 @@ export function UsagePage({
   onRefresh: () => void;
   onGoHome: () => void;
 }) {
+  const [modelFilter, setModelFilter] = useState("all");
   const rangeLabel = RANGES.find((r) => r.value === range)?.label ?? "24小时";
   const matched = !!usage && usage.range === range;
+  const logs = useMemo(() => (matched ? (usage?.logs ?? []) : []), [matched, usage?.logs]);
+
+  const modelBreakdown = useMemo(() => {
+    const map = new Map<string, { model: string; cost: number; requests: number; tokens: number }>();
+    for (const row of logs) {
+      const key = row.model || "未知模型";
+      const cur = map.get(key) ?? { model: key, cost: 0, requests: 0, tokens: 0 };
+      const parsed = Number.parseFloat(row.costCny);
+      if (Number.isFinite(parsed)) cur.cost += parsed;
+      cur.requests += 1;
+      cur.tokens += (row.promptTokens || 0) + (row.completionTokens || 0);
+      map.set(key, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.cost - a.cost || b.requests - a.requests);
+  }, [logs]);
+
+  const activeModelFilter = modelFilter !== "all" && modelBreakdown.some((m) => m.model === modelFilter) ? modelFilter : "all";
+  const filteredLogs = useMemo(
+    () => (activeModelFilter === "all" ? logs : logs.filter((r) => (r.model || "未知模型") === activeModelFilter)),
+    [logs, activeModelFilter],
+  );
+  const maxModelCost = modelBreakdown[0]?.cost || 0;
 
   if (!anyConnected) {
     return (
@@ -319,7 +347,6 @@ export function UsagePage({
     );
   }
 
-  const logs = matched ? (usage?.logs ?? []) : [];
   const totalRequests = matched ? (usage?.requests ?? 0) : 0;
   const totalTokens = matched ? (usage?.tokens ?? 0) : 0;
   const promptTokens = matched ? (usage?.promptTokens ?? 0) : 0;
@@ -412,15 +439,74 @@ export function UsagePage({
 
       <ActivityHeatmap days={usage?.heatmap} />
 
+      {modelBreakdown.length > 1 && (
+        <Elevated offset={2} shadowLevel={1} className="rounded-xl">
+          <Card className="flex flex-col gap-2.5 rounded-xl p-4" aria-label="按模型花费分布" role="region">
+            <div className="flex items-center justify-between gap-2">
+              <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                近期模型花费分布
+              </span>
+              <span className={cn(typeClass("micro"), "text-muted-foreground")}>
+                点击模型可筛选下方日志
+              </span>
+            </div>
+            <div className="flex flex-col gap-2">
+              {modelBreakdown.slice(0, 5).map((item) => {
+                const ratio = maxModelCost > 0 ? Math.max(6, Math.round((item.cost / maxModelCost) * 100)) : 100;
+                const selected = activeModelFilter === item.model;
+                return (
+                  <button
+                    key={item.model}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setModelFilter(selected ? "all" : item.model)}
+                    className={cn(
+                      "flex flex-col gap-1 rounded-lg px-2.5 py-1.5 text-left transition-colors",
+                      selected ? "bg-surface-2 ring-1 ring-border" : "hover:bg-hover",
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={cn(typeClass("caption"), "truncate font-mono text-foreground")}>
+                        {item.model}
+                      </span>
+                      <span className={cn(typeClass("micro"), "shrink-0 tabular-nums text-muted-foreground")}>
+                        ¥{item.cost.toFixed(2)} · {item.requests} 次 · {formatCompactTokens(item.tokens)}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
+                      <div
+                        className={cn("h-full rounded-full", selected ? "bg-fluid-accent" : "bg-primary/70")}
+                        style={{ width: `${ratio}%` }}
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </Card>
+        </Elevated>
+      )}
+
       {/* Recent Request Logs Table */}
       <Elevated offset={2} shadowLevel={1} className="rounded-xl">
         <Card className="flex flex-col gap-3 rounded-xl p-4" aria-label="最近请求日志" role="region">
-          <div className="flex items-center justify-between gap-2">
-            <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-              最近请求日志
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                最近请求日志
+              </span>
+              {activeModelFilter !== "all" && (
+                <button
+                  type="button"
+                  onClick={() => setModelFilter("all")}
+                  className={cn(typeClass("micro"), "rounded-md bg-surface-2 px-2 py-0.5 font-mono text-foreground ring-1 ring-border hover:bg-hover")}
+                >
+                  {activeModelFilter} ×
+                </button>
+              )}
+            </div>
             <Badge variant="solid" color="gray" size="compact">
-              {logs.length > 0 ? `最新 ${logs.length} 条` : "暂无记录"}
+              {filteredLogs.length > 0 ? `最新 ${filteredLogs.length} 条` : "暂无记录"}
             </Badge>
           </div>
 
@@ -435,14 +521,14 @@ export function UsagePage({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {logs.length === 0 ? (
+              {filteredLogs.length === 0 ? (
                 <TableEmpty
                   columns={5}
                   title="该时间段暂无请求记录"
                   description="在 Claude Code 或 Codex 中发出对话后，这里会自动展示模型、Token 与费用明细。"
                 />
               ) : (
-                logs.map((row, index) => (
+                filteredLogs.map((row, index) => (
                   <TableRow key={row.id} index={index}>
                     <TableCell className="whitespace-nowrap tabular-nums">
                       {formatLogTime(row.createdAt)}

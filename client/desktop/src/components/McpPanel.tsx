@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
-import { Globe, Plus, SquareTerminal } from "lucide-react";
+import { AlertTriangle, Code2, Globe, Plus, Sparkles, SquareTerminal } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Banner, BannerDescription, BannerTitle } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
@@ -101,21 +102,116 @@ function summary(s: McpServer): string {
   return [s.command, ...(s.args ?? [])].join(" ");
 }
 
+const MCP_PRESETS: Array<{ label: string; desc: string; draft: Draft }> = [
+  {
+    label: "Fetch 网页抓取",
+    desc: "读取网页与在线文档正文",
+    draft: { id: "", name: "fetch", type: "stdio", command: "uvx", args: "mcp-server-fetch", env: "", cwd: "", url: "", headers: "" },
+  },
+  {
+    label: "Playwright 浏览器",
+    desc: "让助手操作浏览器与截图",
+    draft: { id: "", name: "playwright", type: "stdio", command: "npx", args: "-y\n@playwright/mcp@latest", env: "", cwd: "", url: "", headers: "" },
+  },
+  {
+    label: "Filesystem 文件读写",
+    desc: "访问指定本地目录文件",
+    draft: { id: "", name: "filesystem", type: "stdio", command: "npx", args: "-y\n@modelcontextprotocol/server-filesystem\n/path/to/dir", env: "", cwd: "", url: "", headers: "" },
+  },
+  {
+    label: "Sequential Thinking",
+    desc: "结构化分步推理复杂问题",
+    draft: { id: "", name: "sequential-thinking", type: "stdio", command: "npx", args: "-y\n@modelcontextprotocol/server-sequential-thinking", env: "", cwd: "", url: "", headers: "" },
+  },
+];
+
+function parseMcpJsonSnippet(raw: string): Draft | string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return "JSON 格式有误，请粘贴完整的 mcpServers 或单个服务配置。";
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return "请粘贴 JSON 对象。";
+  }
+  const obj = parsed as Record<string, unknown>;
+  let name = "";
+  let spec: Record<string, unknown> = obj;
+  if (obj.mcpServers && typeof obj.mcpServers === "object" && !Array.isArray(obj.mcpServers)) {
+    const entries = Object.entries(obj.mcpServers as Record<string, unknown>);
+    if (entries.length === 0) return "mcpServers 里没有找到服务配置。";
+    const [firstName, firstVal] = entries[0];
+    if (!firstVal || typeof firstVal !== "object" || Array.isArray(firstVal)) {
+      return "mcpServers 里的服务项必须是对象。";
+    }
+    name = firstName;
+    spec = firstVal as Record<string, unknown>;
+  } else if (!("command" in obj) && !("url" in obj)) {
+    const entries = Object.entries(obj);
+    if (entries.length === 1 && entries[0][1] && typeof entries[0][1] === "object" && !Array.isArray(entries[0][1])) {
+      name = entries[0][0];
+      spec = entries[0][1] as Record<string, unknown>;
+    }
+  }
+  const toPairs = (val: unknown) =>
+    val && typeof val === "object" && !Array.isArray(val)
+      ? Object.entries(val as Record<string, unknown>)
+          .map(([k, v]) => `${k}=${String(v ?? "")}`)
+          .join("\n")
+      : "";
+  if (typeof spec.url === "string" && spec.url.trim()) {
+    const rawType = String(spec.type ?? spec.transport ?? "").toLowerCase();
+    const type: Transport = rawType === "sse" ? "sse" : "http";
+    return {
+      id: "",
+      name: name || String(spec.name ?? "custom-mcp"),
+      type,
+      command: "",
+      args: "",
+      env: "",
+      cwd: "",
+      url: spec.url.trim(),
+      headers: toPairs(spec.headers),
+    };
+  }
+  if (typeof spec.command === "string" && spec.command.trim()) {
+    const args = Array.isArray(spec.args) ? spec.args.map((a) => String(a)).join("\n") : "";
+    return {
+      id: "",
+      name: name || String(spec.name ?? "custom-mcp"),
+      type: "stdio",
+      command: spec.command.trim(),
+      args,
+      env: toPairs(spec.env),
+      cwd: typeof spec.cwd === "string" ? spec.cwd : "",
+      url: "",
+      headers: "",
+    };
+  }
+  return "未识别到 command 或 url 字段，请检查粘贴的 MCP JSON。";
+}
+
 // MCP servers are stored locally and written into ~/.claude.json or
 // ~/.codex/config.toml by the engine only while enabled.
 export function McpPanel({
   agent,
   servers,
   busy,
+  claudeRunning = false,
   run,
 }: {
   agent: Agent;
   servers: McpServer[];
   busy: boolean;
+  claudeRunning?: boolean;
   run: Run;
 }) {
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [jsonImportOpen, setJsonImportOpen] = useState(false);
+  const [jsonInput, setJsonInput] = useState("");
   const [formError, setFormError] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState("");
   const transportRef = useRef<HTMLDivElement>(null);
   const transportHover = useFluidHover(transportRef, { axis: "x" });
   const shape = useShape();
@@ -140,6 +236,15 @@ export function McpPanel({
       <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
         启用后写入 {target}；第一次改动前会自动备份原文件。你自己加的服务不会被覆盖。
       </p>
+
+      {claudeRunning && (
+        <Banner status="warning" contrast="low" size="compact" icon={AlertTriangle}>
+          <BannerTitle>检测到 Claude Code 正在运行</BannerTitle>
+          <BannerDescription>
+            修改 MCP 配置前请先关闭 Claude Code，否则正在运行的进程可能会覆盖刚写入的配置。
+          </BannerDescription>
+        </Banner>
+      )}
 
       {servers.length === 0 && draft === null && (
         <Elevated offset={2} shadowLevel={1} className="rounded-xl">
@@ -212,14 +317,33 @@ export function McpPanel({
                         {s.enabled ? "停用" : "启用"}
                         <span className="sr-only"> · {s.name}</span>
                       </Button>
-                      <Button
-                        variant="ghost"
-                        size="compact"
-                        disabled={busy}
-                        onClick={() => void run("mcp-delete", { promptId: s.id })}
-                      >
-                        删除<span className="sr-only"> · {s.name}</span>
-                      </Button>
+                      {confirmDeleteId === s.id ? (
+                        <div className="flex items-center gap-1">
+                          <Button
+                            variant="destructive"
+                            size="compact"
+                            disabled={busy}
+                            onClick={() => {
+                              setConfirmDeleteId("");
+                              void run("mcp-delete", { promptId: s.id });
+                            }}
+                          >
+                            确认删除
+                          </Button>
+                          <Button variant="ghost" size="compact" onClick={() => setConfirmDeleteId("")}>
+                            取消
+                          </Button>
+                        </div>
+                      ) : (
+                        <Button
+                          variant="ghost"
+                          size="compact"
+                          disabled={busy}
+                          onClick={() => setConfirmDeleteId(s.id)}
+                        >
+                          删除<span className="sr-only"> · {s.name}</span>
+                        </Button>
+                      )}
                     </div>
                   )}
                 </li>
@@ -230,18 +354,101 @@ export function McpPanel({
       )}
 
       {draft === null ? (
-        <div>
-          <Button
-            variant="tertiary"
-            leadingIcon={Plus}
-            disabled={busy}
-            onClick={() => {
-              setFormError("");
-              setDraft(blank);
-            }}
-          >
-            添加 MCP 服务
-          </Button>
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="tertiary"
+              leadingIcon={Plus}
+              disabled={busy}
+              onClick={() => {
+                setFormError("");
+                setJsonImportOpen(false);
+                setDraft(blank);
+              }}
+            >
+              添加 MCP 服务
+            </Button>
+            <Button
+              variant="ghost"
+              leadingIcon={Code2}
+              disabled={busy}
+              onClick={() => {
+                setFormError("");
+                setJsonImportOpen((v) => !v);
+              }}
+            >
+              从 JSON 导入
+            </Button>
+          </div>
+
+          {jsonImportOpen && (
+            <Elevated offset={2} shadowLevel={1} className="rounded-xl">
+              <Card className="flex flex-col gap-2.5 rounded-xl p-4">
+                <Field>
+                  <FieldLabel htmlFor="mcp-json-import">粘贴标准 MCP JSON（支持 mcpServers 结构）</FieldLabel>
+                  <Textarea
+                    id="mcp-json-import"
+                    rows={5}
+                    value={jsonInput}
+                    placeholder={'{\n  "mcpServers": {\n    "fetch": { "command": "uvx", "args": ["mcp-server-fetch"] }\n  }\n}'}
+                    onChange={(e) => setJsonInput(e.target.value)}
+                  />
+                </Field>
+                {formError && <FieldError>{formError}</FieldError>}
+                <div className="flex items-center justify-end gap-2">
+                  <Button type="button" variant="ghost" size="compact" onClick={() => setJsonImportOpen(false)}>
+                    取消
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="compact"
+                    disabled={!jsonInput.trim()}
+                    onClick={() => {
+                      const res = parseMcpJsonSnippet(jsonInput);
+                      if (typeof res === "string") {
+                        setFormError(res);
+                        return;
+                      }
+                      setFormError("");
+                      setJsonImportOpen(false);
+                      setJsonInput("");
+                      setDraft(res);
+                    }}
+                  >
+                    解析并填充表单
+                  </Button>
+                </div>
+              </Card>
+            </Elevated>
+          )}
+
+          <div className="flex flex-col gap-2 pt-1">
+            <span className={cn(typeClass("caption"), "inline-flex items-center gap-1.5 text-muted-foreground")}>
+              <Sparkles size={13} aria-hidden="true" />
+              常用精选模板（点击一键填好参数）
+            </span>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {MCP_PRESETS.map((preset) => (
+                <button
+                  key={preset.draft.name}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setFormError("");
+                    setJsonImportOpen(false);
+                    setDraft({ ...preset.draft });
+                  }}
+                  className="flex flex-col items-start gap-0.5 rounded-lg border border-border bg-surface-1 px-3 py-2 text-left transition-colors hover:bg-hover disabled:opacity-50"
+                >
+                  <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                    {preset.label}
+                  </span>
+                  <span className={cn(typeClass("micro"), "text-muted-foreground")}>{preset.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       ) : (
         <Elevated offset={2} shadowLevel={2} className="rounded-xl">

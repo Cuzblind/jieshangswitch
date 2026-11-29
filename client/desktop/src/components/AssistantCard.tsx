@@ -1,9 +1,9 @@
 import { useRef } from "react";
 import {
   Activity,
+  AlertCircle,
   ArrowUpRight,
   CheckCircle2,
-  Circle,
   Download,
   Loader2,
   MessageSquare,
@@ -13,7 +13,6 @@ import {
   Wrench,
 } from "lucide-react";
 import { Badge, type BadgeColor } from "@/components/ui/badge";
-import { Banner, BannerDescription, BannerTitle } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { FluidHoverHighlight } from "@/components/fluid-hover-highlight";
@@ -22,17 +21,26 @@ import { InstallSteps } from "@/components/InstallSteps";
 import { useFluidHover } from "@/hooks/use-fluid-hover";
 import { Elevated } from "@/lib/elevated";
 import { fontWeights } from "@/lib/font-weight";
+import type { IconComponent } from "@/lib/icon-context";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
 import type { Action, Agent, DesktopState } from "@/lib/desktop";
 
+const SpinningLoader: IconComponent = ({ className, ...props }) => (
+  <Loader2 {...props} className={cn(className, "animate-spin")} />
+);
+
 type Tool = NonNullable<DesktopState["tools"]>[number];
 
 const TIER_HINTS: Record<string, string> = {
-  economy: "倍率更低，适合日常问答与轻度任务",
-  balanced: "速度与成本均衡，适合绝大多数日常开发与写作",
-  stable: "高可用通道，适合长上下文与重要复杂任务",
+  economy: "价格最低，适合日常问答与轻度任务",
+  balanced: "价格和速度都不错，大多数人用这个",
+  stable: "很少卡顿，适合赶时间或重要复杂任务",
+  省钱: "价格最低，适合日常问答与轻度任务",
+  均衡: "价格和速度都不错，大多数人用这个",
+  优选: "很少卡顿，适合赶时间或重要复杂任务",
+  稳定: "很少卡顿，适合赶时间或重要复杂任务",
 };
 
 function statusBadgeColor(state?: string, checking?: boolean): BadgeColor {
@@ -69,6 +77,7 @@ function ComponentRow({
   version,
   available = true,
   pending = false,
+  installing = false,
   install,
 }: {
   icon: typeof Monitor;
@@ -77,6 +86,7 @@ function ComponentRow({
   version?: string;
   available?: boolean;
   pending?: boolean;
+  installing?: boolean;
   // Shown in place of "待安装" when this component can be installed on its own.
   install?: { name: string; disabled: boolean; onClick: () => void };
 }) {
@@ -97,6 +107,10 @@ function ComponentRow({
         ) : installed ? (
           <Badge variant="ghost" color="green" size="compact">
             {version || "已安装"}
+          </Badge>
+        ) : installing ? (
+          <Badge variant="ghost" color="amber" size="compact">
+            安装中…
           </Badge>
         ) : install ? (
           <Button
@@ -119,31 +133,90 @@ function ComponentRow({
   );
 }
 
+const TIER_SHORT_LABELS: Record<string, string> = {
+  economy: "省钱",
+  balanced: "均衡",
+  stable: "优选",
+  省钱: "省钱",
+  均衡: "均衡",
+  优选: "优选",
+  稳定: "优选",
+};
+
 function TierSelector({
   agent,
   name,
   tier,
   tiers,
+  tierLocked = false,
+  tierLockReason,
   disabled,
   onSwitchTier,
 }: {
   agent: Agent;
   name: string;
   tier?: string;
-  tiers: NonNullable<NonNullable<DesktopState["statuses"]>[number]["tiers"]>;
+  tiers?: NonNullable<NonNullable<DesktopState["statuses"]>[number]["tiers"]>;
+  tierLocked?: boolean;
+  tierLockReason?: string;
   disabled: boolean;
-  onSwitchTier: (agent: Agent, tier: string) => void;
+  onSwitchTier?: (agent: Agent, tier: string) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const hover = useFluidHover(containerRef, { axis: "x" });
   const shape = useShape();
-  const activeTier = tiers.find((t) => t.name === tier) ?? tiers[0];
-  const hint = activeTier ? TIER_HINTS[activeTier.name] : "";
+  const list = tiers ?? [];
+  const activeTier = list.find((t) => t.name === tier) ?? list[0];
+  const activeLabel = activeTier?.label === "稳定"
+    ? "优选"
+    : activeTier?.label || (tier ? (TIER_SHORT_LABELS[tier] ?? tier) : "");
+  const hint = activeTier
+    ? activeTier.hint || TIER_HINTS[activeTier.label] || TIER_HINTS[activeTier.name] || ""
+    : tier
+      ? TIER_HINTS[tier] || ""
+      : "";
+
+  if (tierLocked) {
+    return (
+      <div
+        data-tier-locked
+        className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className={cn(typeClass("caption"), "text-muted-foreground")}>
+              当前线路{activeLabel ? ` · ${activeLabel}` : ""}
+            </span>
+            {activeTier?.discount && (
+              <span className={cn(typeClass("micro"), "rounded bg-background px-1.5 py-0.5 tabular-nums text-muted-foreground ring-1 ring-border/70")}>
+                {activeTier.discount}
+              </span>
+            )}
+          </div>
+          <Badge variant="solid" color="gray" size="compact">
+            团队已锁定
+          </Badge>
+        </div>
+        <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
+          {tierLockReason || "团队已锁定默认线路，如需调整请联系管理员。"}
+        </p>
+      </div>
+    );
+  }
+
+  if (list.length <= 1 || !onSwitchTier) return null;
 
   return (
-    <div className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70">
+    <div className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70">
       <div className="flex items-center justify-between gap-2">
-        <span className={cn(typeClass("caption"), "text-muted-foreground")}>当前线路</span>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className={cn(typeClass("caption"), "text-muted-foreground")}>当前线路</span>
+          {activeTier?.discount && (
+            <span className={cn(typeClass("micro"), "rounded bg-background px-1.5 py-0.5 tabular-nums text-muted-foreground ring-1 ring-border/70")}>
+              {activeTier.discount}
+            </span>
+          )}
+        </div>
         {activeTier?.recommended && (
           <Badge variant="solid" color="accent" size="compact">
             推荐
@@ -158,7 +231,7 @@ function TierSelector({
         {...hover.handlers}
       >
         <FluidHoverHighlight hover={hover} className={cn(shape.bg, "z-0")} />
-        {tiers.map((t, index) => {
+        {list.map((t, index) => {
           const active = t.name === tier;
           return (
             <button
@@ -171,10 +244,10 @@ function TierSelector({
                 if (!active) onSwitchTier(agent, t.name);
               }}
               className={cn(
-                "relative z-10 flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap transition-colors duration-80 disabled:opacity-50",
+                "relative z-10 flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap transition-none disabled:opacity-50",
                 typeClass("caption"),
                 active
-                  ? "bg-active text-foreground"
+                  ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border"
                   : "text-muted-foreground hover:text-foreground",
               )}
               style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
@@ -185,6 +258,9 @@ function TierSelector({
         })}
       </div>
       {hint && <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>{hint}</p>}
+      <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
+        切换后，此助手的后续请求按新线路计费
+      </p>
     </div>
   );
 }
@@ -270,8 +346,9 @@ export function AssistantCard({
   const desktopInstallPrimary = ready && needsDesktop && !task?.busy;
   const pending = !tool || checking;
   const showCheck = !checking && !!s && !missing && !needsInstall && s.state !== "none";
-  const primaryLeadingIcon = checking
-    ? Loader2
+  const primaryBusy = !!task?.busy && !cliUsableWhileGuiInstalls;
+  const primaryLeadingIcon = primaryBusy || checking
+    ? SpinningLoader
     : ready
       ? SquareTerminal
       : missing || needsInstall
@@ -281,6 +358,9 @@ export function AssistantCard({
           : ArrowUpRight;
 
   const isPrimaryCta = !desktopReady && !desktopInstallPrimary && !demotePrimary;
+  const rawError = !task?.busy ? (task?.error || failure?.message || "") : "";
+  const errorCode = failure?.nativeCode || failure?.code || "";
+  const showErrorCode = !!errorCode && !rawError.toUpperCase().includes(errorCode.toUpperCase());
 
   return (
     <Elevated offset={2} shadowLevel={2} className="flex flex-col rounded-xl">
@@ -311,83 +391,153 @@ export function AssistantCard({
                 </div>
               </div>
             </div>
-            <CardDescription className={cn(typeClass("body"), "mt-2 text-muted-foreground")}>
+            <CardDescription className={cn(typeClass("body"), "mt-2 min-h-[2.4rem] text-muted-foreground")}>
               {s?.note || description}
             </CardDescription>
           </CardHeader>
 
           <CardContent className="flex flex-1 flex-col gap-3 p-0">
-            <ul className="m-0 flex flex-col p-0 list-none" aria-label={`${name} 组件`}>
-              <ComponentRow
-                icon={SquareTerminal}
-                label="命令行"
-                installed={!!tool?.cliInstalled}
-                version={tool?.cliVersion}
-                pending={pending}
-              />
-              <ComponentRow
-                icon={Monitor}
-                label="桌面版"
-                installed={!!tool?.guiInstalled}
-                version={tool?.guiVersion}
-                available={tool?.guiAvailable ?? true}
-                pending={!tool || guiChecking}
-                install={
-                  needsDesktop && !desktopInstallPrimary
-                    ? { name, disabled: off || !!task?.busy, onClick: () => act("install-suite", agent) }
-                    : undefined
-                }
-              />
-            </ul>
-
-            {failure && (!task?.error || task.error !== failure.message) && (
-              <Banner status="error" contrast="low" size="compact">
-                <BannerTitle>{failure.message}</BannerTitle>
-                <BannerDescription>错误码：{failure.nativeCode || failure.code}</BannerDescription>
-              </Banner>
+            {!pending && !guiChecking && tool?.cliInstalled && (tool.guiInstalled || !tool.guiAvailable) && !task?.busy ? (
+              <div
+                aria-label={`${name} 组件`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2/70 px-3 py-2 ring-1 ring-border/60"
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                  <span className={cn(typeClass("micro"), "inline-flex items-center gap-1 tabular-nums")}>
+                    <SquareTerminal size={12} aria-hidden="true" className="text-foreground" />
+                    命令行 <span className="font-mono text-foreground">{tool.cliVersion || "已装"}</span>
+                  </span>
+                  {tool.guiAvailable && (
+                    <span className={cn(typeClass("micro"), "inline-flex items-center gap-1 tabular-nums")}>
+                      <Monitor size={12} aria-hidden="true" className="text-foreground" />
+                      桌面版 <span className="font-mono text-foreground">{tool.guiVersion || "已装"}</span>
+                    </span>
+                  )}
+                </div>
+                {tool.updateAvailable ? (
+                  <Badge variant="solid" color="accent" size="compact">
+                    可升级 {tool.latestCli || tool.latestGui || ""}
+                  </Badge>
+                ) : (
+                  <span className={cn(typeClass("micro"), "inline-flex items-center gap-1 text-success")}>
+                    <CheckCircle2 size={12} aria-hidden="true" />
+                    组件已就绪
+                  </span>
+                )}
+              </div>
+            ) : (
+              <ul className="m-0 flex flex-col p-0 list-none" aria-label={`${name} 组件`}>
+                <ComponentRow
+                  icon={SquareTerminal}
+                  label="命令行"
+                  installed={!!tool?.cliInstalled}
+                  version={tool?.cliVersion}
+                  pending={pending}
+                  installing={!!task?.busy && !tool?.cliInstalled}
+                />
+                <ComponentRow
+                  icon={Monitor}
+                  label="桌面版"
+                  installed={!!tool?.guiInstalled}
+                  version={tool?.guiVersion}
+                  available={tool?.guiAvailable ?? true}
+                  pending={!tool || guiChecking}
+                  installing={!!task?.busy && !tool?.guiInstalled}
+                  install={
+                    needsDesktop && !desktopInstallPrimary && !task?.busy
+                      ? { name, disabled: off, onClick: () => act("install-suite", agent) }
+                      : undefined
+                  }
+                />
+              </ul>
             )}
 
-            {task?.busy && <InstallSteps busy phase={running?.phase} source={running?.source} />}
-
-            {task && (
-              <div
-                role={task.error ? "alert" : "status"}
-                className={cn(
-                  "flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2",
-                  typeClass("caption"),
-                  task.error ? "bg-destructive-light text-destructive" : "bg-surface-2 text-muted-foreground",
-                )}
-              >
-                <span className="min-w-0 flex-1">
-                  {task.error || task.line}
-                  {task.error && failure && (failure.nativeCode || failure.code) ? `（错误码：${failure.nativeCode || failure.code}）` : ""}
+            {!ready && !checking && !needsInstall && !missing && !needsRepair && !disabled && !task?.busy && !rawError && (
+              <div className="flex flex-col gap-1.5 rounded-lg bg-surface-2/70 px-3 py-2.5 ring-1 ring-border/60">
+                <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                  一键接上后自动完成
                 </span>
-                <div className="flex items-center gap-1">
-                  {task.busy && (
-                    <Button variant="ghost" size="compact" disabled={cancelling} onClick={() => cancelInstall(agent)}>
-                      取消安装
-                    </Button>
-                  )}
-                  {!task.busy && (task.error || task.cancelled) && (
-                    <Button variant="primary" size="compact" disabled={off} onClick={() => act("install-suite", agent)}>
-                      重试安装
-                    </Button>
-                  )}
-                  {!task.busy && task.error && (
-                    <Button variant="ghost" size="compact" disabled={off} onClick={() => act("support")}>
-                      查看诊断
-                    </Button>
-                  )}
+                <ul className={cn(typeClass("micro"), "m-0 flex flex-col gap-1 pl-4 text-muted-foreground")}>
+                  <li>写入专属连接凭据，与当前工作区共享同一份余额</li>
+                  <li>自动同步本档最新主力模型，无需手改配置文件</li>
+                  <li>原有官方设置自动备份，随时可在「设置」一键恢复</li>
+                </ul>
+              </div>
+            )}
+
+            {task?.busy && (
+              <InstallSteps
+                busy
+                phase={running?.phase}
+                source={running?.source}
+                notice={running?.notice}
+                line={task.line}
+                action={
+                  <Button variant="ghost" size="compact" disabled={cancelling} onClick={() => cancelInstall(agent)}>
+                    取消安装
+                  </Button>
+                }
+              />
+            )}
+
+            {rawError && (
+              <div
+                role="alert"
+                className="flex flex-col gap-2 rounded-lg bg-destructive-light px-3 py-2.5 ring-1 ring-destructive/20"
+              >
+                <div className="flex items-start gap-2 text-destructive">
+                  <AlertCircle size={15} strokeWidth={1.75} className="mt-0.5 shrink-0" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <p className={cn(typeClass("caption"), "m-0 text-destructive")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                      {rawError}
+                    </p>
+                    {showErrorCode && (
+                      <p className={cn(typeClass("micro"), "mt-0.5 mb-0 font-mono text-destructive/80")}>
+                        错误码：{errorCode}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-destructive/15 pt-2">
+                  <Button variant="ghost" size="compact" disabled={off} onClick={() => act("support")}>
+                    查看诊断
+                  </Button>
+                  <Button variant="primary" size="compact" disabled={off} onClick={() => act("install-suite", agent)}>
+                    重试安装
+                  </Button>
                 </div>
               </div>
             )}
 
-            {ready && s?.tiers && s.tiers.length > 1 && onSwitchTier && (
+            {!task?.busy && !rawError && task && (
+              <div
+                role="status"
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70",
+                  typeClass("caption"),
+                  "text-muted-foreground",
+                )}
+              >
+                <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+                  {!task.cancelled && <CheckCircle2 size={14} className="shrink-0 text-success" aria-hidden="true" />}
+                  <span className="min-w-0">{task.line}</span>
+                </span>
+                {task.cancelled && (
+                  <Button variant="primary" size="compact" disabled={off} onClick={() => act("install-suite", agent)}>
+                    重试安装
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {ready && s && ((s.tiers && s.tiers.length > 1 && onSwitchTier) || s.tierLocked) && (
               <TierSelector
                 agent={agent}
                 name={name}
                 tier={s.tier}
                 tiers={s.tiers}
+                tierLocked={s.tierLocked}
+                tierLockReason={s.tierLockReason}
                 disabled={off || !!task?.busy || disabled}
                 onSwitchTier={onSwitchTier}
               />
@@ -402,15 +552,27 @@ export function AssistantCard({
                 return (
                   <div
                     data-claude-mode-switcher
-                    className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70"
+                    className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className={cn(typeClass("caption"), "text-muted-foreground")}>模型模式</span>
-                      {activeModel && (
-                        <span className={cn(typeClass("micro"), "truncate font-mono text-muted-foreground")}>
-                          {activeModel}
-                        </span>
-                      )}
+                      <div className="flex items-center gap-2 min-w-0">
+                        {activeModel && (
+                          <span className={cn(typeClass("micro"), "truncate font-mono text-foreground")}>
+                            {activeModel}
+                          </span>
+                        )}
+                        {onOpenModels && (
+                          <button
+                            type="button"
+                            disabled={off || !!task?.busy || disabled}
+                            onClick={() => onOpenModels("claude")}
+                            className={cn(typeClass("micro"), "shrink-0 text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-50")}
+                          >
+                            换模型 →
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div
                       role="group"
@@ -425,9 +587,9 @@ export function AssistantCard({
                           if (isCn) onSelectModel("claude", { mode: "native" });
                         }}
                         className={cn(
-                          "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap transition-colors duration-80 disabled:opacity-50",
+                          "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap transition-none disabled:opacity-50",
                           typeClass("caption"),
-                          !isCn ? "bg-active text-foreground" : "text-muted-foreground hover:text-foreground",
+                          !isCn ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
                         )}
                         style={{ fontVariationSettings: !isCn ? fontWeights.semibold : fontWeights.normal }}
                       >
@@ -441,9 +603,9 @@ export function AssistantCard({
                           if (!isCn) onSelectModel("claude", { mode: "cn", model: defaultCn });
                         }}
                         className={cn(
-                          "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap transition-colors duration-80 disabled:opacity-50",
+                          "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap transition-none disabled:opacity-50",
                           typeClass("caption"),
-                          isCn ? "bg-active text-foreground" : "text-muted-foreground hover:text-foreground",
+                          isCn ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
                         )}
                         style={{ fontVariationSettings: isCn ? fontWeights.semibold : fontWeights.normal }}
                       >
@@ -565,9 +727,9 @@ export function AssistantCard({
               <Button
                 className={cn("flex-1", isPrimaryCta && "primary")}
                 variant={isPrimaryCta ? "primary" : "tertiary"}
-                loading={!!task?.busy && !cliUsableWhileGuiInstalls}
-                leadingIcon={task?.busy && !cliUsableWhileGuiInstalls ? undefined : primaryLeadingIcon}
-                disabled={off || checking || (!!task?.busy && !cliUsableWhileGuiInstalls) || !s || disabled || s.state === "checking"}
+                aria-busy={primaryBusy || undefined}
+                leadingIcon={primaryLeadingIcon}
+                disabled={off || checking || primaryBusy || !s || disabled || s.state === "checking"}
                 onClick={() => act(action, agent)}
               >
                 {label}
@@ -581,6 +743,7 @@ export function AssistantCard({
                   variant="ghost"
                   size="compact"
                   leadingIcon={Activity}
+                  title="仅检查凭据与线路连通性，0 推理扣费"
                   disabled={off || (!!task?.busy && !cliUsableWhileGuiInstalls) || disabled}
                   onClick={() => act("check", agent)}
                 >
@@ -591,6 +754,7 @@ export function AssistantCard({
                     variant="ghost"
                     size="compact"
                     leadingIcon={MessageSquare}
+                    title="发送一条极短真实对话验证模型响应（产生微量扣费）"
                     disabled={off || (!!task?.busy && !cliUsableWhileGuiInstalls) || disabled}
                     onClick={() => act("test-chat", agent)}
                   >

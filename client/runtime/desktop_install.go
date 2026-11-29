@@ -108,6 +108,7 @@ func (a *App) taskProgress(op *desktopInstallation, line string) {
 }
 func (a *App) finishInstall(op *desktopInstallation, component string, err error) {
 	op.cancel()
+	_, configured := a.env.Configured(op.state.Agent, a.origin)
 	a.installMu.Lock()
 	defer a.installMu.Unlock()
 	op.state.Busy = false
@@ -118,6 +119,8 @@ func (a *App) finishInstall(op *desktopInstallation, component string, err error
 	case err != nil:
 		op.state.Error = installErrorMessage(err)
 		op.state.Line = "部分组件未完成，已经装好的组件会保留。"
+	case !configured:
+		op.state.Line = "命令行与桌面版已安装完成，点「接上助手」即可开始使用。"
 	case component == "gui":
 		op.state.Line = "官方桌面版已安装并接好，点「打开桌面版」即可直接使用。"
 	default:
@@ -221,7 +224,7 @@ func installErrorMessage(err error) string {
 	case errors.Is(err, errInstallDependency):
 		return "系统依赖或用户安装权限不足，请检查系统提示；已装好的命令行版本仍可使用。"
 	default:
-		for _, s := range []string{"签名", "校验", "架构", "暂不支持", "请先保存", "管理员", "系统安装", "其他安装器"} {
+		for _, s := range []string{"签名", "校验", "架构", "暂不支持", "请先保存", "管理员", "系统安装", "其他安装器", "目标版本", "已保留当前"} {
 			if strings.Contains(err.Error(), s) {
 				return err.Error()
 			}

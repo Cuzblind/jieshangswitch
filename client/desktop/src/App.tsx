@@ -91,7 +91,7 @@ export const agents = [
   {
     agent: "codex" as const,
     name: "Codex",
-    description: "OpenAI 出品（兼容 ChatGPT / Codex 桌面端），写代码、处理表格与研究中的重复工作。",
+    description: "OpenAI 出品，写代码、处理表格与研究中的重复工作。",
   },
 ];
 
@@ -189,6 +189,14 @@ function DesktopShell() {
   const [clientChecking, setClientChecking] = useState(false);
   const [clientUpdating, setClientUpdating] = useState(false);
   const [updateProgress, setUpdateProgress] = useState("");
+  const [dismissedLowBalance, setDismissedLowBalance] = useState(false);
+  const [dismissedStarterPrompt, setDismissedStarterPrompt] = useState(() => {
+    try {
+      return localStorage.getItem("jieshangai:dismiss-starter-prompt") === "1";
+    } catch {
+      return false;
+    }
+  });
 
   const applyState = (next: DesktopState) =>
     setState((previous) =>
@@ -746,6 +754,12 @@ function DesktopShell() {
                 label="刷新账户与余额"
                 onSelect={() => void act("refresh")}
               />
+              <MenuItem
+                index={4}
+                icon={RotateCcw}
+                label="管理连接与恢复设置"
+                onSelect={() => go("settings")}
+              />
             </DropdownContent>
           </DropdownMenu>
         </div>
@@ -889,15 +903,25 @@ function DesktopShell() {
                   </Button>
                 )}
                 {toolUpdatesReady.length > 0 ? (
-                  <Button
-                    variant="primary"
-                    size="compact"
-                    leadingIcon={RefreshCw}
-                    disabled={busy || unavailable || installing}
-                    onClick={() => void updateAll()}
+                  <Tooltip
+                    content={
+                      (state?.tools ?? [])
+                        .filter((t) => t.updateAvailable)
+                        .map((t) => `${t.agent === "claude" ? "Claude Code" : "Codex"} → ${t.latestCli || t.latestGui || "新版"}`)
+                        .join(" · ") || "更新已安装的助手"
+                    }
+                    side="bottom"
                   >
-                    全部更新
-                  </Button>
+                    <Button
+                      variant="tertiary"
+                      size="compact"
+                      leadingIcon={RefreshCw}
+                      disabled={busy || unavailable || installing}
+                      onClick={() => void updateAll()}
+                    >
+                      全部更新
+                    </Button>
+                  </Tooltip>
                 ) : (
                   <Button
                     variant="tertiary"
@@ -946,12 +970,19 @@ function DesktopShell() {
               </BannerActions>
             </Banner>
           )}
-          {page === "home" && anyConnected && state?.balance?.low && (
-            <Banner status="warning" contrast="low" size="compact">
+          {page === "home" && anyConnected && state?.balance?.low && !dismissedLowBalance && (
+            <Banner
+              status="warning"
+              contrast="low"
+              size="compact"
+              dismissible
+              dismissLabel="暂不提醒"
+              onDismiss={() => setDismissedLowBalance(true)}
+            >
               <BannerTitle>当前账户余额偏低（{state.balance.text}），建议提前充值避免对话中断</BannerTitle>
               <BannerActions>
                 <BannerAction
-                  variant="primary"
+                  variant="secondary"
                   disabled={busy || unavailable}
                   onClick={() => void act("recharge")}
                 >
@@ -1169,8 +1200,22 @@ function DesktopShell() {
                     </Elevated>
                   );
                 })()}
-                {anyConnected && (
-                  <Banner status="default" contrast="low" size="compact">
+                {anyConnected && !dismissedStarterPrompt && (state?.today?.requests ?? 0) < 5 && (
+                  <Banner
+                    status="default"
+                    contrast="low"
+                    size="compact"
+                    dismissible
+                    dismissLabel="不再提示"
+                    onDismiss={() => {
+                      setDismissedStarterPrompt(true);
+                      try {
+                        localStorage.setItem("jieshangai:dismiss-starter-prompt", "1");
+                      } catch {
+                        /* ignore storage failures */
+                      }
+                    }}
+                  >
                     <BannerTitle>第一次打开就能直接发话</BannerTitle>
                     <BannerDescription>
                       推荐首句：「帮我看看当前文件夹里有哪些文件，并按类型整理成一份清单」。点「打开桌面版」直接粘贴发送，或点「打开命令行」粘贴回车即可。
@@ -1208,19 +1253,26 @@ function DesktopShell() {
               onGoHome={() => go("home")}
             />
           )}
-          {page === "models" && (
-            <ModelsPage
-              agent={panelAgent}
-              catalog={state?.catalogs?.[panelAgent]}
-              connected={panelAgentConnected}
-              loading={catalogLoading}
-              busy={busy || unavailable}
-              onRefresh={() => void loadPanel("models", panelAgent)}
-              onGoHome={() => go("home")}
-              onOpenPricing={() => void act("open-pricing")}
-              onSelectModel={(model, mode) => void selectModel(panelAgent, { model, mode })}
-            />
-          )}
+          {page === "models" && (() => {
+            const panelStatus = state?.statuses?.find((s) => s.agent === panelAgent);
+            return (
+              <ModelsPage
+                key={panelAgent}
+                agent={panelAgent}
+                catalog={state?.catalogs?.[panelAgent]}
+                connected={panelAgentConnected}
+                loading={catalogLoading}
+                busy={busy || unavailable}
+                activeTier={panelStatus?.tier}
+                tierLocked={panelStatus?.tierLocked}
+                tierLockReason={panelStatus?.tierLockReason}
+                onRefresh={() => void loadPanel("models", panelAgent)}
+                onGoHome={() => go("home")}
+                onOpenPricing={() => void act("open-pricing")}
+                onSelectModel={(model, mode) => void selectModel(panelAgent, { model, mode })}
+              />
+            );
+          })()}
           {page === "skills" && (
             <SkillsPanel
               key={panelAgent}
@@ -1238,7 +1290,14 @@ function DesktopShell() {
             />
           )}
           {page === "mcp" && (
-            <McpPanel key={panelAgent} agent={panelAgent} servers={state?.mcp?.[panelAgent] ?? []} busy={busy} run={runMcp} />
+            <McpPanel
+              key={panelAgent}
+              agent={panelAgent}
+              servers={state?.mcp?.[panelAgent] ?? []}
+              busy={busy}
+              claudeRunning={panelAgent === "claude" && !!state?.statuses?.find((s) => s.agent === "claude")?.running}
+              run={runMcp}
+            />
           )}
           {page === "prompts" && (
             <PromptsPanel

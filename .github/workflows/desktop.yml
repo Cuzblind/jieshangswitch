@@ -234,13 +234,13 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           SSH_PORT="${DEPLOY_PORT:-22}"
           SSH_USER="${DEPLOY_USER:-root}"
-          if [ -n "$DEPLOY_SSH_KNOWN_HOSTS" ]; then
-            printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-            chmod 644 ~/.ssh/known_hosts
-            SSH_OPTS="-i ~/.ssh/deploy_key -p ${SSH_PORT} -o StrictHostKeyChecking=yes"
-          else
-            SSH_OPTS="-i ~/.ssh/deploy_key -p ${SSH_PORT} -o StrictHostKeyChecking=accept-new"
+          if [ -z "$DEPLOY_SSH_KNOWN_HOSTS" ]; then
+            echo "::error::DEPLOY_SSH_KNOWN_HOSTS is required for production publishing."
+            exit 1
           fi
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          SSH_OPTS="-i ~/.ssh/deploy_key -p ${SSH_PORT} -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts"
           # Upload payloads first, then latest.json last so clients never see a manifest pointing to missing files.
           rsync -az --exclude 'updates/stable/latest.json' -e "ssh ${SSH_OPTS}" ./client-dist/ "${SSH_USER}@${DEPLOY_HOST}:${DEPLOY_CLIENT_DIST_PATH%/}/"
           rsync -az -e "ssh ${SSH_OPTS}" ./client-dist/updates/stable/latest.json "${SSH_USER}@${DEPLOY_HOST}:${DEPLOY_CLIENT_DIST_PATH%/}/updates/stable/latest.json"

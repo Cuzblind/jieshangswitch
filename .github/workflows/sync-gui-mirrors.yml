@@ -1,0 +1,118 @@
+name: Sync Official Desktop App Mirrors
+
+on:
+  schedule:
+    - cron: '17 */12 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (probe upstream only, no upload)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-gui-mirrors
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync official packages to S3/R2 bucket and build gui-mirrors.json
+        id: sync
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.MIRROR_S3_REGION || 'auto' }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_PUBLIC_BASE_URL: ${{ vars.MIRROR_PUBLIC_BASE_URL }}
+          MIRROR_WIN_PRIMARY: ${{ vars.MIRROR_WIN_PRIMARY || 'false' }}
+          MIRROR_OUT_JSON: ./gui-mirrors.json
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ] || [ -z "$MIRROR_S3_BUCKET" ] || [ -z "$MIRROR_PUBLIC_BASE_URL" ]; then
+            echo "Running in dry-run mode (configure MIRROR_S3_BUCKET, MIRROR_S3_ENDPOINT, MIRROR_PUBLIC_BASE_URL and S3 secrets to enable uploads)."
+            node scripts/sync-gui-mirrors.mjs --dry-run
+            echo "mode=dry-run" >> "$GITHUB_OUTPUT"
+            echo "probed=true" >> "$GITHUB_OUTPUT"
+            echo "uploaded=false" >> "$GITHUB_OUTPUT"
+          else
+            node scripts/sync-gui-mirrors.mjs
+            echo "mode=publish" >> "$GITHUB_OUTPUT"
+            echo "probed=true" >> "$GITHUB_OUTPUT"
+            echo "uploaded=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish gui-mirrors.json to jieshangai.com/client-dist/ (pinned SSH known_hosts)
+        id: publish
+        if: ${{ steps.sync.outputs.mode == 'publish' }}
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_CLIENT_DIST_PATH: ${{ secrets.DEPLOY_CLIENT_DIST_PATH }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_CLIENT_DIST_PATH" ]; then
+            echo "Skipping server rsync (DEPLOY_SSH_KEY/DEPLOY_HOST/DEPLOY_CLIENT_DIST_PATH not configured)."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$DEPLOY_SSH_KNOWN_HOSTS" ]; then
+            echo "::error::DEPLOY_SSH_KNOWN_HOSTS is required for production publishing."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          SSH_PORT="${DEPLOY_PORT:-22}"
+          SSH_USER="${DEPLOY_USER:-root}"
+          rsync -az -e "ssh -i ~/.ssh/id_deploy -p ${SSH_PORT} -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts" \
+            ./gui-mirrors.json "${SSH_USER}@${DEPLOY_HOST}:${DEPLOY_CLIENT_DIST_PATH%/}/gui-mirrors.json"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify live gui-mirrors.json matches published manifest
+        id: verify
+        if: ${{ steps.publish.outputs.published == 'true' }}
+        run: |
+          node scripts/sync-gui-mirrors.mjs \
+            --verify-live "https://jieshangai.com/client-dist/gui-mirrors.json" \
+            --manifest ./gui-mirrors.json
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+
+      - name: Write mirror sync summary
+        if: always()
+        run: |
+          {
+            echo "## Official Desktop Mirror Sync"
+            if [ "${{ steps.sync.outputs.probed }}" = "true" ]; then
+              echo "- [x] 上游探测完成"
+            else
+              echo "- [ ] 上游探测完成"
+            fi
+            if [ "${{ steps.sync.outputs.uploaded }}" = "true" ]; then
+              echo "- [x] 安装包已校验并上传"
+            elif [ "${{ steps.sync.outputs.mode }}" = "dry-run" ]; then
+              echo "- [ ] 安装包已校验并上传（dry-run 模式已跳过）"
+            else
+              echo "- [ ] 安装包已校验并上传"
+            fi
+            if [ "${{ steps.verify.outputs.verified }}" = "true" ]; then
+              echo "- [x] 线上清单已核对（\`https://jieshangai.com/client-dist/gui-mirrors.json\`）"
+            else
+              echo "- [ ] 线上清单已核对"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

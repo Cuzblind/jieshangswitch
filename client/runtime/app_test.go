@@ -531,8 +531,8 @@ func TestBalanceViewStates(t *testing.T) {
 		red        bool
 	}{
 		{12.3, "余额 ¥12.30", "", false},
-		{3.456, "余额 ¥3.46", "余额快用完了，联系客服续上", false}, // QQ set → CS on
-		{0, "余额 ¥0.00", "余额用完了，联系客服续上", true},
+		{3.456, "余额 ¥3.46", "余额偏低，建议提前充值", false},
+		{0, "余额 ¥0.00", "余额已用完，充值后自动恢复", true},
 		{-1.234, "欠 ¥1.23，联系客服续上后先扣", "", true},
 	}
 	for _, c := range cases {
@@ -552,8 +552,8 @@ func TestBalanceViewStates(t *testing.T) {
 		text, hint string
 		red        bool
 	}{
-		{3.456, "余额 ¥3.46", "余额快用完了，记得续费", false},
-		{0, "余额 ¥0.00", "余额用完了，开通续费后再用", true},
+		{3.456, "余额 ¥3.46", "余额偏低，建议提前充值", false},
+		{0, "余额 ¥0.00", "余额已用完，充值后自动恢复", true},
 		{-1.234, "欠 ¥1.23，续上后先扣", "", true},
 	}
 	for _, c := range off {

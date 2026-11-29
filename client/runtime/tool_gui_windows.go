@@ -248,119 +248,164 @@ func (m *toolManager) latestGUI(ctx context.Context, agent string) (guiRelease, 
 // latestGUIVersion reads the version from the package itself: neither the mirror
 // nor the vendor URLs carry one, and an empty result silently disabled updates.
 func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (string, error) {
-	var sources []string
-	if r, err := mirrorGUIRelease(m.goos, m.arch, agent); err == nil {
-		sources = append(sources, r.URL)
+	var failures []error
+	overrideDL := m.overrideDownloader()
+	for _, fn := range []func(context.Context, string) (guiRelease, bool){
+		m.overrideGUIRelease,
+		m.fallbackOverrideGUIRelease,
+	} {
+		if r, ok := fn(ctx, agent); ok {
+			if version, err := overrideDL.remoteMSIXVersion(ctx, r.URL, agent, m.arch); err == nil {
+				return version, nil
+			} else {
+				failures = append(failures, err)
+			}
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 	}
 	if r, err := m.latestGUI(ctx, agent); err == nil {
-		sources = append(sources, r.URL)
+		if version, err := m.download.remoteMSIXVersion(ctx, r.URL, agent, m.arch); err == nil {
+			return version, nil
+		} else {
+			failures = append(failures, err)
+		}
+	} else {
+		failures = append(failures, err)
 	}
-	return m.download.firstRemoteMSIXVersion(ctx, sources, agent, m.arch)
+	return "", errors.Join(failures...)
 }
-func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, update bool, progress func(string)) error {
-	file, r, offlineErr := offlineGUI(agent)
-	if offlineErr != nil && !os.IsNotExist(offlineErr) {
-		return offlineErr
+func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, update bool, targetVersion string, progress func(string)) error {
+	overrideDL := m.overrideDownloader()
+	diag := func(stage, source string, err error) {
+		m.diagnostic(agent, "gui", stage, source, "", err)
 	}
-	var e error
-	var lastErr error
-	sourceLabel := "offline"
-	// Domestic mirror / operator proxy FIRST: avoids waiting minutes on stalled
-	// Microsoft Store connections in mainland China. OS Authenticode & MSIX
-	// identity checks still gate installation unconditionally.
+
+	preStoreCandidates := []winGUICandidate{
+		{
+			Source:     "offline",
+			DiagSource: "offline",
+			Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
+				file, rel, err := offlineGUI(agent)
+				if err != nil {
+					if os.IsNotExist(err) {
+						return "", guiRelease{}, false, nil
+					}
+					return "", guiRelease{}, false, err
+				}
+				return file, rel, file != "", nil
+			},
+		},
+		// 1. Operator primary mirror (gui-mirrors.json top-level, e.g. domestic COS/OSS).
+		{
+			Source:     "mirror",
+			DiagSource: "override-mirror",
+			StartNote:  "正在从加速镜像获取官方桌面版……",
+			Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
+				rel, ok := m.overrideGUIRelease(ctx, agent)
+				return "", rel, ok, nil
+			},
+			ProbeVer: func(ctx context.Context, rel guiRelease) (string, error) {
+				return overrideDL.remoteMSIXVersion(ctx, rel.URL, agent, m.arch)
+			},
+			Download: func(ctx context.Context, rel guiRelease, minVersion string) (string, error) {
+				return m.downloadGUIReleaseWith(ctx, overrideDL, agent, rel, "mirror", minVersion, progress)
+			},
+		},
+		// 2. Microsoft official China CDN (via Store metadata relay -> tlu.dl.delivery.mp.microsoft.com).
+		{
+			Source:     "rg-adguard",
+			DiagSource: "rg-adguard",
+			StartNote:  "正在从微软商店直连源获取 " + agentName(agent) + "……",
+			Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
+				mirror, err := m.rgAdguardGUI(ctx, agent)
+				if err != nil {
+					return "", guiRelease{}, false, transferFailure("metadata", "https://store.rg-adguard.net/api/GetFiles", 0, err)
+				}
+				return "", mirror, true, nil
+			},
+			Download: func(ctx context.Context, rel guiRelease, minVersion string) (string, error) {
+				return m.downloadGUIRelease(ctx, agent, rel, "rg-adguard", minVersion, progress)
+			},
+		},
+		// 3. Operator fallback mirror (gui-mirrors.json "fallback", e.g. Cloudflare R2).
+		{
+			Source:     "mirror",
+			DiagSource: "fallback-mirror",
+			StartNote:  "正在从备用加速镜像获取官方桌面版……",
+			Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
+				rel, ok := m.fallbackOverrideGUIRelease(ctx, agent)
+				return "", rel, ok, nil
+			},
+			ProbeVer: func(ctx context.Context, rel guiRelease) (string, error) {
+				return overrideDL.remoteMSIXVersion(ctx, rel.URL, agent, m.arch)
+			},
+			Download: func(ctx context.Context, rel guiRelease, minVersion string) (string, error) {
+				return m.downloadGUIReleaseWith(ctx, overrideDL, agent, rel, "mirror", minVersion, progress)
+			},
+		},
+	}
+
+	officialCandidate := winGUICandidate{
+		Source:     "official",
+		DiagSource: "official",
+		StartNote:  "正在获取官方桌面版完整安装包……",
+		Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
+			rel, err := m.latestGUI(ctx, agent)
+			if err != nil {
+				return "", guiRelease{}, false, transferFailure("metadata", rel.URL, 0, err)
+			}
+			return "", rel, true, nil
+		},
+		ProbeVer: func(ctx context.Context, rel guiRelease) (string, error) {
+			return m.download.remoteMSIXVersion(ctx, rel.URL, agent, m.arch)
+		},
+		Download: func(ctx context.Context, rel guiRelease, minVersion string) (string, error) {
+			return m.downloadGUIRelease(ctx, agent, rel, "official", minVersion, progress)
+		},
+	}
+
+	var file, sourceLabel string
+	var selectErr error
+	if update {
+		// Updates skip winget msstore completely and evaluate every direct package source
+		// against the exact targetVersion from checkUpdates.
+		all := append(preStoreCandidates, officialCandidate)
+		file, sourceLabel, selectErr = selectWindowsGUICandidate(ctx, agent, m.arch, targetVersion, all, progress, diag)
+	} else {
+		file, sourceLabel, selectErr = selectWindowsGUICandidate(ctx, agent, m.arch, "", preStoreCandidates, progress, diag)
+		// 4. Fallback to Microsoft Store (winget) for fresh installs when direct channels fail.
+		if file == "" && ctx.Err() == nil && !m.storeUnavailableFor(agent) {
+			store := m.installStore(ctx, agent, progress)
+			m.diagnostic(agent, "gui", "msstore", "msstore", store.Output, store.Err)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if store.Err == nil {
+				if info, err := inspectGUI(ctx, agent); err == nil && info.Path != "" {
+					m.clearStoreUnavailable(agent)
+					return nil
+				}
+			}
+			if store.Code == "unavailable" || store.Code == "source-unavailable" || store.Err != nil {
+				if ctx.Err() == nil {
+					m.markStoreUnavailable(agent)
+				}
+				progress("微软商店暂不可用，切换官方完整安装包……")
+			}
+		}
+		// 5. Official vendor direct package (works reliably overseas or with proxy).
+		if file == "" && ctx.Err() == nil {
+			file, sourceLabel, selectErr = selectWindowsGUICandidate(ctx, agent, m.arch, "", []winGUICandidate{officialCandidate}, progress, diag)
+		}
+	}
 	if file == "" {
-		if rel, ok := m.overrideGUIRelease(ctx, agent); ok {
-			progress("正在从代理加速源获取官方桌面版……")
-			r = rel
-			sourceLabel = "override-mirror"
-			file, lastErr = m.downloadGUIReleaseWith(ctx, m.overrideDownloader(), agent, r, sourceLabel, progress)
-			if lastErr != nil {
-				m.diagnostic(agent, "gui", "download", "override-mirror", "", lastErr)
-				file = ""
-			}
-		}
-	}
-	if file == "" {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		progress("正在从国内镜像获取官方桌面版……")
-		if rel, mirrorErr := mirrorGUIRelease(m.goos, m.arch, agent); mirrorErr == nil {
-			r = rel
-			sourceLabel = "mirror"
-			file, lastErr = m.downloadGUIRelease(ctx, agent, r, sourceLabel, progress)
-			if lastErr != nil {
-				m.diagnostic(agent, "gui", "download", "agentsmirror", "", lastErr)
-				file = ""
-			}
-		} else {
-			lastErr = transferFailure("metadata", "agentsmirror", 0, mirrorErr)
-			m.diagnostic(agent, "gui", "metadata", "agentsmirror", "", mirrorErr)
-		}
-	}
-	// Fallback to Microsoft Store (winget) for fresh installs when mirrors fail.
-	if file == "" && !update && !m.storeUnavailableFor(agent) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		store := m.installStore(ctx, agent, progress)
-		m.diagnostic(agent, "gui", "msstore", "msstore", store.Output, store.Err)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if store.Err == nil {
-			if info, err := inspectGUI(ctx, agent); err == nil && info.Path != "" {
-				m.clearStoreUnavailable(agent)
-				return nil
-			}
-		}
-		if store.Code == "unavailable" || store.Code == "source-unavailable" || store.Err != nil {
-			if ctx.Err() == nil {
-				m.markStoreUnavailable(agent)
-			}
-			progress("微软商店暂不可用，切换官方完整安装包……")
-		}
-	}
-	if file == "" {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		progress("正在获取官方桌面版完整安装包……")
-		r, e = m.latestGUI(ctx, agent)
-		if e == nil {
-			sourceLabel = "official"
-			file, lastErr = m.downloadGUIRelease(ctx, agent, r, sourceLabel, progress)
-			if lastErr != nil {
-				file = ""
-			}
-		} else {
-			lastErr = transferFailure("metadata", r.URL, 0, e)
-		}
-	}
-	if file == "" {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		progress("官方地址不可用，正在从微软商店直连源获取 " + agentName(agent) + "……")
-		mirror, mirrorErr := m.rgAdguardGUI(ctx, agent)
-		m.diagnostic(agent, "gui", "metadata", "rg-adguard", "", mirrorErr)
-		if mirrorErr == nil {
-			r = mirror
-			sourceLabel = "rg-adguard"
-			file, lastErr = m.downloadGUIRelease(ctx, agent, r, sourceLabel, progress)
-			if lastErr != nil {
-				file = ""
-			}
-		} else {
-			lastErr = transferFailure("metadata", "https://store.rg-adguard.net/api/GetFiles", 0, mirrorErr)
-		}
-	}
-	if file == "" {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if lastErr != nil {
-			return lastErr
+		if selectErr != nil {
+			return selectErr
 		}
 		return errors.New("没有找到可用的官方桌面安装包")
 	}
@@ -400,11 +445,11 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 	return nil
 }
 
-func (m *toolManager) downloadGUIRelease(ctx context.Context, agent string, r guiRelease, source string, progress func(string)) (string, error) {
-	return m.downloadGUIReleaseWith(ctx, m.download, agent, r, source, progress)
+func (m *toolManager) downloadGUIRelease(ctx context.Context, agent string, r guiRelease, source, minVersion string, progress func(string)) (string, error) {
+	return m.downloadGUIReleaseWith(ctx, m.download, agent, r, source, minVersion, progress)
 }
 
-func (m *toolManager) downloadGUIReleaseWith(ctx context.Context, dl *toolDownloader, agent string, r guiRelease, source string, progress func(string)) (string, error) {
+func (m *toolManager) downloadGUIReleaseWith(ctx context.Context, dl *toolDownloader, agent string, r guiRelease, source, minVersion string, progress func(string)) (string, error) {
 	file, err := dl.file(ctx, r.URL, r.SHA256, progress)
 	if err != nil && r.FallbackURL != "" {
 		progress("HTTPS 下载暂不可达，切换微软 CDN 兼容通道……")
@@ -426,7 +471,10 @@ func (m *toolManager) downloadGUIReleaseWith(ctx context.Context, dl *toolDownlo
 	if err = verifyFileSHA1(file, r.SHA1); err != nil {
 		return "", processFailure("verify", source, "", err)
 	}
-	if err = validateMSIX(file, agent, m.arch); err != nil {
+	if _, err = validateMSIXVersion(file, agent, m.arch, minVersion); err != nil {
+		if errors.Is(err, errPackageVersionBelowTarget) {
+			return "", err
+		}
 		return "", processFailure("verify", source, "", err)
 	}
 	return file, nil

@@ -64,15 +64,18 @@ func readJSONObject(path string) (map[string]any, error) {
 	return v, nil
 }
 type DesktopCatalogModel struct {
-	ID              string `json:"id"`
-	DisplayName     string `json:"display_name,omitempty"`
-	Vendor          string `json:"vendor,omitempty"`
-	ContextWindow   int    `json:"context_window,omitempty"`
-	Visibility      string `json:"visibility,omitempty"`
-	IsLatest        bool   `json:"is_latest,omitempty"`
-	IsRecommended   bool   `json:"is_recommended,omitempty"`
-	IsCnAlternative bool   `json:"is_cn_alternative,omitempty"`
-	RoleLabel       string `json:"role_label,omitempty"`
+	ID              string   `json:"id"`
+	DisplayName     string   `json:"display_name,omitempty"`
+	Vendor          string   `json:"vendor,omitempty"`
+	ContextWindow   int      `json:"context_window,omitempty"`
+	Visibility      string   `json:"visibility,omitempty"`
+	IsLatest        bool     `json:"is_latest,omitempty"`
+	IsRecommended   bool     `json:"is_recommended,omitempty"`
+	IsCnAlternative bool     `json:"is_cn_alternative,omitempty"`
+	RoleLabel       string   `json:"role_label,omitempty"`
+	InputCNY        *float64 `json:"input_cny,omitempty"`
+	OutputCNY       *float64 `json:"output_cny,omitempty"`
+	PriceLabel      string   `json:"price_label,omitempty"`
 }
 
 type DesktopClaudeSlots struct {
@@ -88,6 +91,7 @@ type DesktopCatalogPayload struct {
 	Version        int64                 `json:"version"`
 	Agent          string                `json:"agent"`
 	Tier           string                `json:"tier"`
+	TierLabel      string                `json:"tier_label,omitempty"`
 	DefaultModel   string                `json:"default_model"`
 	ActiveModel    string                `json:"active_model,omitempty"`
 	ClaudeMode     string                `json:"claude_mode,omitempty"`

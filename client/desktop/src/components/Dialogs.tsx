@@ -10,12 +10,20 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { InputCopy } from "@/components/ui/input-copy";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
 import { viewAction, type Action, type Agent, type AppUpdate, type DesktopState, type View } from "@/lib/desktop";
 
 type CopyAction = "copy-qq" | "copy-email" | "copy-report";
+
+function parseUpdateProgressPct(text: string): number | null {
+  const m = text.match(/([\d.]+)\s*MB\s*\/\s*([\d.]+)\s*MB/i);
+  if (!m) return null;
+  const cur = Number.parseFloat(m[1]);
+  const total = Number.parseFloat(m[2]);
+  if (!Number.isFinite(cur) || !Number.isFinite(total) || total <= 0) return null;
+  return Math.min(100, Math.max(2, Math.round((cur / total) * 100)));
+}
 
 export function OperationDialog({
   open,
@@ -88,13 +96,10 @@ export function OperationDialog({
           {support && (
             <div className="flex flex-col gap-2.5">
               {state?.qq && (
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border">
                   <div className="min-w-0 flex-1">
-                    <InputCopy
-                      value={state.qq}
-                      label="客服 QQ"
-                      onCopy={() => onCopy("copy-qq", "QQ 号已复制")}
-                    />
+                    <span className={cn(typeClass("micro"), "block text-muted-foreground")}>客服 QQ</span>
+                    <code className={cn(typeClass("body"), "font-mono text-foreground select-all")}>{state.qq}</code>
                   </div>
                   <Button variant="tertiary" size="compact" onClick={() => onCopy("copy-qq", "QQ 号已复制")}>
                     复制 QQ 号
@@ -102,13 +107,10 @@ export function OperationDialog({
                 </div>
               )}
               {state?.email && (
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border">
                   <div className="min-w-0 flex-1">
-                    <InputCopy
-                      value={state.email}
-                      label="客服邮箱"
-                      onCopy={() => onCopy("copy-email", "邮箱已复制")}
-                    />
+                    <span className={cn(typeClass("micro"), "block text-muted-foreground")}>客服邮箱</span>
+                    <code className={cn(typeClass("body"), "font-mono text-foreground select-all")}>{state.email}</code>
                   </div>
                   <Button variant="tertiary" size="compact" onClick={() => onCopy("copy-email", "邮箱已复制")}>
                     复制邮箱
@@ -197,11 +199,25 @@ export function ClientUpdateDialog({
         </DialogHeader>
         <div className="flex flex-col gap-2 py-1">
           {update?.notes && <p className={cn(typeClass("body"), "m-0 text-foreground")}>{update.notes}</p>}
-          {updating && (
-            <p role="status" className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
-              {progress}
-            </p>
-          )}
+          {updating && (() => {
+            const pct = parseUpdateProgressPct(progress);
+            return (
+              <div className="flex flex-col gap-1.5" role="status">
+                <div className="flex items-center justify-between gap-2">
+                  <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>{progress}</p>
+                  {pct !== null && (
+                    <span className={cn(typeClass("micro"), "tabular-nums text-muted-foreground")}>{pct}%</span>
+                  )}
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
+                  <div
+                    className={cn("h-full rounded-full bg-fluid-accent transition-all duration-150", pct === null && "w-1/3 animate-pulse")}
+                    style={pct !== null ? { width: `${pct}%` } : undefined}
+                  />
+                </div>
+              </div>
+            );
+          })()}
         </div>
         <DialogFooter>
           <Button variant="tertiary" onClick={onClose}>

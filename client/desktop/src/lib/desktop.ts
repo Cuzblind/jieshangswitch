@@ -141,6 +141,8 @@ export interface TierOption {
   name: string;
   label: string;
   recommended?: boolean;
+  hint?: string;
+  discount?: string;
 }
 export interface Assistant {
   agent: Agent;
@@ -153,6 +155,8 @@ export interface Assistant {
   running?: boolean;
   tier?: string;
   tiers?: TierOption[];
+  tierLocked?: boolean;
+  tierLockReason?: string;
 }
 export type UsageRange = "24h" | "7d" | "30d" | "90d";
 export interface WorkspaceInfo {
@@ -200,6 +204,9 @@ export interface CatalogModel {
   is_recommended?: boolean;
   is_cn_alternative?: boolean;
   role_label?: string;
+  input_cny?: number;
+  output_cny?: number;
+  price_label?: string;
 }
 export interface ClaudeSlots {
   primary: string;
@@ -213,6 +220,7 @@ export interface CatalogSnapshot {
   version: number;
   agent: string;
   tier: string;
+  tier_label?: string;
   default_model: string;
   active_model?: string;
   claude_mode?: "native" | "cn" | string;
@@ -246,6 +254,8 @@ export interface DesktopState {
     agent: Agent;
     cliInstalled: boolean;
     guiInstalled: boolean;
+    cliExternal?: boolean;
+    guiExternal?: boolean;
     cliVersion?: string;
     guiVersion?: string;
     latestCli?: string;
@@ -257,8 +267,8 @@ export interface DesktopState {
     // False until the desktop-app check finished; the CLI may be known earlier.
     guiInspected?: boolean;
     note?: string;
-    cliInstall?: {status: string; source?: string; phase?: string; message?: string; failure?: {code: string; nativeCode?: string; message: string; retryable?: boolean}};
-    guiInstall?: {status: string; source?: string; phase?: string; message?: string; failure?: {code: string; nativeCode?: string; message: string; retryable?: boolean}};
+    cliInstall?: {status: string; source?: string; phase?: string; message?: string; notice?: string; failure?: {code: string; nativeCode?: string; message: string; retryable?: boolean}};
+    guiInstall?: {status: string; source?: string; phase?: string; message?: string; notice?: string; failure?: {code: string; nativeCode?: string; message: string; retryable?: boolean}};
   }>;
   installTasks?: Array<{
     agent: Agent;

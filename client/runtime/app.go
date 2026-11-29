@@ -51,6 +51,8 @@ type TierOption struct {
 	Name        string `json:"name"`
 	Label       string `json:"label"`
 	Recommended bool   `json:"recommended,omitempty"`
+	Hint        string `json:"hint,omitempty"`
+	Discount    string `json:"discount,omitempty"`
 }
 
 type AgentStatus struct {
@@ -63,9 +65,11 @@ type AgentStatus struct {
 	State      string       `json:"state"` // ok / broken / none / nocli / stopped / disabled
 	Button     string       `json:"button"`
 	Action     string       `json:"action"`
-	Note       string       `json:"note,omitempty"`
-	Tier       string       `json:"tier,omitempty"`
-	Tiers      []TierOption `json:"tiers,omitempty"`
+	Note           string       `json:"note,omitempty"`
+	Tier           string       `json:"tier,omitempty"`
+	Tiers          []TierOption `json:"tiers,omitempty"`
+	TierLocked     bool         `json:"tierLocked,omitempty"`
+	TierLockReason string       `json:"tierLockReason,omitempty"`
 }
 
 type Balance struct {

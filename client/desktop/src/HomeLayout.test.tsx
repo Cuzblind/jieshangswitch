@@ -148,4 +148,64 @@ describe("home layout", () => {
     expect(within(claude).getByRole("button", { name: "安装应用 · Claude Code" })).toHaveClass("primary");
     expect(within(codex).getByRole("button", { name: "安装应用 · Codex" })).not.toHaveClass("primary");
   });
+
+  it("keeps downloading CTA text visible and deduplicates install failure alerts", async () => {
+    api.state.mockResolvedValue(
+      fixture({
+        statuses: [
+          { agent: "claude", name: "Claude Code", state: "nocli", badge: "未安装" },
+          { agent: "codex", name: "Codex", state: "none", badge: "还没接" },
+        ],
+        tools: [
+          tool({
+            agent: "claude",
+            cliInstalled: true,
+            guiInstalled: false,
+            guiVersion: undefined,
+            guiInstall: { status: "running", source: "mirror", phase: "download", message: "正在下载…" },
+          }),
+          tool({
+            agent: "codex",
+            cliInstalled: true,
+            guiInstalled: false,
+            guiVersion: undefined,
+            guiInstall: {
+              status: "failed",
+              source: "rg-adguard",
+              phase: "install",
+              message: "桌面版需要 Windows 管理员授权。",
+              failure: {
+                code: "permission",
+                nativeCode: "0X80073D28",
+                message: "桌面版需要 Windows 管理员授权。",
+                retryable: true,
+              },
+            },
+          }),
+        ],
+        installTasks: [
+          { agent: "claude", busy: true, line: "桌面版 · 正在下载：120.0 / 400.0 MB（30%）· 18.0 MB/s" },
+          {
+            agent: "codex",
+            busy: false,
+            line: "部分组件未完成，已经装好的组件会保留。",
+            error: "桌面版需要 Windows 管理员授权。（0X80073D28）",
+          },
+        ],
+      }),
+    );
+    render(<App />);
+    const claude = await screen.findByRole("article", { name: "Claude Code" });
+    const busyBtn = within(claude).getByRole("button", { name: "正在安装… · Claude Code" });
+    expect(busyBtn).toHaveAttribute("aria-busy", "true");
+    expect(within(claude).getByText("安装中…")).toBeInTheDocument();
+    expect(within(claude).getByText("来源：官方加速镜像")).toBeInTheDocument();
+
+    const codex = screen.getByRole("article", { name: "Codex" });
+    const alerts = within(codex).getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].textContent?.match(/0X80073D28/g)).toHaveLength(1);
+    expect(within(codex).getByRole("button", { name: "重试安装" })).toBeEnabled();
+    expect(within(codex).getByRole("button", { name: "查看诊断" })).toBeEnabled();
+  });
 });
