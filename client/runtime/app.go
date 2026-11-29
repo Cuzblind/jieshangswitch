@@ -44,6 +44,7 @@ type View struct {
 	Busy        bool              `json:"busy,omitempty"`
 	Cancellable bool              `json:"cancellable,omitempty"`
 	Notice      string            `json:"notice,omitempty"` // desktop: success line shown as a toast on home
+	SwitchStatus string           `json:"switchStatus,omitempty"`
 	Data        map[string]string `json:"data,omitempty"`
 }
 
@@ -141,6 +142,7 @@ type App struct {
 	walletAgent      string
 	walletKey        string
 	walletEpoch      uint64
+	connectionEpoch  uint64
 	usageRequest     uint64
 	catalogRequests  map[string]uint64
 	skillCatalogReq  uint64

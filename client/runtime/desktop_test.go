@@ -19,6 +19,7 @@ import (
 func testDesktopApp(t *testing.T, gw *httptest.Server) (*App, string) {
 	t.Helper()
 	old, home := testApp(t, gw)
+	old.env.SyncGUIModels = func(string, string, string, *DesktopCatalogPayload) error { return nil }
 	return NewDesktop(old.env, "0.2.0-beta.1"), home
 }
 

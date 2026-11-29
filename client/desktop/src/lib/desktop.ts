@@ -19,6 +19,8 @@ export type Action =
   | "launch"
   | "check"
   | "test-chat"
+  | "check-tier"
+  | "sync-catalog"
   | "switch-tier"
   | "select-model"
   | "repair"
@@ -136,6 +138,7 @@ export interface View {
   cancellable?: boolean;
   // One-line success message shown as a self-dismissing toast, never a dialog.
   notice?: string;
+  switchStatus?: "done" | "retry" | "check-tier" | "sync-catalog";
 }
 export interface TierOption {
   name: string;
@@ -246,6 +249,7 @@ export interface DesktopState {
   today?: TodayUsageSummary;
   usage?: UsageSnapshot;
   walletEpoch?: number;
+  connectionEpoch?: number;
   catalogs?: Partial<Record<Agent, CatalogSnapshot>>;
   engineReady?: boolean;
   engineError?: string;

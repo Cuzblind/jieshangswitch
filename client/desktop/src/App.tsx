@@ -47,6 +47,7 @@ import { SettingsPage } from "@/components/SettingsPage";
 import { UsagePage, formatCompactTokens } from "@/components/UsagePage";
 import { OperationDialog, ClientUpdateDialog } from "@/components/Dialogs";
 import { BrandIcon } from "@/components/BrandIcon";
+import { useAssistantSwitches } from "@/hooks/use-assistant-switches";
 import { useFluidHover } from "@/hooks/use-fluid-hover";
 import { Elevated } from "@/lib/elevated";
 import { FluidProvider } from "@/lib/fluid-provider";
@@ -60,10 +61,8 @@ import {
   desktopCatalog,
   desktopMcpAction,
   desktopSetWorkDir,
-  desktopSelectModel,
   desktopSkillAction,
   desktopSkillsCatalog,
-  desktopSwitchTier,
   desktopPromptAction,
   desktopState,
   desktopUsage,
@@ -291,13 +290,15 @@ function DesktopShell() {
 
   const busy = pending || !!state?.view.busy || clientUpdating;
   const unavailable = state?.engineReady === false || !!state?.engineError;
+  const switches = useAssistantSwitches(state, busy || unavailable, applyState);
+  const switching = switches.switching;
   const installing = !!state?.installTasks?.some((task) => task.busy);
 
   // Silently refresh balance and tier status when returning from the browser (e.g. after recharge).
   useEffect(() => {
     let active = true;
     const onFocus = () => {
-      if (!active || busy || unavailable || installing || !state?.authorized) return;
+      if (!active || busy || switching || unavailable || installing || !state?.authorized) return;
       const now = Date.now();
       if (now - lastFocusRefreshRef.current < 5000) return;
       lastFocusRefreshRef.current = now;
@@ -312,7 +313,7 @@ function DesktopShell() {
       active = false;
       window.removeEventListener("focus", onFocus);
     };
-  }, [busy, unavailable, installing, state?.authorized]);
+  }, [busy, switching, unavailable, installing, state?.authorized]);
 
   async function checkClientUpdate() {
     setClientChecking(true);
@@ -506,40 +507,6 @@ function DesktopShell() {
       setPending(false);
     }
   }
-  async function switchTier(agent: Agent, tier: string) {
-    if (busy || unavailable) return;
-    setPending(true);
-    setError("");
-    try {
-      const next = await desktopSwitchTier(agent, tier);
-      applyState(next);
-      if (next.view.notice) {
-        setGoneNotice("");
-        setNoticeSeq((n) => n + 1);
-      }
-    } catch (err) {
-      setError(message(err, "线路没换成，还是原来的线路。"));
-    } finally {
-      setPending(false);
-    }
-  }
-  async function selectModel(agent: Agent, opts: { model?: string; mode?: "native" | "cn" }) {
-    if (busy || unavailable) return;
-    setPending(true);
-    setError("");
-    try {
-      const next = await desktopSelectModel(agent, opts);
-      applyState(next);
-      if (next.view.notice) {
-        setGoneNotice("");
-        setNoticeSeq((n) => n + 1);
-      }
-    } catch (err) {
-      setError(message(err, "默认模型没换成，还是原来的配置。"));
-    } finally {
-      setPending(false);
-    }
-  }
   async function act(action: Action, agent?: Agent, confirm = false) {
     if (busy || unavailable) return;
     const background = ["install-suite", "update-tool", "check-updates"].includes(action);
@@ -637,7 +604,7 @@ function DesktopShell() {
   };
   // Success notices fade on their own; only errors and confirmations ask for a click.
   const noticeKey = `${viewKey}#${noticeSeq}`;
-  const notice = view?.notice && goneNotice !== noticeKey ? view.notice : "";
+  const notice = !view?.switchStatus && view?.notice && goneNotice !== noticeKey ? view.notice : "";
   useEffect(() => {
     if (!view?.notice) return;
     const key = noticeKey;
@@ -697,7 +664,7 @@ function DesktopShell() {
 
         {/* Workspace & Account Switcher */}
         <div className="mb-3">
-          <DropdownMenu size="compact" disabled={busy || unavailable}>
+          <DropdownMenu size="compact" disabled={busy || switching || unavailable}>
             <DropdownTrigger
               render={
                 <button
@@ -1032,14 +999,16 @@ function DesktopShell() {
                       {...item}
                       state={state}
                       busy={busy}
+                      feedback={switches.forAgent(item.agent)}
+                      onRetry={() => switches.retry(item.agent)}
                       unavailable={unavailable}
                       cancelling={cancelling}
                       recommended={neitherInstalled && item.agent === "claude"}
                       demotePrimary={neitherInstalled && item.agent === "codex"}
                       act={(a, agent) => void act(a, agent)}
                       cancelInstall={(agent) => void cancelInstall(agent)}
-                      onSwitchTier={(agent, tier) => void switchTier(agent, tier)}
-                      onSelectModel={(agent, opts) => void selectModel(agent, opts)}
+                      onSwitchTier={(agent, tier) => void switches.run(agent, { kind: "tier", tier })}
+                      onSelectModel={(agent, opts) => void switches.run(agent, { kind: "model", ...opts })}
                       onOpenModels={(agent) => {
                         setPanelAgent(agent);
                         go("models");
@@ -1264,13 +1233,15 @@ function DesktopShell() {
                 connected={panelAgentConnected}
                 loading={catalogLoading}
                 busy={busy || unavailable}
+                feedback={switches.forAgent(panelAgent)}
+                onRetry={() => switches.retry(panelAgent)}
                 activeTier={panelStatus?.tier}
                 tierLocked={panelStatus?.tierLocked}
                 tierLockReason={panelStatus?.tierLockReason}
                 onRefresh={() => void loadPanel("models", panelAgent)}
                 onGoHome={() => go("home")}
                 onOpenPricing={() => void act("open-pricing")}
-                onSelectModel={(model, mode) => void selectModel(panelAgent, { model, mode })}
+                onSelectModel={(model, mode) => void switches.run(panelAgent, { kind: "model", model, mode })}
               />
             );
           })()}

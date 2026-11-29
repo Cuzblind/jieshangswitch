@@ -40,8 +40,8 @@ type Env struct {
 	InspectTools       func()
 	CheckToolUpdates   func(context.Context) error
 	InstallDiagnostics func(agent string) string
+	SyncGUIModels      func(agent, origin, secret string, cat *DesktopCatalogPayload) error
 	LaunchGUI          func(agent, secret, origin string) error
-	GUIRunning         func(agent string) bool
 	Running            func(agent string) bool
 	Kill               func(agent string) error
 	Launch             func(agent, secret string) error
@@ -290,11 +290,6 @@ func (a *App) syncDesktopCatalog(agent, secret string) {
 	_, _ = a.loadReservedDesktopCatalogWithNotice(a.reserveDesktopRead(agent, false), secret, true)
 }
 
-func (a *App) syncDesktopCatalogWithNotice(agent, secret string) string {
-	notice, _ := a.loadReservedDesktopCatalogWithNotice(a.reserveDesktopRead(agent, false), secret, true)
-	return notice
-}
-
 func cloneDesktopCatalog(cat *DesktopCatalogPayload) *DesktopCatalogPayload {
 	if cat == nil {
 		return nil
@@ -317,11 +312,26 @@ func (a *App) writeDesktopCatalog(agent, secret string, cat *DesktopCatalogPaylo
 	return a.writeDesktopCatalogWithPrefs(agent, secret, cat, loadModelPrefs(), true)
 }
 
+var errGUIModels = errors.New("桌面版模型清单未同步，请检查配置权限后重试。")
+
+func (a *App) syncGUIModels(agent, secret string, cat *DesktopCatalogPayload) error {
+	if err := a.env.SyncGUIModels(agent, a.origin, secret, cat); err != nil {
+		if errors.Is(err, errGUIInUse) {
+			return errGUIInUse
+		}
+		return errGUIModels
+	}
+	return nil
+}
+
+func guiSyncIncomplete(err error) bool {
+	return errors.Is(err, errGUIInUse) || errors.Is(err, errGUIModels)
+}
+
 func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCatalogPayload, prefs modelPrefs, persistFallback bool) (string, error) {
 	switch agent {
 	case "claude":
 		if !cat.Enabled || len(cat.Models) == 0 {
-			_ = configureDesktopGUIWithCatalog(agent, a.origin, secret, cat)
 			if _, err := os.Stat(paths().ClaudeSettings()); err == nil {
 				if err := paths().WriteClaude(core.ClaudeOpts{
 					Origin:       a.origin,
@@ -331,7 +341,7 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 					return "", err
 				}
 			}
-			return "", nil
+			return "", a.syncGUIModels(agent, secret, cat)
 		}
 		sel := resolveClaudeSelection(cat, prefs)
 		fallbackMsg := ""
@@ -362,8 +372,7 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 		if sel.activeModel != "" {
 			guiCat.DefaultModel = sel.activeModel
 		}
-		_ = configureDesktopGUIWithCatalog(agent, a.origin, secret, &guiCat)
-		return fallbackMsg, nil
+		return fallbackMsg, a.syncGUIModels(agent, secret, &guiCat)
 	case "codex":
 		if !cat.Enabled || len(cat.Models) == 0 {
 			if err := paths().WriteCodex(core.CodexOpts{
@@ -929,6 +938,8 @@ func (a *App) fetchReservedUsage(rangeKey string, r desktopRead) (snap *UsageSna
 	return snap, nil
 }
 
+var errTierUnconfirmed = errors.New("暂未确认切换结果，请重新检查当前线路。")
+
 // switchTier changes the connected assistant's routing tier on the gateway
 // without rewriting local config files or restarting the assistant.
 func (a *App) switchTier(agent, group string) (string, error) {
@@ -946,11 +957,11 @@ func (a *App) switchTier(agent, group string) (string, error) {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.env.HTTP.Do(req)
 	if err != nil {
-		return "", errors.New("没能连上服务器，线路没有改动，请稍后重试")
+		return "", errTierUnconfirmed
 	}
 	defer resp.Body.Close()
 	var out struct {
-		Success bool   `json:"success"`
+		Success *bool  `json:"success"`
 		Message string `json:"message"`
 		Data    struct {
 			Tier           string       `json:"tier"`
@@ -959,40 +970,56 @@ func (a *App) switchTier(agent, group string) (string, error) {
 			TierLockReason string       `json:"tier_lock_reason"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil || resp.StatusCode != http.StatusOK || !out.Success {
-		if msg := strings.TrimSpace(out.Message); msg != "" && resp.StatusCode < 500 {
+	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out)
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout {
+		return "", errTierUnconfirmed
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if resp.StatusCode != http.StatusOK || decodeErr != nil || out.Success == nil || (*out.Success && strings.TrimSpace(out.Data.Tier) == "") {
+			return "", errTierUnconfirmed
+		}
+	}
+	if resp.StatusCode != http.StatusOK || !*out.Success {
+		if msg := strings.TrimSpace(out.Message); msg != "" {
 			return "", errors.New(msg)
 		}
-		return "", errors.New("没换成，还是原来的线路")
+		return "", errors.New("线路切换失败，请重试。")
 	}
+	return a.applyDesktopTier(agent, tierMeta{tier: out.Data.Tier, tiers: out.Data.Tiers, locked: out.Data.TierLocked, lockReason: out.Data.TierLockReason}), nil
+}
+
+func (a *App) applyDesktopTier(agent string, tm tierMeta) string {
+	// Reject reads started on the previous tier, but retain the other
+	// assistant's published catalog and the current wallet's balance.
 	a.connectionMu.Lock()
-	a.invalidateConnectionData()
-	a.connectionMu.Unlock()
-	// Apply the gateway's returned tier state immediately so the UI reflects the
-	// authoritative PUT response even before any follow-up balance refresh completes.
 	a.mu.Lock()
+	a.walletEpoch++
+	a.usage = nil
+	a.skillCatalog = nil
+	delete(a.catalogs, agent)
 	for i := range a.statuses {
 		if a.statuses[i].Agent == agent {
-			if strings.TrimSpace(out.Data.Tier) != "" {
-				a.statuses[i].Tier = out.Data.Tier
+			if strings.TrimSpace(tm.tier) != "" {
+				a.statuses[i].Tier = tm.tier
 			}
-			if len(out.Data.Tiers) > 0 {
-				a.statuses[i].Tiers = append([]TierOption(nil), out.Data.Tiers...)
+			if len(tm.tiers) > 0 {
+				a.statuses[i].Tiers = append([]TierOption(nil), tm.tiers...)
 			}
-			a.statuses[i].TierLocked = out.Data.TierLocked
-			a.statuses[i].TierLockReason = strings.TrimSpace(out.Data.TierLockReason)
+			a.statuses[i].TierLocked = tm.locked
+			a.statuses[i].TierLockReason = strings.TrimSpace(tm.lockReason)
 			break
 		}
 	}
 	a.mu.Unlock()
-	label := group
-	for _, t := range out.Data.Tiers {
-		if t.Name == out.Data.Tier && t.Label != "" {
+	a.connectionMu.Unlock()
+	label := tm.tier
+	for _, t := range tm.tiers {
+		if t.Name == tm.tier && t.Label != "" {
 			label = t.Label
 			break
 		}
 	}
-	return label, nil
+	return label
 }
 
 // balanceView: C27 display + C41 prompt. Amount is abs, 2 decimals, ¥; never "¥-X".

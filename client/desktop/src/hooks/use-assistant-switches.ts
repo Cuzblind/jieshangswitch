@@ -1,0 +1,94 @@
+import { useEffect, useRef, useState } from "react";
+import { desktopAction, desktopSelectModel, desktopSwitchTier, type Agent, type CatalogSnapshot, type DesktopState } from "@/lib/desktop";
+
+type Choice =
+  | { kind: "tier"; tier: string }
+  | { kind: "model"; model?: string; mode?: "cn" | "native" };
+type Operation = "apply" | "check-tier" | "sync-catalog";
+
+export interface SwitchFeedback {
+  choice: Choice;
+  operation: Operation;
+  phase: "pending" | "slow" | "error" | "done";
+  message: string;
+  scope: string;
+  previousCatalog?: CatalogSnapshot;
+}
+
+export function switchPending(feedback?: SwitchFeedback) {
+  return feedback?.phase === "pending" || feedback?.phase === "slow";
+}
+
+function scopeOf(state?: DesktopState) {
+  return JSON.stringify([state?.connectionEpoch, state?.workspace?.kind, state?.workspace?.teamId, state?.accountLabel]);
+}
+
+export function useAssistantSwitches(state: DesktopState | undefined, blocked: boolean, applyState: (s: DesktopState) => void) {
+  const [entries, setEntries] = useState<Partial<Record<Agent, SwitchFeedback>>>({});
+  const active = useRef(new Map<Agent, { scope: string; timer?: number; pending: boolean }>());
+  useEffect(() => {
+    const requests = active.current;
+    return () => {
+      for (const request of requests.values()) window.clearTimeout(request.timer);
+      requests.clear();
+    };
+  }, []);
+  const scope = scopeOf(state);
+  function forAgent(agent: Agent) {
+    return entries[agent]?.scope === scope ? entries[agent] : undefined;
+  }
+
+  async function run(agent: Agent, choice: Choice, operation: Operation = "apply") {
+    const previous = active.current.get(agent);
+    if (blocked || (previous?.scope === scope && previous.pending)) return;
+    window.clearTimeout(previous?.timer);
+    const request = { scope, pending: true, timer: undefined as number | undefined };
+    active.current.set(agent, request);
+    const option = state?.statuses.find((s) => s.agent === agent)?.tiers?.find((t) => choice.kind === "tier" && t.name === choice.tier);
+    const target = choice.kind === "tier" ? (option?.label || choice.tier) + "线路" : choice.model || "原版 Claude";
+    const label = operation === "check-tier" ? "正在确认当前线路…" : operation === "sync-catalog" ? "正在同步模型清单…" : `正在切换到${target}…`;
+    const base = { scope, choice, operation, previousCatalog: state?.catalogs?.[agent] };
+    function show(phase: SwitchFeedback["phase"], message: string, nextOperation = operation) {
+      if (active.current.get(agent) !== request) return;
+      setEntries((current) => ({ ...current, [agent]: { ...base, phase, message, operation: nextOperation } }));
+    }
+    show("pending", "");
+    request.timer = window.setTimeout(() => show("slow", label), 300);
+    try {
+      const next = operation !== "apply" ? await desktopAction(operation, agent)
+        : choice.kind === "tier" ? await desktopSwitchTier(agent, choice.tier)
+        : await desktopSelectModel(agent, { model: choice.model, mode: choice.mode });
+      applyState(next);
+      if (active.current.get(agent) !== request) return;
+      window.clearTimeout(request.timer);
+      const result = next.view;
+      if (result.switchStatus === "check-tier" || result.switchStatus === "sync-catalog") {
+        show("error", result.notice || "请重新确认切换结果。", result.switchStatus);
+      } else if (result.switchStatus === "retry") {
+        show("error", result.notice || "切换失败，请重试。");
+      } else {
+        show("done", result.notice || "已切换。");
+        request.timer = window.setTimeout(() => {
+          if (active.current.get(agent) !== request) return;
+          setEntries((current) => ({ ...current, [agent]: undefined }));
+          active.current.delete(agent);
+        }, 4500);
+      }
+    } catch (error) {
+      window.clearTimeout(request.timer);
+      if (choice.kind === "tier" && operation === "apply") {
+        // The native bridge may have lost the reply after the gateway committed.
+        show("error", "暂未确认切换结果，请重新检查当前线路。", "check-tier");
+      } else {
+        show("error", typeof error === "string" ? error : "操作未完成，请重试。");
+      }
+    } finally {
+      request.pending = false;
+    }
+  }
+  function retry(agent: Agent) {
+    const entry = forAgent(agent);
+    if (entry?.phase === "error") void run(agent, entry.choice, entry.operation);
+  }
+  return { forAgent, run, retry, switching: switchPending(forAgent("claude")) || switchPending(forAgent("codex")) };
+}

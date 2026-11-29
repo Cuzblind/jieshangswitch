@@ -3,6 +3,8 @@
 package clientruntime
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,5 +19,18 @@ func TestInspectGUIQueriesPackagesByName(t *testing.T) {
 	}
 	if guiProbeTimeout < 20*time.Second {
 		t.Fatalf("desktop-app check gives up after %s on a slow machine", guiProbeTimeout)
+	}
+}
+
+func TestGUIRunningMatchesProcessImagePath(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !guiIsRunning(guiInfo{Path: exe}) {
+		t.Fatal("current process was not found")
+	}
+	if guiIsRunning(guiInfo{Path: filepath.Join(t.TempDir(), filepath.Base(exe))}) {
+		t.Fatal("matched an executable with the same name at a different path")
 	}
 }

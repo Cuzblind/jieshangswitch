@@ -13,6 +13,7 @@ import (
 const desktopProfileID = "00000000-0000-4000-8000-0000005a1e00"
 
 var guiConfigMu sync.Mutex
+var errGUIInUse = errors.New("请先保存任务并退出 Claude 桌面版，再重试同步。")
 
 type guiFileBackup struct {
 	Existed bool   `json:"existed"`
@@ -205,7 +206,7 @@ func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCa
 			}
 		}
 		if !same {
-			return errors.New("请先保存任务并退出 Claude 桌面版，再打开以应用本站连接")
+			return errGUIInUse
 		}
 		return nil
 	}

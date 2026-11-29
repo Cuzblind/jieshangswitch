@@ -25,6 +25,8 @@ const state = {
   claims: 0,
   checks: 0,
   tierSwitches: 0,
+  dropTierReply: false,
+  failNextCatalog: false,
 };
 
 function readBody(req) {
@@ -143,6 +145,10 @@ const server = createServer(async (req, res) => {
     }
     state.tiersByKey[auth] = nextGroup;
     state.tierSwitches++;
+    if (state.dropTierReply) {
+      state.dropTierReply = false;
+      return res.destroy();
+    }
     return sendJson(res, 200, {
       success: true,
       data: { tier: nextGroup, tiers: TIERS },
@@ -169,6 +175,10 @@ const server = createServer(async (req, res) => {
     });
   }
   if (req.method === "GET" && url.pathname === "/api/install/catalog") {
+    if (state.failNextCatalog) {
+      state.failNextCatalog = false;
+      return sendJson(res, 503, { success: false });
+    }
     const tier = state.tiersByKey[auth];
     if (!tier) {
       return sendJson(res, 401, { success: false, message: "unauthorized" });
@@ -353,7 +363,18 @@ async function main() {
     assert.equal(stSwitched.statuses.find((s) => s.agent === "codex")?.tier, "balanced");
     assert.ok(stSwitched.view?.notice?.includes("省钱"), `expected switch notice, got ${stSwitched.view?.notice}`);
     assert.equal(state.tierSwitches, 1);
-    console.log("[smoke] PASS 3/5: Inline tier switch updated Claude -> economy while Codex stayed balanced");
+    state.dropTierReply = true;
+    const unknown = await request({ action: "switch-tier", agent: "claude", tier: "balanced" });
+    assert.equal(unknown.view.switchStatus, "check-tier");
+    state.failNextCatalog = true;
+    const partial = await request({ action: "check-tier", agent: "claude" });
+    assert.equal(partial.statuses.find((s) => s.agent === "claude")?.tier, "balanced");
+    assert.equal(partial.view.switchStatus, "sync-catalog");
+    const synced = await request({ action: "sync-catalog", agent: "claude" });
+    assert.equal(synced.view.switchStatus, "done");
+    assert.equal(synced.catalogs.claude.tier, "balanced");
+    assert.equal(state.tierSwitches, 2, "neither recovery action may repeat the tier PUT");
+    console.log("[smoke] PASS 3/5: Tier change and lost reply recovered without repeating PUT");
 
     // Strict /v1/models check + real test-chat message probe
     const stCheck = await request({ action: "check", agent: "claude" });

@@ -19,6 +19,8 @@ import (
 // Neither the browser, deep links nor environment variables can set an origin.
 var TestOrigin string
 
+const desktopRestartHint = " 若桌面版已打开，请退出并重新从接上AI打开。"
+
 const ProductionOrigin = "https://jieshangai.com"
 
 type DesktopRequest struct {
@@ -59,6 +61,7 @@ type DesktopState struct {
 	RecentDirs   []string                          `json:"recentDirs,omitempty"`
 	Today        *TodayUsageSummary                `json:"today,omitempty"`
 	Usage        *UsageSnapshot                    `json:"usage,omitempty"`
+	ConnectionEpoch uint64 `json:"connectionEpoch"`
 	WalletEpoch  uint64                            `json:"walletEpoch"`
 	Catalogs     map[string]*DesktopCatalogPayload `json:"catalogs,omitempty"`
 	Version      string                            `json:"version"`
@@ -112,7 +115,7 @@ func DesktopEnv() (Env, error) {
 	e.InstallCLI = func(agent string) error { return tools.installCLI(context.Background(), agent, false, func(string) {}) }
 	e.ToolSnapshot, e.InspectTools, e.CheckToolUpdates = tools.snapshot, tools.inspect, tools.checkUpdates
 	e.InstallDiagnostics = tools.diagnostics
-	e.Launch, e.LaunchGUI, e.GUIRunning = tools.launchCLI, tools.launchGUI, tools.guiRunning
+	e.Launch, e.LaunchGUI = tools.launchCLI, tools.launchGUI
 	e.Edited = func() bool { return editedSinceWrite() || desktopGUIEdited() }
 	e.Restore = func(confirm bool) (bool, error) {
 		if _, err := readGUIBackups(); err != nil {
@@ -168,6 +171,9 @@ func (a *App) restoreAll() error {
 }
 
 func NewDesktop(env Env, appVersion string) *App {
+	if env.SyncGUIModels == nil {
+		env.SyncGUIModels = configureDesktopGUIWithCatalog
+	}
 	a := newApp(env)
 	a.desktop = true
 	a.appVersion = appVersion
@@ -193,7 +199,7 @@ func (a *App) DesktopState() DesktopState {
 		today = &cp
 	}
 	usage := a.usage
-	walletEpoch := a.walletEpoch
+	walletEpoch, connectionEpoch := a.walletEpoch, a.connectionEpoch
 	var catalogs map[string]*DesktopCatalogPayload
 	if len(a.catalogs) > 0 {
 		catalogs = make(map[string]*DesktopCatalogPayload, len(a.catalogs))
@@ -206,7 +212,7 @@ func (a *App) DesktopState() DesktopState {
 	workDir, recentDirs := workDirSnapshot()
 	return DesktopState{
 		View: s.View, Statuses: s.Statuses, Balance: s.Balance,
-		AccountLabel: accountLabel, Workspace: workspace, WorkDir: workDir, RecentDirs: recentDirs, Today: today, Usage: usage, WalletEpoch: walletEpoch, Catalogs: catalogs,
+		AccountLabel: accountLabel, Workspace: workspace, WorkDir: workDir, RecentDirs: recentDirs, Today: today, Usage: usage, WalletEpoch: walletEpoch, ConnectionEpoch: connectionEpoch, Catalogs: catalogs,
 		Version: s.Version, OS: s.OS, Authorized: s.Authorized, Support: s.Support,
 		QQ: supportQQ(), Email: supportEmail(), Report: a.supportReport(), Tools: tools, InstallTasks: a.installTaskSnapshot(), ToolUpdates: a.updateSnapshot(), Prompts: promptSnapshot(), MCP: mcpSnapshot(), Skills: skillSnapshot(), SkillCatalog: skillCatalog,
 	}
@@ -544,24 +550,49 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			Notice: fmt.Sprintf("对话已通（%s · %.1fs），打开 %s 就能直接发话。", usedModel, sec, agentName(r.Agent)),
 		})
 		a.desktopRefresh()
-	case "switch-tier":
-		label, err := a.switchTier(r.Agent, r.Tier)
+	case "switch-tier", "check-tier", "sync-catalog":
+		secret, ok := a.env.Configured(r.Agent, a.origin)
+		if !ok || secret == "" {
+			return errors.New("请先接上这个助手。")
+		}
+		notice := ""
+		switch r.Action {
+		case "switch-tier":
+			label, err := a.switchTier(r.Agent, r.Tier)
+			if errors.Is(err, errTierUnconfirmed) {
+				a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: "check-tier", Notice: err.Error()})
+				return nil
+			}
+			if err != nil {
+				a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: "retry", Notice: err.Error()})
+				return nil
+			}
+			notice = "已切到「" + label + "」线路。"
+		case "check-tier":
+			_, meta, tm, cs := a.fetchBalanceAndTier(secret)
+			if cs != connOK || meta == nil || tm.tier == "" {
+				return errors.New("仍未确认当前线路，请稍后重新检查。")
+			}
+			notice = "已确认当前线路为「" + a.applyDesktopTier(r.Agent, tm) + "」。"
+		}
+		status := "done"
+		syncNote, err := a.loadReservedDesktopCatalogWithNotice(a.reserveDesktopRead(r.Agent, false), secret, true)
 		if err != nil {
-			return err
+			status = "sync-catalog"
+			notice += syncNote
+			if guiSyncIncomplete(err) {
+				notice += "命令行配置已更新。" + err.Error()
+			} else {
+				notice += "本地模型清单暂未同步。"
+			}
+		} else {
+			notice += syncNote
+			if notice == "" {
+				notice = "模型清单已同步。"
+			}
+			notice += desktopRestartHint
 		}
-		fallbackMsg := ""
-		if secret, ok := a.env.Configured(r.Agent, a.origin); ok {
-			fallbackMsg = a.syncDesktopCatalogWithNotice(r.Agent, secret)
-		}
-		a.desktopRefresh()
-		notice := "已将 " + agentName(r.Agent) + " 切到「" + label + "」线路，下一个任务生效。"
-		if fallbackMsg != "" {
-			notice = "已切到「" + label + "」线路；" + fallbackMsg
-		}
-		if a.env.GUIRunning != nil && a.env.GUIRunning(r.Agent) {
-			notice += " 检测到桌面版正在运行，请退出并重开以同步最新模型列表。"
-		}
-		a.setView(View{Screen: "home", Agent: r.Agent, Notice: notice})
+		a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: status, Notice: notice})
 	case "select-model":
 		secret, ok := a.env.Configured(r.Agent, a.origin)
 		if !ok || secret == "" {
@@ -614,26 +645,31 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		snapshot := cloneDesktopCatalog(cat)
 		a.connectionMu.Lock()
 		_, writeErr := a.writeDesktopCatalogWithPrefs(r.Agent, secret, snapshot, prefs, false)
-		if writeErr != nil {
+		if writeErr != nil && !guiSyncIncomplete(writeErr) {
 			a.connectionMu.Unlock()
 			return errors.New("没能写入本地配置文件，默认模型未切换，请检查文件权限后再试")
 		}
-		if err := saveModelPrefs(prefs); err != nil {
-			a.connectionMu.Unlock()
-			return errors.New("本地配置已写入，但没能保存偏好记录，请稍后再试")
-		}
+		prefErr := saveModelPrefs(prefs)
 		a.mu.Lock()
 		if a.catalogs == nil {
 			a.catalogs = make(map[string]*DesktopCatalogPayload)
 		}
+		// A catalog page opened during this switch may still have an older
+		// response in flight. It must not replace the confirmed selection.
+		if a.catalogRequests != nil {
+			a.catalogRequests[r.Agent]++
+		}
 		a.catalogs[r.Agent] = snapshot
 		a.mu.Unlock()
 		a.connectionMu.Unlock()
-		notice := "已将 " + agentName(r.Agent) + " 默认模型切换为 " + summary + "，新开的会话立即生效。"
-		if a.env.GUIRunning != nil && a.env.GUIRunning(r.Agent) {
-			notice = "已将 " + agentName(r.Agent) + " 默认模型切换为 " + summary + "；检测到桌面版正在运行，请退出并重开以生效。"
+		if prefErr != nil {
+			return errors.New("本地配置已写入，但偏好未保存，请重试。")
 		}
-		a.setView(View{Screen: "home", Agent: r.Agent, Notice: notice})
+		if guiSyncIncomplete(writeErr) {
+			a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: "sync-catalog", Notice: "命令行已切换到 " + snapshot.ActiveModel + "。" + writeErr.Error()})
+		} else {
+			a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: "done", Notice: "新会话将使用 " + summary + "。" + desktopRestartHint})
+		}
 	case "repair", "logout-confirm":
 		previous := a.getView()
 		a.setView(working(r.Agent, "正在修复 "+agentName(r.Agent)+"……"))
@@ -772,7 +808,12 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 				message := ""
 				if err != nil {
 					message = err.Error()
-					a.setView(View{Screen: "error", Agent: r.Agent, Line: message, Button: "返回首页", Action: "home"})
+					switch r.Action {
+					case "switch-tier", "select-model", "check-tier", "sync-catalog":
+						// The renderer keeps errors and recovery at the initiating control.
+					default:
+						a.setView(View{Screen: "error", Agent: r.Agent, Line: message, Button: "返回首页", Action: "home"})
+					}
 				}
 				emit(r.ID, message)
 			}

@@ -1,3 +1,5 @@
+import { SwitchLabel, SwitchMessage } from "./SwitchFeedback";
+import { switchPending, type SwitchFeedback } from "@/hooks/use-assistant-switches";
 import { useRef } from "react";
 import {
   Activity,
@@ -151,6 +153,9 @@ function TierSelector({
   tierLocked = false,
   tierLockReason,
   disabled,
+  feedback,
+  onRetry,
+  recoveryDisabled,
   onSwitchTier,
 }: {
   agent: Agent;
@@ -160,13 +165,17 @@ function TierSelector({
   tierLocked?: boolean;
   tierLockReason?: string;
   disabled: boolean;
+  feedback?: SwitchFeedback;
+  onRetry?: () => void;
+  recoveryDisabled: boolean;
   onSwitchTier?: (agent: Agent, tier: string) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const hover = useFluidHover(containerRef, { axis: "x" });
   const shape = useShape();
   const list = tiers ?? [];
-  const activeTier = list.find((t) => t.name === tier) ?? list[0];
+  const unknown = feedback?.operation === "check-tier" && feedback.phase !== "done";
+  const activeTier = unknown ? undefined : list.find((t) => t.name === tier);
   const activeLabel = activeTier?.label === "稳定"
     ? "优选"
     : activeTier?.label || (tier ? (TIER_SHORT_LABELS[tier] ?? tier) : "");
@@ -200,6 +209,7 @@ function TierSelector({
         <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
           {tierLockReason || "团队已锁定默认线路，如需调整请联系管理员。"}
         </p>
+        {feedback && <SwitchMessage feedback={feedback} onRetry={onRetry} disabled={recoveryDisabled} />}
       </div>
     );
   }
@@ -232,19 +242,21 @@ function TierSelector({
       >
         <FluidHoverHighlight hover={hover} className={cn(shape.bg, "z-0")} />
         {list.map((t, index) => {
-          const active = t.name === tier;
+          const active = !unknown && t.name === tier;
+          const target = feedback?.choice.kind === "tier" && feedback.choice.tier === t.name && feedback.operation === "apply";
           return (
             <button
               key={t.name}
               ref={(el) => hover.registerItem(index, el)}
               type="button"
               aria-pressed={active}
+              aria-busy={target && switchPending(feedback) || undefined}
               disabled={disabled}
               onClick={() => {
                 if (!active) onSwitchTier(agent, t.name);
               }}
               className={cn(
-                "relative z-10 flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap transition-none disabled:opacity-50",
+                "relative z-10 flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap active:scale-[0.97] aria-busy:ring-1 aria-busy:ring-primary disabled:not-aria-busy:opacity-50",
                 typeClass("caption"),
                 active
                   ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border"
@@ -252,12 +264,12 @@ function TierSelector({
               )}
               style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
             >
-              {t.label}
+              <SwitchLabel spin={target && feedback?.phase === "slow"}>{t.label}</SwitchLabel>
             </button>
           );
         })}
       </div>
-      {hint && <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>{hint}</p>}
+      <SwitchMessage feedback={feedback} onRetry={onRetry} disabled={recoveryDisabled} fallback={unknown ? "正在确认当前线路" : hint} />
       <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
         切换后，此助手的后续请求按新线路计费
       </p>
@@ -271,6 +283,8 @@ export function AssistantCard({
   description,
   state,
   busy,
+  feedback,
+  onRetry,
   unavailable,
   cancelling,
   recommended = false,
@@ -286,6 +300,8 @@ export function AssistantCard({
   description: string;
   state?: DesktopState;
   busy: boolean;
+  feedback?: SwitchFeedback;
+  onRetry?: () => void;
   unavailable: boolean;
   cancelling: boolean;
   recommended?: boolean;
@@ -299,7 +315,12 @@ export function AssistantCard({
   const s = state?.statuses?.find((item) => item.agent === agent);
   const tool = state?.tools?.find((item) => item.agent === agent);
   const task = state?.installTasks?.find((item) => item.agent === agent);
-  const catalog = state?.catalogs?.[agent];
+  const switching = switchPending(feedback);
+  const recovering = feedback?.phase !== "done" && (feedback?.operation === "check-tier" || feedback?.operation === "sync-catalog");
+  const catalog = recovering && feedback?.choice.kind === "tier" ? undefined : state?.catalogs?.[agent] ?? (switching ? feedback?.previousCatalog : undefined);
+  const modelFeedback = feedback?.choice.kind === "model" && feedback.operation === "apply" ? feedback : undefined;
+  const modelChoice = modelFeedback?.choice.kind === "model" ? modelFeedback.choice : undefined;
+  const retryDisabled = busy || unavailable || !!task?.busy;
   const checking = tool?.inspected === false;
   // The desktop-app check finishes seconds after the CLI one.
   const guiChecking = checking || tool?.guiInspected === false;
@@ -341,7 +362,7 @@ export function AssistantCard({
                   : "去网页接上";
   const running = tool?.guiInstall?.status === "running" ? tool.guiInstall : tool?.cliInstall;
   const failure = tool?.cliInstall?.failure || tool?.guiInstall?.failure;
-  const off = busy || unavailable;
+  const off = busy || unavailable || !!switching;
   const desktopReady = ready && !guiChecking && !!tool?.guiInstalled;
   const desktopInstallPrimary = ready && needsDesktop && !task?.busy;
   const pending = !tool || checking;
@@ -383,10 +404,11 @@ export function AssistantCard({
                       </Badge>
                     )}
                   </div>
-                  <div className="mt-1">
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
                     <Badge variant="dot" color={statusBadgeColor(s?.state, checking)} size="compact">
                       {checking ? "正在检测" : (s?.badge ?? "正在检测")}
                     </Badge>
+
                   </div>
                 </div>
               </div>
@@ -538,9 +560,18 @@ export function AssistantCard({
                 tiers={s.tiers}
                 tierLocked={s.tierLocked}
                 tierLockReason={s.tierLockReason}
-                disabled={off || !!task?.busy || disabled}
+                disabled={off || !!task?.busy || disabled || (recovering && feedback?.operation === "check-tier")}
+                feedback={feedback?.choice.kind === "tier" && feedback.operation !== "sync-catalog" ? feedback : undefined}
+                onRetry={onRetry}
+                recoveryDisabled={retryDisabled}
                 onSwitchTier={onSwitchTier}
               />
+            )}
+
+            {feedback?.operation === "sync-catalog" && (
+              <div className="rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70">
+                <SwitchMessage feedback={feedback} onRetry={onRetry} disabled={retryDisabled} />
+              </div>
             )}
 
             {ready && agent === "claude" && catalog?.enabled && onSelectModel && (() => {
@@ -565,7 +596,7 @@ export function AssistantCard({
                         {onOpenModels && (
                           <button
                             type="button"
-                            disabled={off || !!task?.busy || disabled}
+                            disabled={busy || unavailable}
                             onClick={() => onOpenModels("claude")}
                             className={cn(typeClass("micro"), "shrink-0 text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-50")}
                           >
@@ -582,41 +613,41 @@ export function AssistantCard({
                       <button
                         type="button"
                         aria-pressed={!isCn}
-                        disabled={off || !!task?.busy || disabled}
+                        aria-busy={switching && modelChoice?.mode === "native" || undefined}
+                        disabled={off || !!task?.busy || disabled || recovering}
                         onClick={() => {
                           if (isCn) onSelectModel("claude", { mode: "native" });
                         }}
                         className={cn(
-                          "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap transition-none disabled:opacity-50",
+                          "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap active:scale-[0.97] aria-busy:ring-1 aria-busy:ring-primary disabled:not-aria-busy:opacity-50",
                           typeClass("caption"),
                           !isCn ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
                         )}
                         style={{ fontVariationSettings: !isCn ? fontWeights.semibold : fontWeights.normal }}
                       >
-                        原版 Claude
+                        <SwitchLabel spin={modelFeedback?.phase === "slow" && modelChoice?.mode === "native"}>原版 Claude</SwitchLabel>
                       </button>
                       <button
                         type="button"
                         aria-pressed={isCn}
-                        disabled={off || !!task?.busy || disabled}
+                        aria-busy={switching && !isCn && modelChoice?.mode === "cn" || undefined}
+                        disabled={off || !!task?.busy || disabled || recovering}
                         onClick={() => {
                           if (!isCn) onSelectModel("claude", { mode: "cn", model: defaultCn });
                         }}
                         className={cn(
-                          "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap transition-none disabled:opacity-50",
+                          "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap active:scale-[0.97] aria-busy:ring-1 aria-busy:ring-primary disabled:not-aria-busy:opacity-50",
                           typeClass("caption"),
                           isCn ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
                         )}
                         style={{ fontVariationSettings: isCn ? fontWeights.semibold : fontWeights.normal }}
                       >
-                        国产省钱
+                        <SwitchLabel spin={modelFeedback?.phase === "slow" && !isCn && modelChoice?.mode === "cn"}>国产省钱</SwitchLabel>
                       </button>
                     </div>
-                    <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
-                      {isCn
-                        ? `四槽位已统一走 ${activeModel}，更省钱且后台子任务不报错`
-                        : "已自动同步本档最新 Sonnet / Opus / Haiku 三档"}
-                    </p>
+                    <SwitchMessage feedback={modelFeedback} onRetry={onRetry} disabled={retryDisabled} fallback={
+                      isCn ? `四槽位已统一走 ${activeModel}，更省钱且后台子任务不报错` : "已自动同步本档最新 Sonnet / Opus / Haiku 三档"
+                    } />
                     {isCn && cnAlts.length > 1 && (
                       <div className="flex flex-wrap items-center gap-1 pt-0.5" aria-label="选择国产平替模型">
                         {cnAlts.slice(0, 4).map((alt) => {
@@ -626,19 +657,20 @@ export function AssistantCard({
                               key={alt.id}
                               type="button"
                               aria-pressed={picked}
-                              disabled={off || !!task?.busy || disabled}
+                              aria-busy={switching && modelChoice?.model === alt.id || undefined}
+                              disabled={off || !!task?.busy || disabled || recovering}
                               onClick={() => {
                                 if (!picked) onSelectModel("claude", { mode: "cn", model: alt.id });
                               }}
                               className={cn(
-                                "rounded-md border px-2 py-0.5 font-mono transition-colors disabled:opacity-50",
+                                "rounded-md border px-2 py-0.5 font-mono active:scale-[0.97] aria-busy:ring-1 aria-busy:ring-primary disabled:not-aria-busy:opacity-50",
                                 typeClass("micro"),
                                 picked
                                   ? "border-primary/40 bg-active text-foreground"
                                   : "border-border bg-background text-muted-foreground hover:text-foreground",
                               )}
                             >
-                              {alt.id}
+                              <SwitchLabel spin={modelFeedback?.phase === "slow" && modelChoice?.model === alt.id}>{alt.id}</SwitchLabel>
                             </button>
                           );
                         })}
@@ -655,7 +687,7 @@ export function AssistantCard({
                     {onOpenModels && (
                       <button
                         type="button"
-                        disabled={off || !!task?.busy || disabled}
+                        disabled={busy || unavailable}
                         onClick={() => onOpenModels("claude")}
                         className={cn(typeClass("micro"), "text-muted-foreground hover:text-foreground disabled:opacity-50")}
                       >
@@ -666,9 +698,7 @@ export function AssistantCard({
                   <span className={cn(typeClass("caption"), "truncate font-mono text-foreground")}>
                     {activeModel}
                   </span>
-                  <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
-                    已自动同步本档最新 Claude 主力模型
-                  </p>
+                  <SwitchMessage feedback={modelFeedback} onRetry={onRetry} disabled={retryDisabled} fallback="已自动同步本档最新 Claude 主力模型" />
                 </div>
               );
             })()}
@@ -680,7 +710,7 @@ export function AssistantCard({
                   {onOpenModels && (
                     <button
                       type="button"
-                      disabled={off || !!task?.busy || disabled}
+                      disabled={busy || unavailable}
                       onClick={() => onOpenModels("codex")}
                       className={cn(typeClass("micro"), "text-muted-foreground hover:text-foreground disabled:opacity-50")}
                     >
@@ -691,9 +721,7 @@ export function AssistantCard({
                 <span className={cn(typeClass("caption"), "truncate font-mono text-foreground")}>
                   {catalog.active_model || catalog.default_model}
                 </span>
-                <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
-                  已自动精简下拉菜单，只保留本档最新主力
-                </p>
+                <SwitchMessage feedback={modelFeedback} onRetry={onRetry} disabled={retryDisabled} fallback="已自动精简下拉菜单，只保留本档最新主力" />
               </div>
             )}
           </CardContent>

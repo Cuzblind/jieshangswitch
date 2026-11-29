@@ -322,16 +322,56 @@ describe("desktop assistant flow", () => {
       ],
     });
     api.state.mockResolvedValue(withTiers("balanced"));
-    api.switchTier.mockResolvedValue({
-      ...withTiers("economy"),
-      view: { screen: "home", agent: "claude", notice: "已将 Claude Code 切到「省钱」线路，下一个任务生效。" },
-    });
+    let finish!: (state: DesktopState) => void;
+    api.switchTier.mockReturnValue(new Promise<DesktopState>((resolve) => { finish = resolve; }));
     render(<App />);
     const group = await screen.findByRole("group", { name: "Claude Code 线路档位" });
     expect(within(group).getByRole("button", { name: "均衡" })).toHaveAttribute("aria-pressed", "true");
     await userEvent.click(within(group).getByRole("button", { name: "省钱" }));
     expect(api.switchTier).toHaveBeenCalledWith("claude", "economy");
-    expect(await screen.findByText("已将 Claude Code 切到「省钱」线路，下一个任务生效。")).toBeInTheDocument();
+    const target = within(group).getByRole("button", { name: "省钱" });
+    expect(target).toHaveAttribute("aria-busy", "true");
+    expect(await screen.findByText("正在切换到省钱线路…")).toBeVisible();
+    expect(target.querySelector("svg")).not.toBeNull();
+    expect(screen.queryByText("正在处理，请稍等……")).toBeNull();
+    expect(within(group).getByRole("button", { name: "均衡" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(group).getByRole("button", { name: "省钱" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "接上助手 · Codex" })).toBeEnabled();
+    await act(async () => finish({
+      ...withTiers("economy"),
+      view: { screen: "home", agent: "claude", switchStatus: "done", notice: "已将 Claude Code 切到「省钱」线路，下一个任务生效。" },
+    }));
+    expect(within(group).getByRole("button", { name: "省钱" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(group.closest("article")!).getByText("已将 Claude Code 切到「省钱」线路，下一个任务生效。")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "关闭提示" })).toBeNull();
+  });
+
+  it("checks an unconfirmed tier and retries local sync across pages without another tier change", async () => {
+    const initial = fixture();
+    initial.statuses[0].tier = "balanced";
+    initial.statuses[0].tiers = [{ name: "balanced", label: "均衡" }, { name: "economy", label: "省钱" }];
+    const confirmed = { ...initial, statuses: [{ ...initial.statuses[0], tier: "economy" }, initial.statuses[1]] };
+    api.state.mockResolvedValue(initial);
+    api.switchTier.mockResolvedValue({ ...initial, view: { screen: "home", switchStatus: "check-tier", notice: "暂未确认切换结果。" } });
+    api.action.mockImplementation(async (action) => ({
+      ...confirmed,
+      view: action === "check-tier"
+        ? { screen: "home", switchStatus: "sync-catalog", notice: "已确认省钱线路，模型清单暂未同步。" }
+        : { screen: "home", switchStatus: "done", notice: "模型清单已同步。" },
+    }));
+    api.catalog.mockResolvedValue(confirmed);
+    render(<App />);
+    const group = await screen.findByRole("group", { name: "Claude Code 线路档位" });
+    await userEvent.click(within(group).getByRole("button", { name: "省钱" }));
+    expect(within(group).queryByRole("button", { pressed: true })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "重新检查" }));
+    expect(api.action).toHaveBeenCalledWith("check-tier", "claude");
+    expect(within(group).getByRole("button", { name: "省钱" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(screen.getByRole("button", { name: "可用模型" }));
+    await userEvent.click(await screen.findByRole("button", { name: "重试同步" }));
+    expect(await screen.findByText("模型清单已同步。")).toBeVisible();
+    expect(api.action).toHaveBeenCalledWith("sync-catalog", "claude");
+    expect(api.switchTier).toHaveBeenCalledTimes(1);
   });
 
   it("runs a real test-chat probe from the connected assistant card", async () => {
@@ -694,11 +734,14 @@ describe("desktop assistant flow", () => {
     };
     api.state.mockResolvedValue(withCatalog);
     api.catalog.mockResolvedValue(afterCn);
-    api.selectModel.mockResolvedValue(afterCn);
+    api.selectModel.mockRejectedValueOnce("暂时读不到当前线路的模型列表").mockResolvedValue(afterCn);
 
     render(<App />);
     const claudeCard = await screen.findByRole("article", { name: "Claude Code" });
     await userEvent.click(within(claudeCard).getByRole("button", { name: "国产省钱" }));
+    expect(await screen.findByText("暂时读不到当前线路的模型列表")).toBeVisible();
+    expect(within(claudeCard).getByRole("button", { name: "原版 Claude" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(within(claudeCard).getByRole("button", { name: "重试" }));
     expect(api.selectModel).toHaveBeenCalledWith("claude", { mode: "cn", model: "deepseek-v3.2" });
 
     // Inline multi-CN switcher lets user pick glm-5.3 directly from the home card

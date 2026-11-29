@@ -1,3 +1,5 @@
+import { SwitchMessage, SwitchLabel } from "./SwitchFeedback";
+import { type SwitchFeedback, switchPending } from "@/hooks/use-assistant-switches";
 import { useMemo, useState } from "react";
 import { Check, Copy, ExternalLink, RefreshCw, Search, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -66,6 +68,8 @@ export function ModelsPage({
   connected,
   loading,
   busy = false,
+  feedback,
+  onRetry,
   activeTier,
   tierLocked = false,
   tierLockReason,
@@ -79,6 +83,8 @@ export function ModelsPage({
   connected: boolean;
   loading: boolean;
   busy?: boolean;
+  feedback?: SwitchFeedback;
+  onRetry?: () => void;
   activeTier?: string;
   tierLocked?: boolean;
   tierLockReason?: string;
@@ -87,6 +93,11 @@ export function ModelsPage({
   onOpenPricing?: () => void;
   onSelectModel?: (model: string, mode?: "native" | "cn") => void;
 }) {
+  const switching = switchPending(feedback);
+  const recovering = feedback?.phase !== "done" && (feedback?.operation === "check-tier" || feedback?.operation === "sync-catalog");
+  const target = feedback?.choice.kind === "model" ? feedback.choice : undefined;
+  if (recovering && feedback?.choice.kind === "tier") catalog = undefined;
+  else if (switching) catalog ??= feedback?.previousCatalog;
   const agentTitle = agent === "codex" ? "Codex" : "Claude Code";
   const [query, setQuery] = useState("");
   const [filterMode, setFilterMode] = useState<"all" | "native" | "cn">("all");
@@ -153,6 +164,7 @@ export function ModelsPage({
     );
   }
 
+  const targetInList = !!target?.model && groups.some((group) => group.models.some((m) => m.id === target.model));
   const totalModels = catalog?.models?.length ?? 0;
   const activeModel = catalog?.active_model || catalog?.default_model || "";
   const tierShortLabel = formatTierShortLabel(catalog?.tier ?? activeTier, catalog?.tier_label);
@@ -165,7 +177,8 @@ export function ModelsPage({
           <Badge variant="solid" color="gray" size="compact">
             共 {totalModels} 个可用模型
           </Badge>
-          {tierShortLabel && (
+          {feedback && !targetInList && <SwitchMessage feedback={feedback} onRetry={onRetry} disabled={busy} />}
+          {tierShortLabel && !(recovering && feedback?.operation === "check-tier") && (
             <Badge variant="solid" color="blue" size="compact">
               当前线路 · {tierShortLabel}
             </Badge>
@@ -257,17 +270,17 @@ export function ModelsPage({
             <BannerActions>
               <BannerAction
                 variant="secondary"
-                disabled={busy || loading}
+                disabled={busy || loading || switching || recovering}
                 onClick={() => onSelectModel("", "native")}
               >
-                切回原版 Claude 三档
+                <SwitchLabel spin={feedback?.phase === "slow" && target?.mode === "native"}>切回原版 Claude 三档</SwitchLabel>
               </BannerAction>
             </BannerActions>
           )}
         </Banner>
       )}
 
-      {totalModels === 0 ? (
+      {recovering && totalModels === 0 ? null : totalModels === 0 ? (
         <Elevated offset={2} shadowLevel={1} className="rounded-xl">
           <Card className="flex flex-col items-start gap-2 rounded-xl p-6">
             <h2 className={cn(typeClass("subtitle"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
@@ -349,12 +362,14 @@ export function ModelsPage({
                                 variant="tertiary"
                                 size="compact"
                                 leadingIcon={Check}
+                                loading={feedback?.phase === "slow" && target?.model === m.id}
+                                aria-busy={switching && target?.model === m.id || undefined}
                                 title={
                                   agent === "claude" && m.is_cn_alternative
                                     ? "设为默认后将自动切换为国产省钱模式（四槽位统一使用此模型）"
                                     : undefined
                                 }
-                                disabled={busy || loading}
+                                disabled={busy || loading || switching || recovering}
                                 onClick={() => onSelectModel(m.id)}
                               >
                                 设为默认
@@ -362,10 +377,13 @@ export function ModelsPage({
                             ) : null}
                           </div>
                         </div>
+                        {feedback && target?.model === m.id && (feedback.phase === "error" || feedback.phase === "done") && (
+                          <SwitchMessage feedback={feedback} onRetry={onRetry} disabled={busy} />
+                        )}
                         <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <code className={cn(typeClass("micro"), "truncate rounded bg-surface-2 px-1.5 py-0.5 font-mono text-foreground ring-1 ring-border/60")}>
-                              {m.id}
+                              {feedback?.phase === "slow" && target?.model === m.id ? <span role="status">{feedback.message}</span> : m.id}
                             </code>
                             <button
                               type="button"

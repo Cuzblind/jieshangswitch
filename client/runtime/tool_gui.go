@@ -709,10 +709,4 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 	m.refreshGUI(ctx, agent)
 	return m.verifyGUIInstallState(agent, update, targetVersion)
 }
-func (m *toolManager) guiRunning(agent string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	info, err := inspectGUI(ctx, agent)
-	return err == nil && info.Path != "" && guiIsRunning(info)
-}
 func (m *toolManager) managedCLIPath(agent string) string { return filepath.Join(m.root, "bin", agent) }

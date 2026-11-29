@@ -22,6 +22,8 @@ pub enum Action {
     Check,
     TestChat,
     SwitchTier,
+    CheckTier,
+    SyncCatalog,
     SelectModel,
     Repair,
     Restore,
@@ -74,6 +76,8 @@ impl Action {
             Self::Launch => "launch",
             Self::Check => "check",
             Self::TestChat => "test-chat",
+            Self::CheckTier => "check-tier",
+            Self::SyncCatalog => "sync-catalog",
             Self::SwitchTier => "switch-tier",
             Self::SelectModel => "select-model",
             Self::Repair => "repair",
@@ -127,6 +131,8 @@ impl Action {
                 | Self::Launch
                 | Self::Check
                 | Self::TestChat
+                | Self::CheckTier
+                | Self::SyncCatalog
                 | Self::SwitchTier
                 | Self::SelectModel
                 | Self::Repair

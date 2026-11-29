@@ -127,11 +127,36 @@ func startGUI(info guiInfo, agent string, env []string) error {
 	return nil
 }
 func guiIsRunning(info guiInfo) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	script := "$p=Get-Process -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $env:JIESHANGAI_GUI_PATH};if($p){exit 0};exit 1"
-	_, err := runToolCommand(ctx, powershell(), []string{"-NoProfile", "-NonInteractive", "-Command", script}, append(cmdEnv(), "JIESHANGAI_GUI_PATH="+info.Path), false)
-	return err == nil
+	// Only inspect the image paths of matching executable names. Starting
+	// PowerShell and querying every process made each model change wait.
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return true // defer a config rewrite when the running state is unknown
+	}
+	defer windows.CloseHandle(snapshot)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	name := filepath.Base(info.Path)
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), name) {
+			continue
+		}
+		process, openErr := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, entry.ProcessID)
+		if openErr == windows.ERROR_INVALID_PARAMETER {
+			continue // process exited since the snapshot
+		}
+		if openErr != nil {
+			return true
+		}
+		path := make([]uint16, 32768)
+		size := uint32(len(path))
+		queryErr := windows.QueryFullProcessImageName(process, 0, &path[0], &size)
+		windows.CloseHandle(process)
+		if queryErr != nil || strings.EqualFold(windows.UTF16ToString(path[:size]), info.Path) {
+			return true
+		}
+	}
+	return err != windows.ERROR_NO_MORE_FILES
 }
 func guiConfigDirs() (string, string) {
 	base := os.Getenv("LOCALAPPDATA")

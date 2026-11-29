@@ -247,3 +247,40 @@ func TestDesktopNativeCatalogUsesOvertakingPanelResult(t *testing.T) {
 		t.Fatalf("native menu lost or overwritten by overtaken sync: %s (%v)", raw, err)
 	}
 }
+
+func TestDesktopModelSelectionSupersedesPendingCatalogRead(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model := "new-model"
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			model = "old-model"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{
+			"enabled": true, "models": []map[string]string{{"id": model}},
+		}})
+	}))
+	defer gw.Close()
+	var unblock sync.Once
+	resume := func() { unblock.Do(func() { close(release) }) }
+	defer resume()
+	a, _ := testDesktopApp(t, gw)
+	if err := a.env.Write("codex", gw.URL, fakeKey); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- a.DesktopAction(DesktopRequest{Action: "catalog-load", Agent: "codex"}) }()
+	waitDesktopRead(t, started)
+	if err := a.DesktopAction(DesktopRequest{Action: "select-model", Agent: "codex", Model: "new-model"}); err != nil {
+		t.Fatal(err)
+	}
+	resume()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if cat := a.DesktopState().Catalogs["codex"]; cat == nil || cat.ActiveModel != "new-model" {
+		t.Fatalf("late catalog replaced the confirmed selection: %+v", cat)
+	}
+}

@@ -88,6 +88,7 @@ func (a *App) applyDesktopRead(r desktopRead, native bool, apply func(latest boo
 func (a *App) invalidateConnectionData() {
 	a.mu.Lock()
 	a.walletEpoch++
+	a.connectionEpoch++
 	a.usage = nil
 	a.catalogs = nil
 	a.skillCatalog = nil
@@ -124,9 +125,6 @@ func (a *App) loadReservedDesktopCatalogWithNotice(r desktopRead, expectedSecret
 	var err error
 	if r.secret != "" {
 		cat, err = a.fetchDesktopCatalog(r.secret)
-		if err == nil && cat != nil {
-			decorateCatalogWithPrefs(agent, cat)
-		}
 	}
 	a.connectionMu.Lock()
 	defer a.connectionMu.Unlock()
@@ -156,10 +154,13 @@ func (a *App) loadReservedDesktopCatalogWithNotice(r desktopRead, expectedSecret
 		return "", nil // stale failures must not replace the current connection's UI
 	}
 	fallbackMsg := ""
-	if err == nil && native && writeCat != nil {
-		fallbackMsg, _ = a.writeDesktopCatalog(agent, r.secret, writeCat)
+	if err == nil && !native && writeCat != nil {
+		decorateCatalogWithPrefs(agent, writeCat)
 	}
-	if err == nil && (latestRead || (native && writeCat != nil)) {
+	if err == nil && native && writeCat != nil {
+		fallbackMsg, err = a.writeDesktopCatalog(agent, r.secret, writeCat)
+	}
+	if (err == nil || guiSyncIncomplete(err)) && (latestRead || (native && writeCat != nil)) {
 		a.mu.Lock()
 		if a.catalogs == nil {
 			a.catalogs = make(map[string]*DesktopCatalogPayload)

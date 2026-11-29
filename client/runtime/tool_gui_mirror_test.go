@@ -261,13 +261,17 @@ func TestToolDownloadReportsPercentageProgress(t *testing.T) {
 	}
 }
 
-func TestConnectAutoStartsMissingGUIAndTierSwitchWarnsRunningGUI(t *testing.T) {
+func TestConnectAutoStartsMissingGUIAndTierSwitchIncludesRestartHint(t *testing.T) {
 	g := &fakeGW{models: 200}
 	base := g.handler()
 	var probes atomic.Int32
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
 			probes.Add(1)
+		}
+		if r.URL.Path == "/api/install/catalog" {
+			_, _ = w.Write([]byte(`{"success":true,"data":{"enabled":false,"models":[]}}`))
+			return
 		}
 		if r.URL.Path == "/api/install/tier" && r.Method == http.MethodPut {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -320,12 +324,11 @@ func TestConnectAutoStartsMissingGUIAndTierSwitchWarnsRunningGUI(t *testing.T) {
 		t.Fatalf("expected GUI background install notice, got %q", a.getView().Notice)
 	}
 
-	// Switching tier while GUI is running should prompt user to restart the desktop app.
-	a.env.GUIRunning = func(agent string) bool { return agent == "claude" }
+	// Include restart guidance without probing the desktop process for the notice.
 	if err := a.DesktopAction(DesktopRequest{Action: "switch-tier", Agent: "claude", Tier: "economy"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(a.getView().Notice, "请退出并重开") {
+	if !strings.Contains(a.getView().Notice, "请退出并重新从接上AI打开") {
 		t.Fatalf("expected running-GUI restart reminder on tier switch, got %q", a.getView().Notice)
 	}
 }
