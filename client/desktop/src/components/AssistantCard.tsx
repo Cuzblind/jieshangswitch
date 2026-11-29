@@ -25,7 +25,7 @@ import type { IconComponent } from "@/lib/icon-context";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
-import type { Action, Agent, DesktopState } from "@/lib/desktop";
+import { formatToolUpdateTarget, type Action, type Agent, type DesktopState } from "@/lib/desktop";
 
 const SpinningLoader: IconComponent = ({ className, ...props }) => (
   <Loader2 {...props} className={cn(className, "animate-spin")} />
@@ -416,7 +416,7 @@ export function AssistantCard({
                 </div>
                 {tool.updateAvailable ? (
                   <Badge variant="solid" color="accent" size="compact">
-                    可升级 {tool.latestCli || tool.latestGui || ""}
+                    {formatToolUpdateTarget(tool) ? `可升级 ${formatToolUpdateTarget(tool)}` : "可升级"}
                   </Badge>
                 ) : (
                   <span className={cn(typeClass("micro"), "inline-flex items-center gap-1 text-success")}>

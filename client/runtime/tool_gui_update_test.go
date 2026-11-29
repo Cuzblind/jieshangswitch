@@ -160,3 +160,105 @@ func TestVerifyGUIInstallStateRequiresActualOSVersionToMeetTarget(t *testing.T) 
 		t.Fatalf("expected newer-than-target version to pass: %v", err)
 	}
 }
+
+func TestDarwinUpdateFallsBackToOfficialWhenMirrorIsStale(t *testing.T) {
+	var cleaned []string
+	var tried []string
+	candidates := []darwinGUICandidate{
+		{
+			Source:     "mirror",
+			DiagSource: "override-mirror",
+			Resolve: func(context.Context) (string, guiRelease, bool, error) {
+				return "", guiRelease{URL: "https://dl.jieshangai.com/gui/claude/mac.zip", Format: "zip"}, true, nil
+			},
+			Download: func(context.Context, guiRelease) (string, error) {
+				tried = append(tried, "mirror")
+				return "/tmp/stale-mirror.zip", nil
+			},
+			Prepare: func(context.Context, string, guiRelease) (darwinGUIPrepared, error) {
+				return darwinGUIPrepared{
+					AppPath: "/tmp/stage-mirror/Claude.app",
+					AppName: "Claude.app",
+					Version: "1.1.0",
+					Cleanup: func() { cleaned = append(cleaned, "mirror") },
+				}, nil
+			},
+		},
+		{
+			Source:     "official",
+			DiagSource: "official",
+			Resolve: func(context.Context) (string, guiRelease, bool, error) {
+				return "", guiRelease{URL: "https://downloads.claude.ai/releases/darwin/universal/Claude-1.2.0.zip", Version: "1.2.0", Format: "zip"}, true, nil
+			},
+			Download: func(context.Context, guiRelease) (string, error) {
+				tried = append(tried, "official")
+				return "/tmp/official-1.2.0.zip", nil
+			},
+			Prepare: func(context.Context, string, guiRelease) (darwinGUIPrepared, error) {
+				return darwinGUIPrepared{
+					AppPath: "/tmp/stage-official/Claude.app",
+					AppName: "Claude.app",
+					Version: "1.2.0",
+					Cleanup: func() { cleaned = append(cleaned, "official") },
+				}, nil
+			},
+		},
+	}
+
+	var notes []string
+	prepared, source, err := selectDarwinGUICandidate(context.Background(), "1.2.0", candidates, func(s string) { notes = append(notes, s) }, nil)
+	if err != nil {
+		t.Fatalf("expected official fallback to succeed when mirror is stale, got err=%v", err)
+	}
+	if source != "official" || prepared.Version != "1.2.0" {
+		t.Fatalf("got source=%q version=%q, want official 1.2.0", source, prepared.Version)
+	}
+	if strings.Join(tried, ",") != "mirror,official" {
+		t.Fatalf("expected mirror then official, got %v", tried)
+	}
+	if strings.Join(cleaned, ",") != "mirror" {
+		t.Fatalf("expected stale mirror stage to be cleaned up immediately, got %v", cleaned)
+	}
+}
+
+func TestDarwinUpdateRejectsAllStaleSourcesAndPreservesExistingInstall(t *testing.T) {
+	cleaned := 0
+	candidates := []darwinGUICandidate{
+		{
+			Source:     "mirror",
+			DiagSource: "override-mirror",
+			Resolve: func(context.Context) (string, guiRelease, bool, error) {
+				return "", guiRelease{URL: "https://dl.jieshangai.com/gui/claude/mac.zip", Format: "zip"}, true, nil
+			},
+			Download: func(context.Context, guiRelease) (string, error) { return "/tmp/m.zip", nil },
+			Prepare: func(context.Context, string, guiRelease) (darwinGUIPrepared, error) {
+				return darwinGUIPrepared{AppName: "Claude.app", Version: "1.1.0", Cleanup: func() { cleaned++ }}, nil
+			},
+		},
+		{
+			Source:     "official",
+			DiagSource: "official",
+			Resolve: func(context.Context) (string, guiRelease, bool, error) {
+				return "", guiRelease{URL: "https://downloads.claude.ai/releases/darwin/universal/Claude.zip", Format: "zip"}, true, nil
+			},
+			Download: func(context.Context, guiRelease) (string, error) { return "/tmp/o.zip", nil },
+			Prepare: func(context.Context, string, guiRelease) (darwinGUIPrepared, error) {
+				return darwinGUIPrepared{AppName: "Claude.app", Version: "1.1.5", Cleanup: func() { cleaned++ }}, nil
+			},
+		},
+	}
+
+	_, _, err := selectDarwinGUICandidate(context.Background(), "1.2.0", candidates, nil, nil)
+	if err == nil {
+		t.Fatal("expected error when all macOS sources are below target 1.2.0")
+	}
+	if cleaned != 2 {
+		t.Fatalf("expected both stale stages to be cleaned up, got %d", cleaned)
+	}
+	if !strings.Contains(err.Error(), "目标版本 1.2.0") || !strings.Contains(err.Error(), "已保留当前") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if friendly := installErrorMessage(err); !strings.Contains(friendly, "目标版本 1.2.0") {
+		t.Fatalf("installErrorMessage hid macOS target-version error: %q", friendly)
+	}
+}

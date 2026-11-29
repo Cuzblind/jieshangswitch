@@ -123,6 +123,38 @@ describe("home layout", () => {
     expect(api.action).not.toHaveBeenCalledWith("update-tool", "claude", false);
   });
 
+  it("shows the desktop app version when only the desktop GUI has an update", async () => {
+    api.state.mockResolvedValue(
+      fixture({
+        toolUpdates: { checking: false, checkedAt: "2026-11-03T10:00:00Z" },
+        tools: [
+          tool({
+            agent: "claude",
+            cliVersion: "1.0.0",
+            latestCli: "1.0.0",
+            guiVersion: "2.0.0",
+            latestGui: "2.1.0",
+            updateAvailable: true,
+          }),
+          tool({
+            agent: "codex",
+            cliVersion: "0.8.0",
+            latestCli: "0.9.0",
+            guiVersion: "2.0.0",
+            latestGui: "2.2.0",
+            updateAvailable: true,
+          }),
+        ],
+      }),
+    );
+    render(<App />);
+    const claude = await screen.findByRole("article", { name: "Claude Code" });
+    const codex = screen.getByRole("article", { name: "Codex" });
+    expect(within(claude).getByText("可升级 桌面 2.1.0")).toBeInTheDocument();
+    expect(within(claude).queryByText("可升级 1.0.0")).not.toBeInTheDocument();
+    expect(within(codex).getByText("可升级 CLI 0.9.0 · 桌面 2.2.0")).toBeInTheDocument();
+  });
+
   it("recommends Claude Code and hides disabled launch/check buttons before installation", async () => {
     api.state.mockResolvedValue(
       fixture({

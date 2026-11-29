@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestThirdPartyAgentsMirrorRemovedAndPlatformKeysValid(t *testing.T) {
@@ -121,6 +122,66 @@ func TestOverrideGUIMirrorsJSONAndFallback(t *testing.T) {
 	m404 := &toolManager{root: t.TempDir(), goos: "darwin", arch: "arm64", origin: emptySrv.URL}
 	if _, ok := m404.overrideGUIRelease(context.Background(), "claude"); ok {
 		t.Fatal("expected 404 mirror config to return ok=false")
+	}
+}
+
+func TestLoadGUIMirrorConfigRecoversAfterTransientFailureAndCancel(t *testing.T) {
+	var hits atomic.Int32
+	var failMode atomic.Int32 // 1 = 503 error, 0 = 200 OK
+	failMode.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/client-dist/gui-mirrors.json" {
+			http.NotFound(w, r)
+			return
+		}
+		hits.Add(1)
+		if failMode.Load() == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"claude": map[string]string{
+				"mac": "https://dl.jieshangai.com/gui/claude/mac.zip",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	m := &toolManager{
+		root:             t.TempDir(),
+		goos:             "darwin",
+		arch:             "arm64",
+		origin:           srv.URL,
+		mirrorFailureTTL: 25 * time.Millisecond,
+	}
+
+	// 1. Cancelled context must never poison the cache.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok := m.overrideGUIRelease(canceledCtx, "claude"); ok {
+		t.Fatal("expected canceled fetch to return ok=false")
+	}
+
+	// 2. Transient 503 returns nil and deduplicates immediate consecutive lookup,
+	//    but recovers quickly instead of caching nil for 5 minutes.
+	if _, ok := m.overrideGUIRelease(context.Background(), "claude"); ok {
+		t.Fatal("expected 503 to return ok=false")
+	}
+	hitsAfterFail := hits.Load()
+	if _, ok := m.fallbackOverrideGUIRelease(context.Background(), "claude"); ok {
+		t.Fatal("expected cached transient failure during same attempt")
+	}
+	if hits.Load() != hitsAfterFail {
+		t.Fatalf("expected short failure TTL to deduplicate immediate retry: hits %d -> %d", hitsAfterFail, hits.Load())
+	}
+
+	failMode.Store(0)
+	time.Sleep(40 * time.Millisecond)
+
+	rel, ok := m.overrideGUIRelease(context.Background(), "claude")
+	if !ok || rel.URL != "https://dl.jieshangai.com/gui/claude/mac.zip" {
+		t.Fatalf("expected mirror config to recover after transient failure, got ok=%v rel=%+v", ok, rel)
 	}
 }
 

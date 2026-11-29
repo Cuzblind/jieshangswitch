@@ -44,9 +44,12 @@ type toolManager struct {
 	nodeMu           sync.Mutex
 	configOnce       sync.Once
 	guiMu            sync.Mutex
-	mirrorMu         sync.Mutex
-	mirrorCache      *guiMirrorConfig
-	mirrorCheckedAt  time.Time
+	mirrorMu           sync.Mutex
+	mirrorCache        *guiMirrorConfig
+	mirrorCheckedAt    time.Time
+	mirrorCacheTTL     time.Duration
+	mirrorFailureTTL   time.Duration
+	mirrorFetchTimeout time.Duration
 	states           map[string]ToolStatus
 	entries          map[string]toolEntry
 	probed           map[string]time.Time

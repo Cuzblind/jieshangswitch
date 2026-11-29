@@ -360,6 +360,47 @@ export const desktopCatalog = (agent: Agent) =>
 export const desktopSetWorkDir = (workDir: string) =>
   invoke<DesktopState>("desktop_action", { action: "set-work-dir", confirm: false, workDir });
 
+function parseVersionParts(raw?: string): number[] {
+  const cleaned = (raw ?? "").trim().replace(/^v/i, "").split(/\s+/)[0] ?? "";
+  const parts = cleaned.split(".");
+  return [0, 1, 2, 3].map((i) => {
+    const n = Number.parseInt(parts[i] ?? "", 10);
+    return Number.isFinite(n) ? n : 0;
+  });
+}
+
+export function isNewerVersion(latest?: string, current?: string): boolean {
+  const a = (latest ?? "").trim();
+  const b = (current ?? "").trim();
+  if (!a) return false;
+  if (!b) return true;
+  const x = parseVersionParts(a);
+  const y = parseVersionParts(b);
+  for (let i = 0; i < 4; i++) {
+    if (x[i] !== y[i]) return x[i] > y[i];
+  }
+  return false;
+}
+
+export function formatToolUpdateTarget(tool: {
+  cliVersion?: string;
+  guiVersion?: string;
+  cliExternal?: boolean;
+  guiExternal?: boolean;
+  latestCli?: string;
+  latestGui?: string;
+}): string {
+  const cliUpdatable = Boolean(tool.cliVersion && !tool.cliExternal && isNewerVersion(tool.latestCli, tool.cliVersion));
+  const guiUpdatable = Boolean(tool.guiVersion && !tool.guiExternal && isNewerVersion(tool.latestGui, tool.guiVersion));
+  if (cliUpdatable && guiUpdatable) {
+    if (tool.latestCli === tool.latestGui) return tool.latestCli ?? "";
+    return `CLI ${tool.latestCli} · 桌面 ${tool.latestGui}`;
+  }
+  if (cliUpdatable) return tool.latestCli ?? "";
+  if (guiUpdatable) return `桌面 ${tool.latestGui}`;
+  return tool.latestCli || tool.latestGui || "";
+}
+
 // The native action enum is the boundary; legacy screen names are mapped here.
 export function viewAction(action?: string): Action {
   switch (action) {

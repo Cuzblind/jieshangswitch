@@ -89,8 +89,15 @@ func parseGUIMirrorConfig(r io.Reader) *guiMirrorConfig {
 	return cfg
 }
 
+const (
+	guiMirrorFetchTimeout = 6 * time.Second
+	guiMirrorSuccessTTL   = 5 * time.Minute
+	guiMirrorFailureTTL   = 3 * time.Second
+)
+
 // loadGUIMirrorConfig fetches the optional operator-maintained JSON file at
-// <origin>/client-dist/gui-mirrors.json (2s timeout, cached 5m, silent when absent).
+// <origin>/client-dist/gui-mirrors.json (6s timeout; 5m cache for 200/404, short
+// 3s cache for transient network/5xx errors, never cached on context cancellation).
 // Top-level agent maps act as primary acceleration mirrors (e.g. Cloudflare R2 / COS / OSS),
 // while the optional "fallback" object provides a zero-cost backup behind platform CDNs
 // (such as Microsoft's China CDN on Windows). OS signature verification stays mandatory.
@@ -100,14 +107,26 @@ func (m *toolManager) loadGUIMirrorConfig(ctx context.Context) *guiMirrorConfig 
 		return nil
 	}
 	m.mirrorMu.Lock()
-	if !m.mirrorCheckedAt.IsZero() && time.Since(m.mirrorCheckedAt) < 5*time.Minute {
+	ttl := m.mirrorCacheTTL
+	if ttl <= 0 {
+		ttl = guiMirrorSuccessTTL
+	}
+	if !m.mirrorCheckedAt.IsZero() && time.Since(m.mirrorCheckedAt) < ttl {
 		cfg := m.mirrorCache
 		m.mirrorMu.Unlock()
 		return cfg
 	}
+	fetchTimeout := m.mirrorFetchTimeout
+	if fetchTimeout <= 0 {
+		fetchTimeout = guiMirrorFetchTimeout
+	}
+	failureTTL := m.mirrorFailureTTL
+	if failureTTL <= 0 {
+		failureTTL = guiMirrorFailureTTL
+	}
 	m.mirrorMu.Unlock()
 
-	fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	fetchCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, origin+"/client-dist/gui-mirrors.json", nil)
 	if err != nil {
@@ -115,23 +134,38 @@ func (m *toolManager) loadGUIMirrorConfig(ctx context.Context) *guiMirrorConfig 
 	}
 	req.Header.Set("User-Agent", "JieshangAI-Installer/0.2")
 	client := &http.Client{
-		Transport: &http.Transport{Proxy: systemAwareProxy, ResponseHeaderTimeout: 2 * time.Second, TLSHandshakeTimeout: 2 * time.Second},
+		Transport: &http.Transport{
+			Proxy:                 systemAwareProxy,
+			ResponseHeaderTimeout: fetchTimeout,
+			TLSHandshakeTimeout:   fetchTimeout,
+		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 	resp, err := client.Do(req)
 	var cfg *guiMirrorConfig
+	cacheTTL := failureTTL
+	cacheResult := ctx.Err() == nil
 	if err == nil {
 		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
+		switch resp.StatusCode {
+		case http.StatusOK:
 			cfg = parseGUIMirrorConfig(resp.Body)
+			if cfg != nil {
+				cacheTTL = guiMirrorSuccessTTL
+			}
+		case http.StatusNotFound:
+			cacheTTL = guiMirrorSuccessTTL
 		}
 	}
-	m.mirrorMu.Lock()
-	m.mirrorCache = cfg
-	m.mirrorCheckedAt = time.Now()
-	m.mirrorMu.Unlock()
+	if cacheResult {
+		m.mirrorMu.Lock()
+		m.mirrorCache = cfg
+		m.mirrorCheckedAt = time.Now()
+		m.mirrorCacheTTL = cacheTTL
+		m.mirrorMu.Unlock()
+	}
 	return cfg
 }
 
@@ -515,6 +549,125 @@ func (m *toolManager) launchGUI(agent, secret, origin string) error {
 	}
 	return startGUI(info, agent, env)
 }
+type darwinGUIPrepared struct {
+	AppPath string
+	AppName string
+	Version string
+	Cleanup func()
+}
+
+type darwinGUICandidate struct {
+	Source     string
+	DiagSource string
+	StartNote  string
+	Resolve    func(ctx context.Context) (file string, rel guiRelease, ok bool, err error)
+	Download   func(ctx context.Context, rel guiRelease) (string, error)
+	Prepare    func(ctx context.Context, file string, rel guiRelease) (darwinGUIPrepared, error)
+}
+
+// selectDarwinGUICandidate walks macOS package sources in priority order
+// (offline → primary mirror → fallback mirror → official Cask). During updates,
+// a stale mirror package whose bundle version is below targetVersion is cleaned
+// up and skipped so the updater falls back to the official vendor release instead
+// of aborting until the next mirror sync.
+func selectDarwinGUICandidate(
+	ctx context.Context,
+	targetVersion string,
+	candidates []darwinGUICandidate,
+	progress func(string),
+	diag func(stage, source string, err error),
+) (darwinGUIPrepared, string, error) {
+	var lastErr error
+	sawStaleVersion := false
+
+	for i, c := range candidates {
+		if ctx.Err() != nil {
+			return darwinGUIPrepared{}, "", ctx.Err()
+		}
+		file, rel, ok, resolveErr := c.Resolve(ctx)
+		if resolveErr != nil {
+			if ctx.Err() != nil {
+				return darwinGUIPrepared{}, "", ctx.Err()
+			}
+			if diag != nil {
+				diag("metadata", c.DiagSource, resolveErr)
+			}
+			lastErr = resolveErr
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if targetVersion != "" && strings.TrimSpace(rel.Version) != "" && !versionMeetsTarget(rel.Version, targetVersion) {
+			err := fmt.Errorf("安装包版本 %s 低于目标版本 %s，已保留当前已安装版本", strings.TrimSpace(rel.Version), targetVersion)
+			sawStaleVersion = true
+			if diag != nil {
+				diag("version-skip", c.DiagSource, err)
+			}
+			lastErr = err
+			if i+1 < len(candidates) && progress != nil {
+				progress("当前安装源版本较旧，正在切换下一安装源获取最新版……")
+			}
+			continue
+		}
+		if file == "" && c.Download != nil {
+			if c.StartNote != "" && progress != nil {
+				progress(c.StartNote)
+			}
+			dlFile, dlErr := c.Download(ctx, rel)
+			if dlErr != nil {
+				if ctx.Err() != nil {
+					return darwinGUIPrepared{}, "", ctx.Err()
+				}
+				if diag != nil {
+					diag("download", c.DiagSource, dlErr)
+				}
+				lastErr = dlErr
+				continue
+			}
+			file = dlFile
+		}
+		prepared, prepErr := c.Prepare(ctx, file, rel)
+		if prepErr != nil {
+			if ctx.Err() != nil {
+				return darwinGUIPrepared{}, "", ctx.Err()
+			}
+			if diag != nil {
+				diag("verify", c.DiagSource, prepErr)
+			}
+			lastErr = prepErr
+			continue
+		}
+		if targetVersion != "" && strings.TrimSpace(prepared.Version) != "" && !versionMeetsTarget(prepared.Version, targetVersion) {
+			if prepared.Cleanup != nil {
+				prepared.Cleanup()
+			}
+			err := fmt.Errorf("安装包版本 %s 低于目标版本 %s，已保留当前已安装版本", strings.TrimSpace(prepared.Version), targetVersion)
+			sawStaleVersion = true
+			if diag != nil {
+				diag("version-skip", c.DiagSource, err)
+			}
+			lastErr = err
+			if i+1 < len(candidates) && progress != nil {
+				progress("当前镜像版本较旧，正在改从官方源获取最新版……")
+			}
+			continue
+		}
+		return prepared, c.Source, nil
+	}
+
+	if ctx.Err() != nil {
+		return darwinGUIPrepared{}, "", ctx.Err()
+	}
+	if targetVersion != "" && sawStaleVersion {
+		return darwinGUIPrepared{}, "", fmt.Errorf("可用安装源暂未提供目标版本 %s，已保留当前已安装版本", targetVersion)
+	}
+	if lastErr != nil {
+		return darwinGUIPrepared{}, "", lastErr
+	}
+	return darwinGUIPrepared{}, "", errors.New("没有找到可用的官方桌面安装包")
+}
+
 func (m *toolManager) verifyGUIInstallState(agent string, update bool, targetVersion string) error {
 	st := m.state(agent)
 	if !st.GUIInstalled {

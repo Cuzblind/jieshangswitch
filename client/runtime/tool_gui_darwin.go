@@ -5,7 +5,6 @@ package clientruntime
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,7 +34,82 @@ func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (strin
 	return r.Version, err
 }
 
-// update steers targetVersion validation; the macOS path checks offline/mirror/cask in order.
+func (m *toolManager) prepareDarwinGUIApp(ctx context.Context, agent, file string, r guiRelease, progress func(string)) (darwinGUIPrepared, error) {
+	stage, e := os.MkdirTemp(m.root, "desktop-stage-")
+	if e != nil {
+		return darwinGUIPrepared{}, e
+	}
+	source := stage
+	mounted := false
+	cleanup := func() {
+		if mounted {
+			cCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_, _ = runToolCommand(cCtx, "/usr/bin/hdiutil", []string{"detach", source}, nil, true)
+		}
+		_ = os.RemoveAll(stage)
+	}
+	if r.Format == "zip" || isZIPFile(file) {
+		progress("正在解包官方桌面版……")
+		if e = validateGUIZIP(file, stage); e != nil {
+			cleanup()
+			return darwinGUIPrepared{}, e
+		}
+		if _, e = runToolCommand(ctx, "/usr/bin/ditto", []string{"-x", "-k", file, stage}, nil, true); e != nil {
+			cleanup()
+			return darwinGUIPrepared{}, errors.New("桌面版解包失败")
+		}
+	} else {
+		source = filepath.Join(stage, "mount")
+		if e = os.Mkdir(source, 0700); e != nil {
+			cleanup()
+			return darwinGUIPrepared{}, e
+		}
+		if _, e = runToolCommand(ctx, "/usr/bin/hdiutil", []string{"attach", file, "-readonly", "-nobrowse", "-mountpoint", source}, nil, true); e != nil {
+			cleanup()
+			return darwinGUIPrepared{}, errors.New("桌面版安装文件无法打开")
+		}
+		mounted = true
+	}
+	name := findGUIApp(source, agent)
+	if name == "" {
+		cleanup()
+		return darwinGUIPrepared{}, errors.New("桌面版安装文件里没有找到官方应用")
+	}
+	vendor := "Q6L2SF6YDW"
+	if agent == "codex" {
+		vendor = "2DC432GLL2"
+	}
+	app := filepath.Join(source, name)
+	progress("正在验证官方应用签名……")
+	if _, e = runToolCommand(ctx, "/usr/bin/codesign", []string{"--verify", "--deep", "--strict", app}, nil, false); e != nil {
+		cleanup()
+		return darwinGUIPrepared{}, errors.New("桌面版签名验证失败")
+	}
+	out, e := runToolCommand(ctx, "/usr/bin/codesign", []string{"-dv", "--verbose=4", app}, nil, false)
+	if e != nil || !strings.Contains(out, "TeamIdentifier="+vendor) {
+		cleanup()
+		return darwinGUIPrepared{}, errors.New("桌面版发布者不匹配")
+	}
+	if _, e = runToolCommand(ctx, "/usr/sbin/spctl", []string{"--assess", "--type", "execute", app}, nil, false); e != nil {
+		cleanup()
+		return darwinGUIPrepared{}, errors.New("macOS 没有通过官方应用的安全验证")
+	}
+	pkgVer := ""
+	if verOut, verErr := runToolCommand(ctx, "/usr/libexec/PlistBuddy", []string{"-c", "Print :CFBundleShortVersionString", filepath.Join(app, "Contents", "Info.plist")}, nil, false); verErr == nil {
+		pkgVer = strings.TrimSpace(verOut)
+	}
+	return darwinGUIPrepared{
+		AppPath: app,
+		AppName: name,
+		Version: pkgVer,
+		Cleanup: cleanup,
+	}, nil
+}
+
+// update steers targetVersion validation; the macOS path walks offline → primary
+// mirror → fallback mirror → official Cask, falling through stale mirrors to the
+// official vendor package when updating.
 func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, update bool, targetVersion string, progress func(string)) error {
 	info, _ := inspectGUI(ctx, agent)
 	if info.Path != "" {
@@ -46,96 +120,85 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 			return errors.New("请先保存任务并退出桌面版，再更新")
 		}
 	}
-	file, r, e := offlineGUI(agent)
-	if e != nil && !os.IsNotExist(e) {
-		return e
+	prepare := func(ctx context.Context, file string, rel guiRelease) (darwinGUIPrepared, error) {
+		return m.prepareDarwinGUIApp(ctx, agent, file, rel, progress)
 	}
-	if file == "" {
-		if rel, ok := m.overrideGUIRelease(ctx, agent); ok {
-			progress("正在从加速镜像获取官方桌面版……")
-			if dl, dlErr := m.overrideDownloader().file(ctx, rel.URL, "", progress); dlErr == nil {
-				r, file = rel, dl
-			} else {
-				m.diagnostic(agent, "gui", "download", "override-mirror", "", dlErr)
-			}
-		}
+	candidates := []darwinGUICandidate{
+		{
+			Source:     "offline",
+			DiagSource: "offline",
+			Resolve: func(context.Context) (string, guiRelease, bool, error) {
+				file, rel, err := offlineGUI(agent)
+				if err != nil {
+					if os.IsNotExist(err) {
+						return "", guiRelease{}, false, nil
+					}
+					return "", guiRelease{}, false, err
+				}
+				return file, rel, file != "", nil
+			},
+			Prepare: prepare,
+		},
+		{
+			Source:     "mirror",
+			DiagSource: "override-mirror",
+			StartNote:  "正在从加速镜像获取官方桌面版……",
+			Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
+				rel, ok := m.overrideGUIRelease(ctx, agent)
+				return "", rel, ok, nil
+			},
+			Download: func(ctx context.Context, rel guiRelease) (string, error) {
+				return m.overrideDownloader().file(ctx, rel.URL, "", progress)
+			},
+			Prepare: prepare,
+		},
+		{
+			Source:     "mirror",
+			DiagSource: "fallback-mirror",
+			StartNote:  "正在从备用加速镜像获取官方桌面版……",
+			Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
+				rel, ok := m.fallbackOverrideGUIRelease(ctx, agent)
+				return "", rel, ok, nil
+			},
+			Download: func(ctx context.Context, rel guiRelease) (string, error) {
+				return m.overrideDownloader().file(ctx, rel.URL, "", progress)
+			},
+			Prepare: prepare,
+		},
+		{
+			Source:     "official",
+			DiagSource: "official",
+			StartNote:  "正在获取官方桌面版安装包……",
+			Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
+				rel, err := m.latestGUI(ctx, agent)
+				if err != nil {
+					return "", guiRelease{}, false, err
+				}
+				return "", rel, true, nil
+			},
+			Download: func(ctx context.Context, rel guiRelease) (string, error) {
+				return m.download.file(ctx, rel.URL, rel.SHA256, progress)
+			},
+			Prepare: prepare,
+		},
 	}
-	if file == "" {
-		if rel, ok := m.fallbackOverrideGUIRelease(ctx, agent); ok {
-			progress("正在从备用加速镜像获取官方桌面版……")
-			if dl, dlErr := m.overrideDownloader().file(ctx, rel.URL, "", progress); dlErr == nil {
-				r, file = rel, dl
-			} else {
-				m.diagnostic(agent, "gui", "download", "fallback-mirror", "", dlErr)
-			}
-		}
+
+	enforceTarget := ""
+	if update {
+		enforceTarget = targetVersion
 	}
-	if file == "" {
-		progress("正在获取官方桌面版安装包……")
-		r, e = m.latestGUI(ctx, agent)
-		if e != nil {
-			return e
-		}
-		file, e = m.download.file(ctx, r.URL, r.SHA256, progress)
-		if e != nil {
-			return e
-		}
+	diag := func(stage, source string, err error) {
+		m.diagnostic(agent, "gui", stage, source, "", err)
 	}
-	stage, e := os.MkdirTemp(m.root, "desktop-stage-")
+	prepared, _, e := selectDarwinGUICandidate(ctx, enforceTarget, candidates, progress, diag)
 	if e != nil {
 		return e
 	}
-	defer os.RemoveAll(stage)
-	source := stage
-	if r.Format == "zip" || isZIPFile(file) {
-		progress("正在解包官方桌面版……")
-		if e = validateGUIZIP(file, stage); e != nil {
-			return e
-		}
-		if _, e = runToolCommand(ctx, "/usr/bin/ditto", []string{"-x", "-k", file, stage}, nil, true); e != nil {
-			return errors.New("桌面版解包失败")
-		}
-	} else {
-		source = filepath.Join(stage, "mount")
-		if e = os.Mkdir(source, 0700); e != nil {
-			return e
-		}
-		if _, e = runToolCommand(ctx, "/usr/bin/hdiutil", []string{"attach", file, "-readonly", "-nobrowse", "-mountpoint", source}, nil, true); e != nil {
-			return errors.New("桌面版安装文件无法打开")
-		}
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			_, _ = runToolCommand(cleanup, "/usr/bin/hdiutil", []string{"detach", source}, nil, true)
-		}()
+	if prepared.Cleanup != nil {
+		defer prepared.Cleanup()
 	}
-	name := findGUIApp(source, agent)
-	if name == "" {
-		return errors.New("桌面版安装文件里没有找到官方应用")
-	}
-	vendor := "Q6L2SF6YDW"
-	if agent == "codex" {
-		vendor = "2DC432GLL2"
-	}
-	app := filepath.Join(source, name)
-	progress("正在验证官方应用签名……")
-	if _, e = runToolCommand(ctx, "/usr/bin/codesign", []string{"--verify", "--deep", "--strict", app}, nil, false); e != nil {
-		return errors.New("桌面版签名验证失败")
-	}
-	out, e := runToolCommand(ctx, "/usr/bin/codesign", []string{"-dv", "--verbose=4", app}, nil, false)
-	if e != nil || !strings.Contains(out, "TeamIdentifier="+vendor) {
-		return errors.New("桌面版发布者不匹配")
-	}
-	if _, e = runToolCommand(ctx, "/usr/sbin/spctl", []string{"--assess", "--type", "execute", app}, nil, false); e != nil {
-		return errors.New("macOS 没有通过官方应用的安全验证")
-	}
-	if update && targetVersion != "" {
-		verOut, verErr := runToolCommand(ctx, "/usr/libexec/PlistBuddy", []string{"-c", "Print :CFBundleShortVersionString", filepath.Join(app, "Contents", "Info.plist")}, nil, false)
-		pkgVer := strings.TrimSpace(verOut)
-		if verErr == nil && !versionMeetsTarget(pkgVer, targetVersion) {
-			return fmt.Errorf("安装包版本 %s 低于目标版本 %s，已保留当前已安装版本", pkgVer, targetVersion)
-		}
-	}
+	name := prepared.AppName
+	app := prepared.AppPath
 	dir := filepath.Join(homeDir(), "Applications")
 	if e = os.MkdirAll(dir, 0700); e != nil {
 		return e

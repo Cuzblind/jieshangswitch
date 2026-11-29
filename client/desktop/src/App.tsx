@@ -68,6 +68,7 @@ import {
   desktopState,
   desktopUsage,
   desktopWalletIdentity,
+  formatToolUpdateTarget,
   onDesktopState,
   checkAppUpdate,
   applyAppUpdate,
@@ -907,7 +908,7 @@ function DesktopShell() {
                     content={
                       (state?.tools ?? [])
                         .filter((t) => t.updateAvailable)
-                        .map((t) => `${t.agent === "claude" ? "Claude Code" : "Codex"} → ${t.latestCli || t.latestGui || "新版"}`)
+                        .map((t) => `${t.agent === "claude" ? "Claude Code" : "Codex"} → ${formatToolUpdateTarget(t) || "新版"}`)
                         .join(" · ") || "更新已安装的助手"
                     }
                     side="bottom"
