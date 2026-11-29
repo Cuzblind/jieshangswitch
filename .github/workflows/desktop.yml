@@ -12,7 +12,7 @@ on:
         type: string
         default: ''
       publish_to_server:
-        description: Also rsync signed client-dist to production server (requires DEPLOY_SSH_KEY / DEPLOY_HOST secrets)
+        description: Publish the signed four-platform release to production R2
         type: boolean
         default: false
   pull_request:
@@ -211,59 +211,17 @@ jobs:
           name: jieshangai-client-dist-${{ steps.assemble.outputs.version }}
           path: client-dist/
           if-no-files-found: error
-      - name: Sync signed client-dist to production server (optional)
-        id: deploy
-        if: steps.assemble.outputs.signed == 'true' && (inputs.publish_to_server == true || github.ref_type == 'tag')
-        env:
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          DEPLOY_CLIENT_DIST_PATH: ${{ secrets.DEPLOY_CLIENT_DIST_PATH }}
-          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
-          VERSION: ${{ steps.assemble.outputs.version }}
-        run: |
-          if [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_CLIENT_DIST_PATH" ]; then
-            echo "deployed=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping server sync: configure DEPLOY_SSH_KEY, DEPLOY_HOST, DEPLOY_CLIENT_DIST_PATH secrets to enable auto-publish."
-            exit 0
-          fi
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          SSH_PORT="${DEPLOY_PORT:-22}"
-          SSH_USER="${DEPLOY_USER:-root}"
-          if [ -z "$DEPLOY_SSH_KNOWN_HOSTS" ]; then
-            echo "::error::DEPLOY_SSH_KNOWN_HOSTS is required for production publishing."
-            exit 1
-          fi
-          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
-          SSH_OPTS="-i ~/.ssh/deploy_key -p ${SSH_PORT} -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts"
-          # Upload payloads first, then latest.json last so clients never see a manifest pointing to missing files.
-          rsync -az --exclude 'updates/stable/latest.json' -e "ssh ${SSH_OPTS}" ./client-dist/ "${SSH_USER}@${DEPLOY_HOST}:${DEPLOY_CLIENT_DIST_PATH%/}/"
-          rsync -az -e "ssh ${SSH_OPTS}" ./client-dist/updates/stable/latest.json "${SSH_USER}@${DEPLOY_HOST}:${DEPLOY_CLIENT_DIST_PATH%/}/updates/stable/latest.json"
-          LIVE_VER=$(curl -fsSL "https://jieshangai.com/client-dist/updates/stable/latest.json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.version||'')")
-          if [ "$LIVE_VER" != "$VERSION" ]; then
-            echo "Live latest.json version mismatch: expected ${VERSION}, got ${LIVE_VER}" >&2
-            exit 1
-          fi
-          echo "deployed=true" >> "$GITHUB_OUTPUT"
-      - name: Write release summary
-        run: |
-          {
-            echo "## 接上AI Desktop v${{ steps.assemble.outputs.version }}"
-            if [ "${{ steps.assemble.outputs.signed }}" = "true" ]; then
-              echo "- Updater manifest: generated (\`updates/stable/latest.json\` for all 4 platforms)"
-              echo "- Bundle artifact: \`jieshangai-client-dist-${{ steps.assemble.outputs.version }}\`"
-              if [ "${{ steps.deploy.outputs.deployed }}" = "true" ]; then
-                echo "- Server sync: **Published & verified live** at \`https://jieshangai.com/client-dist/updates/stable/latest.json\`"
-              else
-                echo "- Server sync: Not auto-synced (download \`jieshangai-client-dist-${{ steps.assemble.outputs.version }}\` and upload to \`deploy/client-dist/\`, or configure \`DEPLOY_SSH_KEY\` / \`DEPLOY_HOST\` / \`DEPLOY_CLIENT_DIST_PATH\`)"
-              fi
-            else
-              echo "- Updater manifest: **Skipped** (\`TAURI_SIGNING_PRIVATE_KEY\` secret is not configured)"
-              echo "- Installers collected in artifact \`jieshangai-client-dist-${{ steps.assemble.outputs.version }}\`"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Require signed artifacts for production
+        if: (inputs.publish_to_server == true || github.ref_type == 'tag') && steps.assemble.outputs.signed != 'true'
+        run: exit 1
+
+  publish:
+    needs: package-release
+    if: inputs.publish_to_server == true || github.ref_type == 'tag'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/publish-desktop-r2.yml
+    with:
+      run_id: ${{ format('{0}', github.run_id) }}
+    secrets: inherit
