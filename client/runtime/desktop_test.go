@@ -337,3 +337,24 @@ func TestRestoreFailsWhenConnectionRemains(t *testing.T) {
 		t.Fatalf("legacy restore reported success while the connection remains: %+v", v)
 	}
 }
+
+func TestWindowsCodexLaunchWhileAnotherProcessIsRunning(t *testing.T) {
+	gw := httptest.NewServer((&fakeGW{models: 200}).handler())
+	defer gw.Close()
+	app, _ := testDesktopApp(t, gw)
+	app.env.GOOS = "windows"
+	app.env.Configured = func(string, string) (string, bool) { return fakeKey, true }
+	app.env.Running = func(string) bool { return true }
+	app.env.Kill = func(string) error { t.Fatal("running task was killed"); return nil }
+	launches := 0
+	app.env.Launch = func(agent, secret string) error {
+		if agent != "codex" {
+			t.Fatal(agent)
+		}
+		launches++
+		return nil
+	}
+	if err := app.DesktopAction(DesktopRequest{Action: "launch", Agent: "codex"}); err != nil || launches != 1 {
+		t.Fatalf("launches=%d err=%v", launches, err)
+	}
+}

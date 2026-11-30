@@ -16,6 +16,8 @@ import (
 	"time"
 )
 
+var errGUIStartItemMissing = errors.New("Windows 找不到桌面启动项（code 2）")
+
 type guiInfo struct {
 	Path    string `json:"path"`
 	Version string `json:"version"`
@@ -550,7 +552,11 @@ func (m *toolManager) launchGUI(agent, secret, origin string) error {
 	if agent == "codex" {
 		env = append(env, "JIESHANGAI_CODEX_KEY="+secret)
 	}
-	return startGUI(info, agent, env)
+	err := startGUI(info, agent, env)
+	if err != nil {
+		m.diagnostic(agent, "gui", "launch", "local", fmt.Sprintf("version=%s family=%s appId=%s", info.Version, info.Family, info.AppID), err)
+	}
+	return err
 }
 
 type darwinGUIPrepared struct {
@@ -719,5 +725,11 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 		m.repairWorkspaceAfterInstall(ctx, agent, progress)
 	}
 	return nil
+}
+func desktopGUIRunning(agent string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	info, err := inspectGUI(ctx, agent)
+	return err == nil && info.Path != "" && guiIsRunning(info)
 }
 func (m *toolManager) managedCLIPath(agent string) string { return filepath.Join(m.root, "bin", agent) }

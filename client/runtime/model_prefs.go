@@ -8,9 +8,10 @@ import (
 )
 
 type modelPrefs struct {
-	ClaudeMode  string `json:"claude_mode,omitempty"`  // "" | "native" | "cn"
-	ClaudeModel string `json:"claude_model,omitempty"` // explicit selected model ID
-	CodexModel  string `json:"codex_model,omitempty"`  // explicit selected Codex model ID
+	ClaudeGUIPending bool   `json:"claude_gui_pending,omitempty"`
+	ClaudeMode       string `json:"claude_mode,omitempty"`  // "" | "native" | "cn"
+	ClaudeModel      string `json:"claude_model,omitempty"` // explicit selected model ID
+	CodexModel       string `json:"codex_model,omitempty"`  // explicit selected Codex model ID
 }
 
 func modelPrefsPath() string {
@@ -199,6 +200,7 @@ func decorateCatalogWithPrefs(agent string, cat *DesktopCatalogPayload) {
 	prefs := loadModelPrefs()
 	if agent == "claude" {
 		sel := resolveClaudeSelection(cat, prefs)
+		cat.GUIModelPending = prefs.ClaudeGUIPending
 		cat.ClaudeMode = sel.mode
 		cat.ActiveModel = sel.activeModel
 		return

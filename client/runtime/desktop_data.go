@@ -120,6 +120,9 @@ func (a *App) loadReservedDesktopCatalog(r desktopRead, expectedSecret string, n
 
 func (a *App) loadReservedDesktopCatalogWithNotice(r desktopRead, expectedSecret string, native bool) (string, error) {
 	r = a.beginDesktopRead(r, expectedSecret)
+	if native && expectedSecret != "" && r.secret == "" {
+		return "", errExpired
+	}
 	agent := r.agent
 	var cat *DesktopCatalogPayload
 	var err error
@@ -151,6 +154,9 @@ func (a *App) loadReservedDesktopCatalogWithNotice(r desktopRead, expectedSecret
 		writeCat = cloneDesktopCatalog(cat)
 	})
 	if !current {
+		if native {
+			return "", errOther
+		}
 		return "", nil // stale failures must not replace the current connection's UI
 	}
 	fallbackMsg := ""

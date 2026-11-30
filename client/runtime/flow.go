@@ -266,6 +266,9 @@ func (a *App) fetchDesktopCatalog(secret string) (*DesktopCatalogPayload, error)
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, errExpired
 	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return nil, errNetwork
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, errOther
 	}
@@ -310,7 +313,23 @@ func cloneDesktopCatalog(cat *DesktopCatalogPayload) *DesktopCatalogPayload {
 }
 
 func (a *App) writeDesktopCatalog(agent, secret string, cat *DesktopCatalogPayload) (string, error) {
-	return a.writeDesktopCatalogWithPrefs(agent, secret, cat, loadModelPrefs(), true)
+	prefs := loadModelPrefs()
+	return a.writeDesktopCatalogWithPrefs(agent, secret, cat, &prefs, true)
+}
+
+// A failed GUI write can follow a successful CLI write. Keep the desired
+// selection and retry the GUI independently on the next explicit launch.
+func (a *App) syncClaudeGUI(secret string, snapshot, gui *DesktopCatalogPayload, prefs *modelPrefs, persist bool) error {
+	err := a.syncGUIModels("claude", secret, gui)
+	snapshot.GUIModelPending = err != nil
+	changed := prefs.ClaudeGUIPending != snapshot.GUIModelPending
+	prefs.ClaudeGUIPending = snapshot.GUIModelPending
+	if persist && changed {
+		if saveErr := saveModelPrefs(*prefs); saveErr != nil {
+			return saveErr
+		}
+	}
+	return err
 }
 
 var errGUIModels = errors.New("桌面版模型清单未同步，请检查配置权限后重试。")
@@ -329,7 +348,7 @@ func guiSyncIncomplete(err error) bool {
 	return errors.Is(err, errGUIInUse) || errors.Is(err, errGUIModels)
 }
 
-func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCatalogPayload, prefs modelPrefs, persistFallback bool) (string, error) {
+func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCatalogPayload, prefs *modelPrefs, persistFallback bool) (string, error) {
 	switch agent {
 	case "claude":
 		if !cat.Enabled || len(cat.Models) == 0 {
@@ -342,15 +361,17 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 					return "", err
 				}
 			}
-			return "", a.syncGUIModels(agent, secret, cat)
+			return "", a.syncClaudeGUI(secret, cat, cat, prefs, persistFallback)
 		}
-		sel := resolveClaudeSelection(cat, prefs)
+		sel := resolveClaudeSelection(cat, *prefs)
 		fallbackMsg := ""
 		if sel.fellBack {
 			if persistFallback {
 				prefs.ClaudeMode = "native"
 				prefs.ClaudeModel = ""
-				_ = saveModelPrefs(prefs)
+				if err := saveModelPrefs(*prefs); err != nil {
+					return "", err
+				}
 			}
 			if sel.activeModel != "" {
 				fallbackMsg = fmt.Sprintf("原选模型（%s）在当前线路不可用，已自动切回本档最新原版 %s。", sel.prevModel, sel.activeModel)
@@ -373,7 +394,7 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 		if sel.activeModel != "" {
 			guiCat.DefaultModel = sel.activeModel
 		}
-		return fallbackMsg, a.syncGUIModels(agent, secret, &guiCat)
+		return fallbackMsg, a.syncClaudeGUI(secret, cat, &guiCat, prefs, persistFallback)
 	case "codex":
 		if !cat.Enabled || len(cat.Models) == 0 {
 			if err := paths().WriteCodex(core.CodexOpts{
@@ -397,7 +418,9 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 			} else {
 				if persistFallback {
 					prefs.CodexModel = ""
-					_ = saveModelPrefs(prefs)
+					if err := saveModelPrefs(*prefs); err != nil {
+						return "", err
+					}
 				}
 				forceModel = true
 				if targetModel != "" {
@@ -673,7 +696,23 @@ func classifyChatProbeFailure(status int, raw []byte) error {
 	if status == http.StatusUnauthorized {
 		return errors.New("连接凭证已失效，请点「一键修复」或重新接上")
 	}
-	if status == http.StatusPaymentRequired || strings.Contains(lower, "insufficient") || strings.Contains(lower, "quota") || strings.Contains(lower, "余额") {
+	var detail struct {
+		Error struct {
+			Code    string
+			Type    string
+			Message string
+		}
+	}
+	if status != http.StatusOK {
+		_ = json.Unmarshal(raw, &detail)
+	}
+	if detail.Error.Code == "BALANCE_LOW" || detail.Error.Type == "BALANCE_LOW" {
+		if strings.HasPrefix(detail.Error.Message, "接上AI：") {
+			return errors.New(detail.Error.Message)
+		}
+		return errors.New("账户可用余额不足以开始本次请求")
+	}
+	if status == http.StatusPaymentRequired || (status == http.StatusForbidden && (strings.Contains(lower, "insufficient_user_quota") || strings.Contains(lower, "余额"))) {
 		return errors.New("账户余额不足，请先点击左下角「去网页充值」")
 	}
 	if status == http.StatusTooManyRequests || status >= 500 {

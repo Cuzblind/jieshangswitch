@@ -17,6 +17,7 @@ export type Action =
   | "check-workspace"
   | "enable-workspace"
   | "launch-gui"
+  | "open-app-repair"
   | "cancel-install"
   | "launch"
   | "check"
@@ -220,6 +221,7 @@ export interface ClaudeSlots {
   haiku: string;
 }
 export interface CatalogSnapshot {
+  gui_model_pending?: boolean;
   enabled: boolean;
   source?: string;
   version: number;
@@ -417,6 +419,7 @@ export function viewAction(action?: string): Action {
     case "restore-confirm":
     case "logout-confirm":
     case "launch":
+    case "open-app-repair":
     case "launch-gui":
     case "install-suite":
       return action;

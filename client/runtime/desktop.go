@@ -173,7 +173,9 @@ func (a *App) restoreAll() error {
 
 func NewDesktop(env Env, appVersion string) *App {
 	if env.SyncGUIModels == nil {
-		env.SyncGUIModels = configureDesktopGUIWithCatalog
+		env.SyncGUIModels = func(agent, origin, secret string, cat *DesktopCatalogPayload) error {
+			return configureDesktopGUIWithCatalog(agent, origin, secret, cat, desktopGUIRunning)
+		}
 	}
 	a := newApp(env)
 	a.desktop = true
@@ -499,7 +501,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if _, ok := a.env.Configured(r.Agent, a.origin); !ok {
 			return errors.New("请先接上这个助手")
 		}
-		if a.env.Running(r.Agent) {
+		if !(r.Agent == "codex" && a.env.GOOS == "windows") && a.env.Running(r.Agent) {
 			a.setView(View{Screen: "notice", Agent: r.Agent, Line: "请先保存正在进行的任务，并关闭这个助手。接上AI不会替你关闭任务。", Button: "已关闭，打开助手", Action: "launch"})
 			return nil
 		}
@@ -515,6 +517,11 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			return errors.New("此操作仅适用于 Windows 上的 Claude 桌面版")
 		}
 		return a.env.WorkspaceCheck(context.Background(), r.Action == "enable-workspace", r.Action == "check-workspace")
+	case "open-app-repair":
+		if a.env.GOOS != "windows" {
+			return errors.New("此操作仅适用于 Windows")
+		}
+		return a.env.Open("ms-settings:appsfeatures")
 	case "launch-gui":
 		secret, ok := a.env.Configured(r.Agent, a.origin)
 		if !ok {
@@ -523,8 +530,20 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if a.env.LaunchGUI == nil {
 			return errors.New("这个版本暂不支持桌面版启动")
 		}
-		a.syncDesktopCatalog(r.Agent, secret)
+		if r.Agent == "claude" {
+			err := a.loadDesktopCatalog(r.Agent, secret, true)
+			// Opening an existing, synchronized setup still works offline.
+			if err != nil && !(errors.Is(err, errNetwork) && !loadModelPrefs().ClaudeGUIPending) {
+				return fmt.Errorf("桌面模型同步失败：%w", err)
+			}
+		} else {
+			a.syncDesktopCatalog(r.Agent, secret)
+		}
 		if err := a.env.LaunchGUI(r.Agent, secret, a.origin); err != nil {
+			if a.env.GOOS == "windows" && errors.Is(err, errGUIStartItemMissing) {
+				a.setView(View{Screen: "notice", Agent: r.Agent, Line: err.Error(), Button: "打开 Windows 应用设置", Action: "open-app-repair"})
+				return nil
+			}
 			return err
 		}
 		a.setView(View{Screen: "home", Agent: r.Agent, Notice: "已请求打开官方桌面版，请在新窗口中继续。"})
@@ -608,6 +627,11 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if err != nil || cat == nil || !cat.Enabled || len(cat.Models) == 0 {
 			return errors.New("暂时读不到当前线路的模型列表，请稍后再试")
 		}
+		a.connectionMu.Lock()
+		defer a.connectionMu.Unlock()
+		if current, ok := a.env.Configured(r.Agent, a.origin); !ok || current != secret {
+			return errors.New("接入账号已变更，请刷新模型列表后再试")
+		}
 		prefs := loadModelPrefs()
 		mode := strings.ToLower(strings.TrimSpace(r.Mode))
 		chosenModel := strings.TrimSpace(r.Model)
@@ -649,10 +673,8 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			summary = chosenModel
 		}
 		snapshot := cloneDesktopCatalog(cat)
-		a.connectionMu.Lock()
-		_, writeErr := a.writeDesktopCatalogWithPrefs(r.Agent, secret, snapshot, prefs, false)
+		_, writeErr := a.writeDesktopCatalogWithPrefs(r.Agent, secret, snapshot, &prefs, false)
 		if writeErr != nil && !guiSyncIncomplete(writeErr) {
-			a.connectionMu.Unlock()
 			return errors.New("没能写入本地配置文件，默认模型未切换，请检查文件权限后再试")
 		}
 		prefErr := saveModelPrefs(prefs)
@@ -667,7 +689,6 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		a.catalogs[r.Agent] = snapshot
 		a.mu.Unlock()
-		a.connectionMu.Unlock()
 		if prefErr != nil {
 			return errors.New("本地配置已写入，但偏好未保存，请重试。")
 		}

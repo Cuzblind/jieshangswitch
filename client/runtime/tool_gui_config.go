@@ -1,13 +1,12 @@
 package clientruntime
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 )
 
 const desktopProfileID = "00000000-0000-4000-8000-0000005a1e00"
@@ -64,6 +63,7 @@ func readJSONObject(path string) (map[string]any, error) {
 	}
 	return v, nil
 }
+
 type DesktopCatalogModel struct {
 	ID              string   `json:"id"`
 	DisplayName     string   `json:"display_name,omitempty"`
@@ -87,25 +87,26 @@ type DesktopClaudeSlots struct {
 }
 
 type DesktopCatalogPayload struct {
-	Enabled        bool                  `json:"enabled"`
-	Source         string                `json:"source,omitempty"`
-	Version        int64                 `json:"version"`
-	Agent          string                `json:"agent"`
-	Tier           string                `json:"tier"`
-	TierLabel      string                `json:"tier_label,omitempty"`
-	DefaultModel   string                `json:"default_model"`
-	ActiveModel    string                `json:"active_model,omitempty"`
-	ClaudeMode     string                `json:"claude_mode,omitempty"`
-	ClaudeSlots    *DesktopClaudeSlots   `json:"claude_slots,omitempty"`
-	CnAlternatives []DesktopCatalogModel `json:"cn_alternatives,omitempty"`
-	Models         []DesktopCatalogModel `json:"models"`
+	GUIModelPending bool                  `json:"gui_model_pending,omitempty"`
+	Enabled         bool                  `json:"enabled"`
+	Source          string                `json:"source,omitempty"`
+	Version         int64                 `json:"version"`
+	Agent           string                `json:"agent"`
+	Tier            string                `json:"tier"`
+	TierLabel       string                `json:"tier_label,omitempty"`
+	DefaultModel    string                `json:"default_model"`
+	ActiveModel     string                `json:"active_model,omitempty"`
+	ClaudeMode      string                `json:"claude_mode,omitempty"`
+	ClaudeSlots     *DesktopClaudeSlots   `json:"claude_slots,omitempty"`
+	CnAlternatives  []DesktopCatalogModel `json:"cn_alternatives,omitempty"`
+	Models          []DesktopCatalogModel `json:"models"`
 }
 
 func configureDesktopGUI(agent, origin, secret string) error {
-	return configureDesktopGUIWithCatalog(agent, origin, secret, nil)
+	return configureDesktopGUIWithCatalog(agent, origin, secret, nil, desktopGUIRunning)
 }
 
-func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCatalogPayload) error {
+func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCatalogPayload, running func(string) bool) error {
 	if !validAgent(agent) || secret == "" || (origin != ProductionOrigin && origin != TestOrigin) {
 		return errors.New("请先接上这个助手")
 	}
@@ -189,10 +190,7 @@ func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCa
 		changes[p] = append(b, '\n')
 	}
 	// Don't rewrite a live desktop configuration underneath an active task.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	info, _ := inspectGUI(ctx, agent)
-	if info.Path != "" && guiIsRunning(info) {
+	if running != nil && running(agent) {
 		same := true
 		for p, b := range changes {
 			before, _ := os.ReadFile(p)
@@ -239,6 +237,13 @@ func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCa
 	for _, p := range files {
 		if e = os.MkdirAll(filepath.Dir(p), 0700); e == nil {
 			e = writePrivateFile(p, changes[p])
+			if e == nil {
+				var actual []byte
+				actual, e = os.ReadFile(p)
+				if e == nil && !bytes.Equal(actual, changes[p]) {
+					e = errors.New("桌面配置写入后发生变化")
+				}
+			}
 		}
 		if e != nil {
 			for path, old := range previous {

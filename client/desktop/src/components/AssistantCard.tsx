@@ -587,6 +587,12 @@ export function AssistantCard({
               </div>
             )}
 
+            {feedback?.operation !== "sync-catalog" && ready && agent === "claude" && catalog?.gui_model_pending && (
+              <div className="flex items-center justify-between gap-2 text-xs" role="status">
+                <span>CLI 已更新 · 桌面版待同步</span>
+                <button type="button" disabled={retryDisabled} className="underline" onClick={() => act("launch-gui", agent)}>已退出，重新同步并打开</button>
+              </div>
+            )}
             {ready && agent === "claude" && catalog?.enabled && onSelectModel && (() => {
               const cnAlts = catalog.cn_alternatives ?? [];
               const activeModel = catalog.active_model || catalog.default_model;
@@ -659,7 +665,7 @@ export function AssistantCard({
                       </button>
                     </div>
                     <SwitchMessage feedback={modelFeedback} onRetry={onRetry} disabled={retryDisabled} fallback={
-                      isCn ? `四槽位已统一走 ${activeModel}，更省钱且后台子任务不报错` : "已自动同步本档最新 Sonnet / Opus / Haiku 三档"
+                      isCn ? `CLI 默认模型及三个档位均使用 ${activeModel}` : "CLI 默认使用本档 Sonnet / Opus / Haiku 三档"
                     } />
                     {isCn && cnAlts.length > 1 && (
                       <div className="flex flex-wrap items-center gap-1 pt-0.5" aria-label="选择国产平替模型">

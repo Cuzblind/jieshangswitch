@@ -730,7 +730,7 @@ describe("desktop assistant flow", () => {
     const afterCn: DesktopState = {
       ...withCatalog,
       view: { screen: "home", agent: "claude", notice: "已将 Claude Code 默认模型切换为 国产省钱平替（deepseek-v3.2），新开的会话立即生效。" },
-      catalogs: { claude: { ...initialCatalog, active_model: "deepseek-v3.2", claude_mode: "cn" } },
+      catalogs: { claude: { ...initialCatalog, active_model: "deepseek-v3.2", claude_mode: "cn", gui_model_pending: true } },
     };
     api.state.mockResolvedValue(withCatalog);
     api.catalog.mockResolvedValue(afterCn);
@@ -743,6 +743,8 @@ describe("desktop assistant flow", () => {
     expect(within(claudeCard).getByRole("button", { name: "原版 Claude" })).toHaveAttribute("aria-pressed", "true");
     await userEvent.click(within(claudeCard).getByRole("button", { name: "重试" }));
     expect(api.selectModel).toHaveBeenCalledWith("claude", { mode: "cn", model: "deepseek-v3.2" });
+
+    expect(await within(claudeCard).findByRole("button", { name: "已退出，重新同步并打开" })).toBeEnabled();
 
     // Inline multi-CN switcher lets user pick glm-5.3 directly from the home card
     await userEvent.click(within(claudeCard).getByRole("button", { name: "glm-5.3" }));

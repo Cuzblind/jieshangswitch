@@ -4,11 +4,13 @@ package clientruntime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -101,7 +103,7 @@ func shellActivate(target string) error {
 	dir, _ := windows.UTF16PtrFromString(homeDir())
 	rc, _, _ := open.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(file)), 0, uintptr(unsafe.Pointer(dir)), 1) // SW_SHOWNORMAL
 	if rc <= 32 {                                                                                                              // >32 means success; 5 = SE_ERR_ACCESSDENIED etc.
-		return fmt.Errorf("桌面版启动失败（code %d），请重试或联系客服", int32(rc))
+		return fmt.Errorf("桌面版启动失败（code %d）：%w", int32(rc), syscall.Errno(rc))
 	}
 	return nil
 }
@@ -115,7 +117,34 @@ func startGUI(info guiInfo, agent string, env []string) error {
 			// see a value written earlier this session.
 			_ = broadcastEnvironment()
 		}
-		return shellActivate(target)
+		err := shellActivate(target)
+		if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			return err
+		}
+		// The package can be replaced between inspection and activation.
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		fresh, lookupErr := inspectGUI(ctx, agent)
+		if lookupErr == nil && fresh.Family != "" {
+			script := `
+$ErrorActionPreference = 'Stop'
+$prefix = $env:JIESHANGAI_GUI_FAMILY + '!'
+$ids = @(Get-StartApps | ForEach-Object { $_.AppID } | Where-Object {
+  $_ -and $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+})
+if ($ids -contains $env:JIESHANGAI_GUI_ID) {
+  $env:JIESHANGAI_GUI_ID
+} elseif ($ids.Count -eq 1) {
+  $ids[0]
+}`
+			out, listErr := runToolCommand(ctx, powershell(), []string{"-NoProfile", "-NonInteractive", "-Command", script}, append(cmdEnv(), "JIESHANGAI_GUI_FAMILY="+fresh.Family, "JIESHANGAI_GUI_ID="+fresh.Family+"!"+fresh.AppID), false)
+			if id := strings.TrimSpace(out); listErr == nil && strings.HasPrefix(strings.ToLower(id), strings.ToLower(fresh.Family)+"!") && !strings.ContainsAny(id, "\r\n") {
+				if retryErr := shellActivate(`shell:AppsFolder\` + id); !errors.Is(retryErr, windows.ERROR_FILE_NOT_FOUND) {
+					return retryErr
+				}
+			}
+		}
+		return fmt.Errorf("%w。请在「已安装的应用」中找到 %s 并选择修复，再重新打开。", errGUIStartItemMissing, agentName(agent))
 	}
 	c := exec.Command(info.Path)
 	c.Env = env

@@ -122,7 +122,7 @@ func TestClaudeDesktopInferenceModelsSchemaAndWithdrawal(t *testing.T) {
 			{ID: "gemini-2.5-pro", DisplayName: "Gemini 2.5 Pro"},
 		},
 	}
-	if err := configureDesktopGUIWithCatalog("claude", ProductionOrigin, "sk-test-gui", cat); err != nil {
+	if err := configureDesktopGUIWithCatalog("claude", ProductionOrigin, "sk-test-gui", cat, nil); err != nil {
 		t.Fatalf("configureDesktopGUIWithCatalog failed: %v", err)
 	}
 	profilePath := desktopGUIFiles()[2]
@@ -151,7 +151,7 @@ func TestClaudeDesktopInferenceModelsSchemaAndWithdrawal(t *testing.T) {
 
 	// Explicit withdrawal removes managed inferenceModels cleanly.
 	withdrawn := &DesktopCatalogPayload{Enabled: false, Version: 4}
-	if err := configureDesktopGUIWithCatalog("claude", ProductionOrigin, "sk-test-gui", withdrawn); err != nil {
+	if err := configureDesktopGUIWithCatalog("claude", ProductionOrigin, "sk-test-gui", withdrawn, nil); err != nil {
 		t.Fatalf("withdrawal configureDesktopGUIWithCatalog failed: %v", err)
 	}
 	raw2, _ := os.ReadFile(profilePath)
@@ -162,11 +162,11 @@ func TestClaudeDesktopInferenceModelsSchemaAndWithdrawal(t *testing.T) {
 	}
 
 	// Re-populate then revoke last model (enabled: true, models: []): must also clear stale menu.
-	if err := configureDesktopGUIWithCatalog("claude", ProductionOrigin, "sk-test-gui", cat); err != nil {
+	if err := configureDesktopGUIWithCatalog("claude", ProductionOrigin, "sk-test-gui", cat, nil); err != nil {
 		t.Fatalf("re-populate configureDesktopGUIWithCatalog failed: %v", err)
 	}
 	revokedAll := &DesktopCatalogPayload{Enabled: true, Version: 5, Models: []DesktopCatalogModel{}}
-	if err := configureDesktopGUIWithCatalog("claude", ProductionOrigin, "sk-test-gui", revokedAll); err != nil {
+	if err := configureDesktopGUIWithCatalog("claude", ProductionOrigin, "sk-test-gui", revokedAll, nil); err != nil {
 		t.Fatalf("revokedAll configureDesktopGUIWithCatalog failed: %v", err)
 	}
 	raw3, _ := os.ReadFile(profilePath)
@@ -664,6 +664,14 @@ func TestDesktopSelectModelCnModeAndTierAutoFallback(t *testing.T) {
 		return doc.Env
 	}
 
+	oldOrigin := TestOrigin
+	TestOrigin = srv.URL
+	defer func() { TestOrigin = oldOrigin }()
+	// Isolated GUI profile is in use during selection, then released on retry.
+	guiRunning := true
+	app.env.SyncGUIModels = func(agent, origin, secret string, cat *DesktopCatalogPayload) error {
+		return configureDesktopGUIWithCatalog(agent, origin, secret, cat, func(string) bool { return guiRunning })
+	}
 	// 1) Switch Claude Code to CN mode -> all 4 slots written to ~/.claude/settings.json
 	if err := app.DesktopAction(DesktopRequest{Action: "select-model", Agent: "claude", Mode: "cn", Model: "deepseek-v3.2"}); err != nil {
 		t.Fatalf("select-model cn failed: %v", err)
@@ -679,6 +687,26 @@ func TestDesktopSelectModelCnModeAndTierAutoFallback(t *testing.T) {
 		t.Fatalf("unexpected catalog state in CN mode: %+v", st.Catalogs["claude"])
 	}
 
+	if !st.Catalogs["claude"].GUIModelPending || !loadModelPrefs().ClaudeGUIPending {
+		t.Fatal("partial GUI sync was reported as applied")
+	}
+	launched := false
+	app.env.LaunchGUI = func(string, string, string) error { launched = true; return nil }
+	retry := DesktopRequest{Action: "launch-gui", Agent: "claude"}
+	if err := app.DesktopAction(retry); err == nil || launched {
+		t.Fatal("launched stale GUI")
+	}
+	guiRunning = false
+	if err := app.DesktopAction(retry); err != nil || !launched || loadModelPrefs().ClaudeGUIPending {
+		t.Fatal("retry did not finish", err)
+	}
+	profile, err := readJSONObject(desktopGUIFiles()[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile["inferenceModels"].([]any)[0].(map[string]any)["name"] != "deepseek-v3.2" {
+		t.Fatal("GUI used stale model")
+	}
 	// 2) Switch tier to 优选 (stable, no deepseek) -> auto-fallbacks to native 3-slot Claude!
 	if err := app.DesktopAction(DesktopRequest{Action: "switch-tier", Agent: "claude", Tier: "stable"}); err != nil {
 		t.Fatalf("switch-tier stable failed: %v", err)

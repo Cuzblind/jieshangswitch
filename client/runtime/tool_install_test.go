@@ -270,10 +270,10 @@ func TestGUIProfileIsReversibleAndDoesNotOverwriteOtherProfiles(t *testing.T) {
 	_ = os.WriteFile(files[0], original, 0600)
 	_ = os.MkdirAll(filepath.Dir(files[3]), 0700)
 	_ = os.WriteFile(files[3], []byte(`{"entries":[{"id":"other","name":"Keep"}],"appliedId":"other"}`), 0600)
-	if e := configureDesktopGUI("claude", gw.URL, fakeKey); e != nil {
+	if e := configureDesktopGUIWithCatalog("claude", gw.URL, fakeKey, nil, nil); e != nil {
 		t.Fatal(e)
 	}
-	if e := configureDesktopGUI("claude", gw.URL, "rotated-key"); e != nil {
+	if e := configureDesktopGUIWithCatalog("claude", gw.URL, "rotated-key", nil, nil); e != nil {
 		t.Fatal(e)
 	}
 	var meta map[string]any
