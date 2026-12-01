@@ -52,32 +52,32 @@ type DesktopRequest struct {
 }
 
 type DesktopState struct {
-	View         View                              `json:"view"`
-	Statuses     []AgentStatus                     `json:"statuses"`
-	Balance      *Balance                          `json:"balance,omitempty"`
-	AccountLabel string                            `json:"accountLabel,omitempty"`
-	Workspace    *WorkspaceInfo                    `json:"workspace,omitempty"`
-	WorkDir      string                            `json:"workDir,omitempty"`
-	RecentDirs   []string                          `json:"recentDirs,omitempty"`
-	Today        *TodayUsageSummary                `json:"today,omitempty"`
-	Usage        *UsageSnapshot                    `json:"usage,omitempty"`
-	ConnectionEpoch uint64 `json:"connectionEpoch"`
-	WalletEpoch  uint64                            `json:"walletEpoch"`
-	Catalogs     map[string]*DesktopCatalogPayload `json:"catalogs,omitempty"`
-	Version      string                            `json:"version"`
-	OS           string                            `json:"os"`
-	Authorized   bool                              `json:"authorized"`
-	Support      bool                              `json:"support"`
-	QQ           string                            `json:"qq,omitempty"`
-	Email        string                            `json:"email,omitempty"`
-	Report       string                            `json:"report,omitempty"`
-	Tools        []ToolStatus                      `json:"tools,omitempty"`
-	InstallTasks []InstallTask                     `json:"installTasks,omitempty"`
-	ToolUpdates  UpdateCheckState                  `json:"toolUpdates"`
-	Prompts      map[string][]Prompt               `json:"prompts,omitempty"`
-	MCP          map[string][]MCPServer            `json:"mcp,omitempty"`
-	Skills       map[string][]Skill                `json:"skills,omitempty"`
-	SkillCatalog *RemoteSkillsCatalog              `json:"skillCatalog,omitempty"`
+	View            View                              `json:"view"`
+	Statuses        []AgentStatus                     `json:"statuses"`
+	Balance         *Balance                          `json:"balance,omitempty"`
+	AccountLabel    string                            `json:"accountLabel,omitempty"`
+	Workspace       *WorkspaceInfo                    `json:"workspace,omitempty"`
+	WorkDir         string                            `json:"workDir,omitempty"`
+	RecentDirs      []string                          `json:"recentDirs,omitempty"`
+	Today           *TodayUsageSummary                `json:"today,omitempty"`
+	Usage           *UsageSnapshot                    `json:"usage,omitempty"`
+	ConnectionEpoch uint64                            `json:"connectionEpoch"`
+	WalletEpoch     uint64                            `json:"walletEpoch"`
+	Catalogs        map[string]*DesktopCatalogPayload `json:"catalogs,omitempty"`
+	Version         string                            `json:"version"`
+	OS              string                            `json:"os"`
+	Authorized      bool                              `json:"authorized"`
+	Support         bool                              `json:"support"`
+	QQ              string                            `json:"qq,omitempty"`
+	Email           string                            `json:"email,omitempty"`
+	Report          string                            `json:"report,omitempty"`
+	Tools           []ToolStatus                      `json:"tools,omitempty"`
+	InstallTasks    []InstallTask                     `json:"installTasks,omitempty"`
+	ToolUpdates     UpdateCheckState                  `json:"toolUpdates"`
+	Prompts         map[string][]Prompt               `json:"prompts,omitempty"`
+	MCP             map[string][]MCPServer            `json:"mcp,omitempty"`
+	Skills          map[string][]Skill                `json:"skills,omitempty"`
+	SkillCatalog    *RemoteSkillsCatalog              `json:"skillCatalog,omitempty"`
 }
 
 type desktopReply struct {
@@ -221,6 +221,50 @@ func (a *App) DesktopState() DesktopState {
 	}
 }
 
+func (a *App) desktopOpusConfirmation() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.view.Screen == "confirm" && a.view.Action == "launch-gui" {
+		return a.view.Note
+	}
+	return ""
+}
+
+func (a *App) refreshDesktopBalance() error {
+	a.mu.Lock()
+	agent, epoch := a.walletAgent, a.walletEpoch
+	a.mu.Unlock()
+	getSecret := func() string {
+		if agent == "" {
+			return a.clientAuth()
+		}
+		secret, _ := a.env.Configured(agent, a.origin)
+		return secret
+	}
+	secret := getSecret()
+	if secret == "" {
+		return errors.New("请先连接账户")
+	}
+	balance, meta, status := a.fetchBalance(secret)
+	a.connectionMu.Lock()
+	defer a.connectionMu.Unlock()
+	current := getSecret()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if current != secret || epoch != a.walletEpoch || agent != a.walletAgent {
+		return nil
+	}
+	if status != connOK || balance == nil || meta == nil {
+		return errors.New("刷新失败，仍显示上次余额")
+	}
+	key := walletIdentityKey(agent, meta)
+	if a.walletKey != "" && a.walletKey != key {
+		return errors.New("工作区已变更，请全部刷新")
+	}
+	a.balance = balance
+	a.today = meta.today
+	return nil
+}
 func (a *App) desktopRefresh() {
 	if a.env.InspectTools != nil {
 		a.env.InspectTools()
@@ -281,8 +325,22 @@ func (a *App) finishDesktopConnection(agent string) {
 // DesktopAction is called by a single worker. Only explicitly enumerated
 // operations are available; there is no generic process or filesystem API.
 func (a *App) DesktopAction(r DesktopRequest) error {
+	if (r.Action == "launch" || r.Action == "launch-gui") && r.Agent == "codex" && loadModelPrefs().CodexModel == "glm-5.3-flashx" {
+		secret, ok := a.env.Configured("codex", a.origin)
+		if ok {
+			if err := a.loadDesktopCatalog("codex", secret, false); err != nil {
+				return errors.New("暂时无法核对 GLM 的线路兼容性，请刷新后重试")
+			}
+			a.mu.Lock()
+			cat := a.catalogs["codex"]
+			a.mu.Unlock()
+			if cat == nil || cat.NeedsReplacement {
+				return errors.New("当前线路的 GLM 暂不支持 Codex，请在可用模型中选择替代模型")
+			}
+		}
+	}
 	switch r.Action {
-	case "refresh", "home", "cancel-install", "check-updates", "restore", "restore-confirm", "support", "recharge", "open-pricing", "open-web", "usage-load", "skills-catalog-load", "switch-account", "pick-work-dir", "set-work-dir":
+	case "balance-refresh", "refresh", "home", "cancel-install", "check-updates", "restore", "restore-confirm", "support", "recharge", "open-pricing", "open-web", "usage-load", "skills-catalog-load", "switch-account", "pick-work-dir", "set-work-dir":
 	default:
 		if !validAgent(r.Agent) {
 			return errors.New("请选择 Claude Code 或 Codex")
@@ -344,6 +402,8 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if err := a.env.Open(a.web() + "/download?agent=" + agent + "&continue=1"); err != nil {
 			return errors.New("没能打开浏览器，请访问 jieshangai.com")
 		}
+	case "balance-refresh":
+		return a.refreshDesktopBalance()
 	case "usage-load":
 		_, err := a.fetchReservedUsage(r.Range, r.read)
 		return err
@@ -536,6 +596,38 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			if err != nil && !(errors.Is(err, errNetwork) && !loadModelPrefs().ClaudeGUIPending) {
 				return fmt.Errorf("桌面模型同步失败：%w", err)
 			}
+			a.mu.Lock()
+			catalog := a.catalogs["claude"]
+			a.mu.Unlock()
+			if catalog == nil && err != nil {
+				cached := installedClaudeDesktopModel(a.origin, secret)
+				if cached == "" || (strings.Contains(strings.ToLower(cached), "opus") && loadModelPrefs().ClaudeDesktopModel != cached) {
+					return errors.New("无法确认桌面模型，请联网刷新后再打开")
+				}
+			}
+			if catalog != nil {
+				model := catalog.DesktopModel
+				if model == "" {
+					return errors.New("当前线路没有可用的 Claude 桌面模型，请使用命令行或切换线路")
+				}
+				if strings.Contains(strings.ToLower(model), "opus") && loadModelPrefs().ClaudeDesktopModel != model {
+					if !r.Confirm || a.desktopOpusConfirmation() != model {
+						price := ""
+						for _, m := range catalog.Models {
+							if m.ID == model && m.InputCNY != nil && m.OutputCNY != nil {
+								price = fmt.Sprintf("，每百万 token 输入 ¥%.2f、输出 ¥%.2f，缓存另计", *m.InputCNY, *m.OutputCNY)
+							}
+						}
+						a.setView(View{Screen: "confirm", Agent: "claude", Line: "桌面版将使用 " + model + price, Note: model, Button: "使用此模型打开", Action: "launch-gui", Second: "取消", Second2: "home"})
+						return nil
+					}
+					prefs := loadModelPrefs()
+					prefs.ClaudeDesktopModel = model
+					if err := saveModelPrefs(prefs); err != nil {
+						return err
+					}
+				}
+			}
 		} else {
 			a.syncDesktopCatalog(r.Agent, secret)
 		}
@@ -638,6 +730,13 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		summary := ""
 		if r.Agent == "claude" {
 			switch {
+			case mode == "desktop":
+				gui := claudeDesktopCatalog(cat, chosenModel)
+				if chosenModel == "" || gui.DefaultModel != chosenModel {
+					return errors.New("该模型无法用于 Claude 桌面版")
+				}
+				prefs.ClaudeDesktopModel = chosenModel
+				summary = "桌面版 " + chosenModel
 			case mode == "native" && chosenModel == "":
 				prefs.ClaudeMode = "native"
 				prefs.ClaudeModel = ""
@@ -782,7 +881,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 // listOnly reports the read-only list actions that bypass the serial worker.
 func listOnly(action string) bool {
 	switch action {
-	case "prompts-list", "mcp-list", "skills-list", "skills-catalog-load", "usage-load", "catalog-load":
+	case "prompts-list", "mcp-list", "skills-list", "skills-catalog-load", "usage-load", "catalog-load", "balance-refresh":
 		return true
 	}
 	return false

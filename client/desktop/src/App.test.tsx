@@ -248,6 +248,20 @@ describe("desktop assistant flow", () => {
     expect(screen.getByRole("button", { name: "全部恢复设置" })).toBeDisabled();
   });
 
+  it("keeps navigation usable during a pending wallet-only refresh", async () => {
+    let finish!: (s: ReturnType<typeof fixture>) => void;
+    api.action.mockImplementation(async action => action === "balance-refresh" ? new Promise<ReturnType<typeof fixture>>(resolve => { finish=resolve; }) : fixture());
+    render(<App />);
+    const button = await screen.findByRole("button", { name: "刷新状态与余额" });
+    await userEvent.click(button);
+    expect(button).toBeDisabled();
+    await userEvent.click(screen.getByRole("button",{name:"设置"}));
+    expect(screen.getByRole("button",{name:"全部恢复设置"})).toBeEnabled();
+    expect(screen.queryByText("正在处理，请稍等……")).not.toBeInTheDocument();
+    await act(async()=>finish(fixture()));
+    expect(api.action.mock.calls.filter(call=>call[0]==="balance-refresh")).toHaveLength(1);
+  });
+
   it("keeps balance unavailability separate from authorization", async () => {
     api.state.mockResolvedValue({ ...fixture(), balance: undefined });
     render(<App />);
@@ -396,7 +410,7 @@ describe("desktop assistant flow", () => {
     await act(async () => {
       window.dispatchEvent(new Event("focus"));
     });
-    await waitFor(() => expect(api.action).toHaveBeenCalledWith("refresh"));
+    await waitFor(() => expect(api.action).toHaveBeenCalledWith("balance-refresh"));
     expect(await screen.findByText("余额 ¥88.00")).toBeInTheDocument();
   });
 
@@ -414,6 +428,17 @@ describe("desktop assistant flow", () => {
     const switchItem = await screen.findByRole("menuitem", { name: "切换工作区 / 账号" });
     await userEvent.click(switchItem);
     expect(api.action).toHaveBeenCalledWith("switch-account", undefined, false);
+  });
+
+  it("explains the stored Opus charge including one-hour cache writes", async () => {
+    const log = { id: 222, createdAt: 1796135470, model: "claude-opus-4-8", promptTokens: 5211, completionTokens: 207, costCny: "2.02", useTimeMs: 6000,
+      billing: {usage_semantic:"anthropic", cache_tokens:0, cache_write_tokens:77779, cache_creation_tokens_1h:77779, cache_creation_tokens_5m:0, display_cny_cache_write:1.9444874} };
+    api.usage.mockResolvedValue({...fixture(),usage:{range:"24h",costCny:"2.02",requests:1,tokens:83197,promptTokens:5211,completionTokens:207,heatmap:[],logs:[log]}});
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button",{name:"用量与日志"}));
+    await userEvent.click(await screen.findByText("缓存写入 ¥1.94"));
+    expect(screen.getByText(/1 小时 77779/)).toBeVisible();
+    expect(screen.getAllByText(/¥2.02/).length).toBeGreaterThan(0);
   });
 
   it("shows progressive today strip when connected and loads Usage & Logs dashboard", async () => {

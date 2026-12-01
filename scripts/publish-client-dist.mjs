@@ -123,22 +123,29 @@ function main() {
   // Validate every required input before touching the published release.
   const stagedInstallers = [];
   const stagedPlatforms = [];
+  const offlineInstallers = {};
   const missingInstallers = [];
   const missingPlatforms = [];
   for (const spec of specs) {
     const candidates = files.filter(file => file.arch === spec.arch);
     const installerExt = spec.os === "mac" ? ".dmg" : ".exe";
-    const installer = candidates.find(file => file.name.endsWith(installerExt) && nonEmptyFile(file.src));
+    const installer = candidates.find(file => !file.name.endsWith("-update.exe") && file.name.endsWith(installerExt) && nonEmptyFile(file.src));
     if (installer) {
       const destName = `jieshangai-${version}-${spec.os}-${spec.arch}${installerExt}`;
-      stagedInstallers.push({ spec, src: installer.src, destName });
+      const light = candidates.find(file => file.name.endsWith("-update.exe") && nonEmptyFile(file.src) && nonEmptyFile(`${file.src}.sig`));
+      if (spec.os === "win" && light) {
+        const offlineName = destName.replace(/\.exe$/, "-offline.exe");
+        stagedInstallers.push({ spec, src: installer.src, destName: offlineName, offline: true });
+        offlineInstallers[spec.arch] = true;
+      }
+      stagedInstallers.push({ spec, src: light && spec.os === "win" ? light.src : installer.src, destName });
     } else {
       missingInstallers.push(spec.env);
     }
 
     const extensions = spec.os === "mac" ? [".app.tar.gz"] : [".exe", ".nsis.zip", ".msi.zip"];
     const bundles = candidates.filter(file => extensions.some(ext => file.name.endsWith(ext)) && nonEmptyFile(file.src));
-    const signed = bundles.find(file => nonEmptyFile(`${file.src}.sig`));
+    const signed = bundles.find(file => file.name.endsWith("-update.exe") && nonEmptyFile(`${file.src}.sig`)) ?? bundles.find(file => nonEmptyFile(`${file.src}.sig`));
     if (!signed) {
       missingPlatforms.push(`${spec.key} (${bundles.length ? "missing signature" : "missing payload"})`);
       continue;
@@ -171,10 +178,10 @@ function main() {
   fs.mkdirSync(updatesDir, { recursive: true });
 
   const envLines = [];
-  for (const { spec, src, destName } of stagedInstallers) {
+  for (const { spec, src, destName, offline } of stagedInstallers) {
     copyFile(src, path.join(downloadsDir, destName));
     const url = `${origin}/client-dist/downloads/${destName}`;
-    envLines.push(`${spec.env}=${url}`);
+    if (!offline) envLines.push(`${spec.env}=${url}`);
     console.log(`[ok] installer ${spec.env} -> ${destName}`);
   }
 
@@ -194,6 +201,7 @@ function main() {
     notes,
     pub_date: new Date().toISOString(),
     platforms,
+    offlineInstallers,
   };
   const manifestPath = path.join(updatesDir, "latest.json");
   atomicWriteUTF8(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);

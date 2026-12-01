@@ -2,6 +2,7 @@
 // import and arbitrary filesystem/process handlers are removed. Updates use
 // only this project's signed releases through the small owned update module.
 mod engine;
+mod payload;
 mod policy;
 mod update;
 

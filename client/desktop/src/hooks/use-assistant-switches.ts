@@ -3,7 +3,7 @@ import { desktopAction, desktopSelectModel, desktopSwitchTier, type Agent, type 
 
 type Choice =
   | { kind: "tier"; tier: string }
-  | { kind: "model"; model?: string; mode?: "cn" | "native" };
+  | { kind: "model"; model?: string; mode?: "cn" | "native" | "desktop" };
 type Operation = "apply" | "check-tier" | "sync-catalog";
 
 export interface SwitchFeedback {

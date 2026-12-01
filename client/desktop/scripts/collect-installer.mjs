@@ -22,13 +22,16 @@ const directory = resolve(
 const files = readdirSync(directory).filter((file) => file.endsWith(extension));
 if (files.length !== 1) throw new Error("Expected exactly one installer");
 mkdirSync("artifacts", { recursive: true });
-const output = `${name}${extension}`;
+const updateOnly = process.argv.includes("--update-only");
+const output = `${name}${updateOnly ? "-update" : ""}${extension}`;
 copyFileSync(resolve(directory, files[0]), resolve("artifacts", output));
 const checksum = createHash("sha256");
 for await (const chunk of createReadStream(resolve("artifacts", output))) {
   checksum.update(chunk);
 }
-writeFileSync(resolve("artifacts", "SHA256SUMS.txt"), `${checksum.digest("hex")}  ${output}\n`);
+if (!updateOnly) {
+  writeFileSync(resolve("artifacts", "SHA256SUMS.txt"), `${checksum.digest("hex")}  ${output}\n`);
+}
 
 // A signed update payload is separate from the interactive DMG installer.
 // Keep one manifest fragment per architecture; publishing merges these fragments.
@@ -41,6 +44,7 @@ const payloads = readdirSync(signedDirectory).filter((file) =>
     ? file.endsWith(".exe.sig")
     : file.endsWith(".app.tar.gz.sig"),
 );
+if (updateOnly && payloads.length !== 1) throw new Error("Expected signed lightweight update");
 if (payloads.length === 1) {
   const version = JSON.parse(readFileSync("package.json", "utf8")).version;
   const payloadName = extension === ".exe" ? output : `${name}.app.tar.gz`;

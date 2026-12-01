@@ -358,3 +358,35 @@ func TestWindowsCodexLaunchWhileAnotherProcessIsRunning(t *testing.T) {
 		t.Fatalf("launches=%d err=%v", launches, err)
 	}
 }
+
+func TestWalletRefreshPreservesSwitchedWallet(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/install/balance" {
+			t.Errorf("unexpected endpoint %q", r.URL.Path)
+		}
+		close(started)
+		<-release
+		io.WriteString(w, `{"success":true,"data":{"balance_cny":"5.00"}}`)
+	}))
+	defer gateway.Close()
+	app, _ := testApp(t, gateway)
+	app.walletAgent = "claude"
+	app.env.Configured = func(string, string) (string, bool) { return "fixture", true }
+	app.env.InspectTools = func() { t.Error("wallet refresh inspected tools") }
+	result := make(chan error, 1)
+	go func() { result <- app.DesktopAction(DesktopRequest{Action: "balance-refresh"}) }()
+	<-started
+	app.mu.Lock()
+	app.walletEpoch++
+	app.balance = &Balance{Text: "new wallet"}
+	app.mu.Unlock()
+	close(release)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if app.balance.Text != "new wallet" {
+		t.Fatal("late wallet response replaced new balance")
+	}
+}

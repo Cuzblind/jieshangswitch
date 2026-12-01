@@ -1,6 +1,6 @@
 [package]
 name = "jieshangai"
-version = "0.2.0-beta.17"
+version = "0.2.0-beta.18"
 description = "接上AI · Claude Code 与 Codex 接入助手"
 authors = ["接上AI", "Jason Young (CC Switch)"]
 license = "MIT"
@@ -16,6 +16,8 @@ tauri-build = { version = "2.4.0", features = [] }
 serde_json = "1"
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 tauri = { version = "2.8.2", features = ["macos-private-api"] }
 tauri-plugin-deep-link = "2"
 tauri-plugin-updater = "2"

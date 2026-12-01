@@ -23,6 +23,14 @@ for suffix in "${installers[@]}"; do
   assets+=("$file")
 done
 
+for arch in arm64 x64; do
+  if jq -e --arg arch "$arch" '.offlineInstallers[$arch] == true' "$latest" >/dev/null; then
+    file="downloads/jieshangai-$VERSION-win-$arch-offline.exe"
+    test -s "$file"
+    assets+=("$file")
+  fi
+done
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 s3=(aws --endpoint-url "$MIRROR_S3_ENDPOINT" s3api)

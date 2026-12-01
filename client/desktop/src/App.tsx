@@ -168,6 +168,31 @@ function DesktopShell() {
   const [page, setPage] = useState<Page>("home");
   const pageRef = useRef(page);
   pageRef.current = page;
+  const balanceRequest = useRef(false);
+  const [balanceLoading, setBalanceLoading] = useState(false);
+  const [balanceError, setBalanceError] = useState("");
+  async function refreshBalance() {
+    if (balanceRequest.current) return;
+    const wallet = desktopWalletIdentity(stateRef.current);
+    balanceRequest.current = true;
+    setBalanceLoading(true);
+    setBalanceError("");
+    try {
+      const next = await desktopAction("balance-refresh");
+      if (desktopWalletIdentity(next) === wallet) {
+        setState(previous =>
+          previous && desktopWalletIdentity(previous) === wallet && (previous.revision ?? 0) <= (next.revision ?? 0)
+            ? { ...previous, balance: next.balance, today: next.today }
+            : previous,
+        );
+      }
+    } catch {
+      if (wallet === desktopWalletIdentity(stateRef.current)) setBalanceError("刷新失败，仍显示上次余额");
+    } finally {
+      balanceRequest.current = false;
+      setBalanceLoading(false);
+    }
+  }
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
@@ -294,7 +319,7 @@ function DesktopShell() {
   const switching = switches.switching;
   const installing = !!state?.installTasks?.some((task) => task.busy);
 
-  // Silently refresh balance and tier status when returning from the browser (e.g. after recharge).
+  // Refresh just the selected wallet when returning from the browser (e.g. after recharge).
   useEffect(() => {
     let active = true;
     const onFocus = () => {
@@ -302,11 +327,7 @@ function DesktopShell() {
       const now = Date.now();
       if (now - lastFocusRefreshRef.current < 5000) return;
       lastFocusRefreshRef.current = now;
-      void desktopAction("refresh")
-        .then((next) => {
-          if (active) applyState(next);
-        })
-        .catch(() => {});
+      void refreshBalance();
     };
     window.addEventListener("focus", onFocus);
     return () => {
@@ -509,7 +530,7 @@ function DesktopShell() {
   }
   async function act(action: Action, agent?: Agent, confirm = false) {
     if (busy || unavailable) return;
-    const background = ["install-suite", "update-tool", "check-updates"].includes(action);
+    const background = ["refresh", "install-suite", "update-tool", "check-updates"].includes(action);
     if (!background) setPending(true);
     setDismissedView("");
     setError("");
@@ -622,6 +643,7 @@ function DesktopShell() {
   const panelAgentConnected = !!state?.statuses?.some((s) => s.agent === panelAgent && s.state === "ok");
   const workspaceLabel = state?.workspace?.label || "个人工作区";
   const walletIdentity = desktopWalletIdentity(state);
+  useEffect(() => setBalanceError(""), [walletIdentity]);
   const isTeamWorkspace = state?.workspace?.kind === "team";
   const WorkspaceIcon = isTeamWorkspace ? Building2 : User;
 
@@ -719,7 +741,7 @@ function DesktopShell() {
               <MenuItem
                 index={3}
                 icon={RefreshCw}
-                label="刷新账户与余额"
+                label="重新检查助手与账户"
                 onSelect={() => void act("refresh")}
               />
               <MenuItem
@@ -805,13 +827,14 @@ function DesktopShell() {
                     variant="ghost"
                     size="compact"
                     aria-label="刷新状态与余额"
-                    disabled={busy || unavailable}
-                    onClick={() => void act("refresh")}
+                    disabled={balanceLoading || unavailable}
+                    onClick={() => void refreshBalance()}
                   >
-                    <RefreshCw size={14} aria-hidden="true" />
+                    <RefreshCw size={14} aria-hidden="true" className={balanceLoading ? "animate-spin" : undefined} />
                   </Button>
                 </Tooltip>
               </div>
+              {balanceError && <small role="status">{balanceError}</small>}
             </Card>
           </Elevated>
 

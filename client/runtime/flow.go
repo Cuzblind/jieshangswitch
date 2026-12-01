@@ -390,12 +390,19 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 		}
 		cat.ClaudeMode = sel.mode
 		cat.ActiveModel = sel.activeModel
-		guiCat := *cat
-		if sel.activeModel != "" {
-			guiCat.DefaultModel = sel.activeModel
+		preferred := prefs.ClaudeDesktopModel
+		if preferred == "" {
+			preferred = installedClaudeDesktopModel(a.origin, secret)
 		}
+		guiCat := claudeDesktopCatalog(cat, preferred)
+		cat.DesktopModel = guiCat.DefaultModel
 		return fallbackMsg, a.syncClaudeGUI(secret, cat, &guiCat, prefs, persistFallback)
 	case "codex":
+		if codexNeedsReplacement(cat, *prefs) {
+			cat.ActiveModel = prefs.CodexModel
+			cat.NeedsReplacement = true
+			return "当前线路的 GLM 暂不支持 Codex，请在可用模型中选择替代模型。", nil
+		}
 		if !cat.Enabled || len(cat.Models) == 0 {
 			if err := paths().WriteCodex(core.CodexOpts{
 				Origin:       a.origin,
@@ -927,13 +934,14 @@ func (a *App) fetchReservedUsage(rangeKey string, r desktopRead) (snap *UsageSna
 				CostCNY  string `json:"cost_cny"`
 			} `json:"heatmap"`
 			Logs []struct {
-				ID               int    `json:"id"`
-				CreatedAt        int64  `json:"created_at"`
-				Model            string `json:"model"`
-				PromptTokens     int    `json:"prompt_tokens"`
-				CompletionTokens int    `json:"completion_tokens"`
-				CostCNY          string `json:"cost_cny"`
-				UseTimeMs        int    `json:"use_time_ms"`
+				ID               int           `json:"id"`
+				CreatedAt        int64         `json:"created_at"`
+				Model            string        `json:"model"`
+				Billing          *UsageBilling `json:"billing"`
+				PromptTokens     int           `json:"prompt_tokens"`
+				CompletionTokens int           `json:"completion_tokens"`
+				CostCNY          string        `json:"cost_cny"`
+				UseTimeMs        int           `json:"use_time_ms"`
 			} `json:"logs"`
 		} `json:"data"`
 	}
@@ -952,10 +960,10 @@ func (a *App) fetchReservedUsage(rangeKey string, r desktopRead) (snap *UsageSna
 	logs := make([]UsageLogRow, 0, len(out.Data.Logs))
 	for _, l := range out.Data.Logs {
 		logs = append(logs, UsageLogRow{
-			ID:               l.ID,
-			CreatedAt:        l.CreatedAt,
-			Model:            l.Model,
-			PromptTokens:     l.PromptTokens,
+			ID:        l.ID,
+			CreatedAt: l.CreatedAt,
+			Model:     l.Model,
+			Billing:   l.Billing, PromptTokens: l.PromptTokens,
 			CompletionTokens: l.CompletionTokens,
 			CostCNY:          l.CostCNY,
 			UseTimeMs:        l.UseTimeMs,

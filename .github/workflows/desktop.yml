@@ -163,6 +163,17 @@ jobs:
         env:
           DESKTOP_ARTIFACT_NAME: ${{ matrix.artifact }}
         run: node scripts/collect-installer.mjs
+      - name: Build signed lightweight Windows update
+        if: runner.os == 'Windows' && !inputs.offline
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          DESKTOP_ARTIFACT_NAME: ${{ matrix.artifact }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            pnpm build --target ${{ matrix.target }} --config '{"bundle":{"createUpdaterArtifacts":true,"windows":{"webviewInstallMode":{"type":"embedBootstrapper","silent":true}}}}'
+            node scripts/collect-installer.mjs --update-only
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}

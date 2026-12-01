@@ -316,7 +316,8 @@ export function UsagePage({
       const parsed = Number.parseFloat(row.costCny);
       if (Number.isFinite(parsed)) cur.cost += parsed;
       cur.requests += 1;
-      cur.tokens += (row.promptTokens || 0) + (row.completionTokens || 0);
+      cur.tokens += row.promptTokens + row.completionTokens;
+      if (row.billing?.usage_semantic === "anthropic") cur.tokens += row.billing.cache_tokens + row.billing.cache_write_tokens;
       map.set(key, cur);
     }
     return Array.from(map.values()).sort((a, b) => b.cost - a.cost || b.requests - a.requests);
@@ -544,6 +545,12 @@ export function UsagePage({
                     </TableCell>
                     <TableCell className="text-right whitespace-nowrap tabular-nums text-foreground">
                       ¥{row.costCny}
+                      {row.billing && <details className="text-xs text-muted-foreground"><summary className="cursor-pointer">{row.billing.display_cny_cache_write != null ? `缓存写入 ¥${row.billing.display_cny_cache_write.toFixed(2)}` : "费用明细"}</summary>
+                        <div>输入 {row.promptTokens}{row.billing.display_cny_input != null && ` · ¥${row.billing.display_cny_input.toFixed(4)}`}</div>
+                        <div>输出 {row.completionTokens}{row.billing.display_cny_output != null && ` · ¥${row.billing.display_cny_output.toFixed(4)}`}</div>
+                        <div>缓存读取 {row.billing.cache_tokens}{row.billing.display_cny_cache_read != null && ` · ¥${row.billing.display_cny_cache_read.toFixed(4)}`} · 写入 {row.billing.cache_write_tokens}</div>
+                        {(row.billing.cache_creation_tokens_1h > 0 || row.billing.cache_creation_tokens_5m > 0) && <div>5 分钟 {row.billing.cache_creation_tokens_5m} · 1 小时 {row.billing.cache_creation_tokens_1h}</div>}
+                      </details>}
                     </TableCell>
                   </TableRow>
                 ))

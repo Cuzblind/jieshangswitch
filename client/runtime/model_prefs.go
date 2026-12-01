@@ -8,10 +8,11 @@ import (
 )
 
 type modelPrefs struct {
-	ClaudeGUIPending bool   `json:"claude_gui_pending,omitempty"`
-	ClaudeMode       string `json:"claude_mode,omitempty"`  // "" | "native" | "cn"
-	ClaudeModel      string `json:"claude_model,omitempty"` // explicit selected model ID
-	CodexModel       string `json:"codex_model,omitempty"`  // explicit selected Codex model ID
+	ClaudeDesktopModel string `json:"claude_desktop_model,omitempty"`
+	ClaudeGUIPending   bool   `json:"claude_gui_pending,omitempty"`
+	ClaudeMode         string `json:"claude_mode,omitempty"`  // "" | "native" | "cn"
+	ClaudeModel        string `json:"claude_model,omitempty"` // explicit selected model ID
+	CodexModel         string `json:"codex_model,omitempty"`  // explicit selected Codex model ID
 }
 
 func modelPrefsPath() string {
@@ -193,6 +194,38 @@ func resolveClaudeSelection(cat *DesktopCatalogPayload, prefs modelPrefs) resolv
 	}
 }
 
+func claudeDesktopCatalog(cat *DesktopCatalogPayload, preferred string) DesktopCatalogPayload {
+	gui := *cat
+	gui.Models = nil
+	gui.DefaultModel = ""
+	for _, m := range cat.Models {
+		if strings.HasPrefix(strings.ToLower(m.ID), "claude-") && !m.IsCnAlternative {
+			gui.Models = append(gui.Models, m)
+		}
+	}
+	if len(gui.Models) == 0 {
+		return gui
+	}
+	if catalogContainsModel(&gui, preferred) {
+		gui.DefaultModel = preferred
+		return gui
+	}
+	for _, family := range []string{"sonnet", "haiku"} {
+		for _, m := range gui.Models {
+			if strings.Contains(strings.ToLower(m.ID), family) {
+				gui.DefaultModel = m.ID
+				return gui
+			}
+		}
+	}
+	gui.DefaultModel = gui.Models[0].ID
+	return gui
+}
+
+func codexNeedsReplacement(cat *DesktopCatalogPayload, prefs modelPrefs) bool {
+	return cat != nil && prefs.CodexModel == "glm-5.3-flashx" && !catalogContainsModel(cat, prefs.CodexModel)
+}
+
 func decorateCatalogWithPrefs(agent string, cat *DesktopCatalogPayload) {
 	if cat == nil {
 		return
@@ -200,12 +233,18 @@ func decorateCatalogWithPrefs(agent string, cat *DesktopCatalogPayload) {
 	prefs := loadModelPrefs()
 	if agent == "claude" {
 		sel := resolveClaudeSelection(cat, prefs)
+		cat.DesktopModel = claudeDesktopCatalog(cat, prefs.ClaudeDesktopModel).DefaultModel
 		cat.GUIModelPending = prefs.ClaudeGUIPending
 		cat.ClaudeMode = sel.mode
 		cat.ActiveModel = sel.activeModel
 		return
 	}
 	if agent == "codex" {
+		if codexNeedsReplacement(cat, prefs) {
+			cat.ActiveModel = prefs.CodexModel
+			cat.NeedsReplacement = true
+			return
+		}
 		if prefs.CodexModel != "" && catalogContainsModel(cat, prefs.CodexModel) {
 			cat.ActiveModel = prefs.CodexModel
 			return

@@ -8,6 +8,7 @@ export type Action =
   | "copy-report"
   | "copy-first-prompt"
   | "refresh"
+  | "balance-refresh"
   | "home"
   | "connect"
   | "install"
@@ -185,6 +186,17 @@ export interface UsageLogRow {
   id: number;
   createdAt: number;
   model: string;
+  billing?: {
+    usage_semantic?: string;
+    cache_tokens: number;
+    cache_write_tokens: number;
+    cache_creation_tokens_1h: number;
+    cache_creation_tokens_5m: number;
+    display_cny_cache_write?: number;
+    display_cny_cache_read?: number;
+    display_cny_input?: number;
+    display_cny_output?: number;
+  };
   promptTokens: number;
   completionTokens: number;
   costCny: string;
@@ -230,6 +242,8 @@ export interface CatalogSnapshot {
   tier_label?: string;
   default_model: string;
   active_model?: string;
+  desktop_model?: string;
+  needs_replacement?: boolean;
   claude_mode?: "native" | "cn" | string;
   claude_slots?: ClaudeSlots;
   cn_alternatives?: CatalogModel[];
@@ -357,7 +371,7 @@ export const desktopSwitchTier = (agent: Agent, tier: string) =>
 
 export const desktopSelectModel = (
   agent: Agent,
-  opts: { model?: string; mode?: "native" | "cn" },
+  opts: { model?: string; mode?: "native" | "cn" | "desktop" },
 ) => invoke<DesktopState>("desktop_action", { action: "select-model", agent, confirm: false, ...opts });
 
 export const desktopUsage = (range: UsageRange) =>

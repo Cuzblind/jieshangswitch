@@ -8,7 +8,7 @@ use std::{
     },
     time::Duration,
 };
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use tauri_plugin_updater::UpdaterExt;
 
 #[derive(Default)]
@@ -101,7 +101,6 @@ pub async fn apply_app_update(
     }
     let updater = app
         .updater_builder()
-        .timeout(Duration::from_secs(600))
         .endpoints(vec![update_endpoint()?])
         .map_err(|_| "更新配置无效")?
         .build()
@@ -117,26 +116,7 @@ pub async fn apply_app_update(
     if update.version != version {
         return Err("更新版本已变化，请重新检查".into());
     }
-    let events = app.clone();
-    let mut received = 0u64;
-    // The updater verifies its embedded public key signature before returning.
-    let download = update.download(
-        move |n, total| {
-            received += n as u64;
-            let _ = events.emit(
-                "app-update-progress",
-                json!({"received":received,"total":total}),
-            );
-        },
-        || {},
-    );
-    let bytes = cancellable(
-        &control,
-        tokio::time::timeout(Duration::from_secs(600), download),
-    )
-    .await?
-    .map_err(|_| "更新下载超时，当前版本已保留")?
-    .map_err(|_| "更新下载或签名校验失败，当前版本已保留")?;
+    let bytes = cancellable(&control, crate::payload::verified_payload(&app, &update)).await??;
     if control.cancelled.load(Ordering::SeqCst) {
         return Err("更新已取消，当前版本已保留".into());
     }
@@ -150,6 +130,7 @@ pub async fn apply_app_update(
         engine.stop();
         app.restart();
     }
+    #[cfg(windows)]
     Ok(())
 }
 

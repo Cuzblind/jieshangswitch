@@ -309,7 +309,7 @@ export function AssistantCard({
   act: (action: Action, agent?: Agent) => void;
   cancelInstall: (agent?: Agent) => void;
   onSwitchTier?: (agent: Agent, tier: string) => void;
-  onSelectModel?: (agent: Agent, opts: { model?: string; mode?: "native" | "cn" }) => void;
+  onSelectModel?: (agent: Agent, opts: { model?: string; mode?: "native" | "cn" | "desktop" }) => void;
   onOpenModels?: (agent: Agent) => void;
 }) {
   const s = state?.statuses?.find((item) => item.agent === agent);
@@ -593,6 +593,18 @@ export function AssistantCard({
                 <button type="button" disabled={retryDisabled} className="underline" onClick={() => act("launch-gui", agent)}>已退出，重新同步并打开</button>
               </div>
             )}
+            {ready && agent === "claude" && catalog?.enabled && catalog.desktop_model && onSelectModel && (
+              <label className="flex items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 text-xs">
+                <span className="shrink-0">桌面版{catalog.tier_label && ` · ${catalog.tier_label}`}</span>
+                <select className="min-w-0 max-w-full bg-transparent" aria-label="桌面版默认模型"
+                  disabled={busy || unavailable} value={catalog.desktop_model}
+                  onChange={event => onSelectModel("claude", { mode: "desktop", model: event.target.value })}>
+                  {catalog.models.filter(m => m.id.startsWith("claude-") && !m.is_cn_alternative).map(m => (
+                    <option key={m.id} value={m.id}>{m.id}{m.price_label && ` · ${m.price_label}`}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             {ready && agent === "claude" && catalog?.enabled && onSelectModel && (() => {
               const cnAlts = catalog.cn_alternatives ?? [];
               const activeModel = catalog.active_model || catalog.default_model;
@@ -605,7 +617,7 @@ export function AssistantCard({
                     className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className={cn(typeClass("caption"), "text-muted-foreground")}>模型模式</span>
+                      <span className={cn(typeClass("caption"), "text-muted-foreground")}>命令行模型</span>
                       <div className="flex items-center gap-2 min-w-0">
                         {activeModel && (
                           <span className={cn(typeClass("micro"), "truncate font-mono text-foreground")}>
@@ -698,6 +710,7 @@ export function AssistantCard({
                   </div>
                 );
               }
+              if (catalog.needs_replacement) return <button type="button" onClick={() => onOpenModels?.("codex")}>当前线路的 GLM 暂不支持 Codex · 选择替代模型</button>;
               if (!activeModel) return null;
               return (
                 <div className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70">

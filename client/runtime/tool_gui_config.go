@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -87,23 +88,43 @@ type DesktopClaudeSlots struct {
 }
 
 type DesktopCatalogPayload struct {
-	GUIModelPending bool                  `json:"gui_model_pending,omitempty"`
-	Enabled         bool                  `json:"enabled"`
-	Source          string                `json:"source,omitempty"`
-	Version         int64                 `json:"version"`
-	Agent           string                `json:"agent"`
-	Tier            string                `json:"tier"`
-	TierLabel       string                `json:"tier_label,omitempty"`
-	DefaultModel    string                `json:"default_model"`
-	ActiveModel     string                `json:"active_model,omitempty"`
-	ClaudeMode      string                `json:"claude_mode,omitempty"`
-	ClaudeSlots     *DesktopClaudeSlots   `json:"claude_slots,omitempty"`
-	CnAlternatives  []DesktopCatalogModel `json:"cn_alternatives,omitempty"`
-	Models          []DesktopCatalogModel `json:"models"`
+	NeedsReplacement bool                  `json:"needs_replacement,omitempty"`
+	DesktopModel     string                `json:"desktop_model,omitempty"`
+	GUIModelPending  bool                  `json:"gui_model_pending,omitempty"`
+	Enabled          bool                  `json:"enabled"`
+	Source           string                `json:"source,omitempty"`
+	Version          int64                 `json:"version"`
+	Agent            string                `json:"agent"`
+	Tier             string                `json:"tier"`
+	TierLabel        string                `json:"tier_label,omitempty"`
+	DefaultModel     string                `json:"default_model"`
+	ActiveModel      string                `json:"active_model,omitempty"`
+	ClaudeMode       string                `json:"claude_mode,omitempty"`
+	ClaudeSlots      *DesktopClaudeSlots   `json:"claude_slots,omitempty"`
+	CnAlternatives   []DesktopCatalogModel `json:"cn_alternatives,omitempty"`
+	Models           []DesktopCatalogModel `json:"models"`
 }
 
 func configureDesktopGUI(agent, origin, secret string) error {
 	return configureDesktopGUIWithCatalog(agent, origin, secret, nil, desktopGUIRunning)
+}
+
+// Read the existing managed desktop choice when upgrading a pre-split profile.
+func installedClaudeDesktopModel(origin, secret string) string {
+	profile, err := readJSONObject(desktopGUIFiles()[2])
+	if err != nil || profile["inferenceGatewayBaseUrl"] != origin || profile["inferenceGatewayApiKey"] != secret {
+		return ""
+	}
+	entries, _ := profile["inferenceModels"].([]any)
+	if len(entries) == 0 {
+		return ""
+	}
+	entry, _ := entries[0].(map[string]any)
+	id, _ := entry["name"].(string)
+	if !strings.HasPrefix(strings.ToLower(id), "claude-") {
+		return ""
+	}
+	return id
 }
 
 func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCatalogPayload, running func(string) bool) error {

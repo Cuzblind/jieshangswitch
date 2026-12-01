@@ -704,7 +704,7 @@ func TestDesktopSelectModelCnModeAndTierAutoFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile["inferenceModels"].([]any)[0].(map[string]any)["name"] != "deepseek-v3.2" {
+	if profile["inferenceModels"].([]any)[0].(map[string]any)["name"] != "claude-sonnet-5-5" || readEnv()["ANTHROPIC_MODEL"] != "deepseek-v3.2" {
 		t.Fatal("GUI used stale model")
 	}
 	// 2) Switch tier to 优选 (stable, no deepseek) -> auto-fallbacks to native 3-slot Claude!

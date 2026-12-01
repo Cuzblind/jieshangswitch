@@ -162,6 +162,9 @@ func (a *App) loadReservedDesktopCatalogWithNotice(r desktopRead, expectedSecret
 	fallbackMsg := ""
 	if err == nil && !native && writeCat != nil {
 		decorateCatalogWithPrefs(agent, writeCat)
+		if agent == "claude" && loadModelPrefs().ClaudeDesktopModel == "" {
+			writeCat.DesktopModel = claudeDesktopCatalog(writeCat, installedClaudeDesktopModel(a.origin, r.secret)).DefaultModel
+		}
 	}
 	if err == nil && native && writeCat != nil {
 		fallbackMsg, err = a.writeDesktopCatalog(agent, r.secret, writeCat)

@@ -31,21 +31,21 @@ var uiFS embed.FS
 // View is what the page renders. Only user-facing copy lives here: never
 // secrets, origins, paths or raw errors.
 type View struct {
-	Screen      string            `json:"screen"`
-	Agent       string            `json:"agent,omitempty"`
-	Name        string            `json:"name,omitempty"`
-	Line        string            `json:"line,omitempty"`
-	Extra       string            `json:"extra,omitempty"`
-	Button      string            `json:"button,omitempty"`
-	Action      string            `json:"action,omitempty"`
-	Second      string            `json:"second,omitempty"` // grey secondary text button
-	Second2     string            `json:"secondAction,omitempty"`
-	Note        string            `json:"note,omitempty"`
-	Busy        bool              `json:"busy,omitempty"`
-	Cancellable bool              `json:"cancellable,omitempty"`
-	Notice      string            `json:"notice,omitempty"` // desktop: success line shown as a toast on home
-	SwitchStatus string           `json:"switchStatus,omitempty"`
-	Data        map[string]string `json:"data,omitempty"`
+	Screen       string            `json:"screen"`
+	Agent        string            `json:"agent,omitempty"`
+	Name         string            `json:"name,omitempty"`
+	Line         string            `json:"line,omitempty"`
+	Extra        string            `json:"extra,omitempty"`
+	Button       string            `json:"button,omitempty"`
+	Action       string            `json:"action,omitempty"`
+	Second       string            `json:"second,omitempty"` // grey secondary text button
+	Second2      string            `json:"secondAction,omitempty"`
+	Note         string            `json:"note,omitempty"`
+	Busy         bool              `json:"busy,omitempty"`
+	Cancellable  bool              `json:"cancellable,omitempty"`
+	Notice       string            `json:"notice,omitempty"` // desktop: success line shown as a toast on home
+	SwitchStatus string            `json:"switchStatus,omitempty"`
+	Data         map[string]string `json:"data,omitempty"`
 }
 
 type TierOption struct {
@@ -57,15 +57,15 @@ type TierOption struct {
 }
 
 type AgentStatus struct {
-	Installed  bool         `json:"installed"`
-	Configured bool         `json:"configured"`
-	Running    bool         `json:"running"`
-	Agent      string       `json:"agent"`
-	Name       string       `json:"name"`
-	Badge      string       `json:"badge"` // 能用了 / 不能用 / 暂时用不了 / 还没接 / 还没安装 (see badgeNoCLI, badgeUnconnected)
-	State      string       `json:"state"` // ok / broken / none / nocli / stopped / disabled
-	Button     string       `json:"button"`
-	Action     string       `json:"action"`
+	Installed      bool         `json:"installed"`
+	Configured     bool         `json:"configured"`
+	Running        bool         `json:"running"`
+	Agent          string       `json:"agent"`
+	Name           string       `json:"name"`
+	Badge          string       `json:"badge"` // 能用了 / 不能用 / 暂时用不了 / 还没接 / 还没安装 (see badgeNoCLI, badgeUnconnected)
+	State          string       `json:"state"` // ok / broken / none / nocli / stopped / disabled
+	Button         string       `json:"button"`
+	Action         string       `json:"action"`
 	Note           string       `json:"note,omitempty"`
 	Tier           string       `json:"tier,omitempty"`
 	Tiers          []TierOption `json:"tiers,omitempty"`
@@ -101,15 +101,27 @@ type UsageHeatmapDay struct {
 }
 
 type UsageLogRow struct {
-	ID               int    `json:"id"`
-	CreatedAt        int64  `json:"createdAt"`
-	Model            string `json:"model"`
-	PromptTokens     int    `json:"promptTokens"`
-	CompletionTokens int    `json:"completionTokens"`
-	CostCNY          string `json:"costCny"`
-	UseTimeMs        int    `json:"useTimeMs"`
+	ID               int           `json:"id"`
+	CreatedAt        int64         `json:"createdAt"`
+	Model            string        `json:"model"`
+	Billing          *UsageBilling `json:"billing,omitempty"`
+	PromptTokens     int           `json:"promptTokens"`
+	CompletionTokens int           `json:"completionTokens"`
+	CostCNY          string        `json:"costCny"`
+	UseTimeMs        int           `json:"useTimeMs"`
 }
 
+type UsageBilling struct {
+	Semantic  string   `json:"usage_semantic,omitempty"`
+	Read      int      `json:"cache_tokens"`
+	Write     int      `json:"cache_write_tokens"`
+	Hour      int      `json:"cache_creation_tokens_1h"`
+	Five      int      `json:"cache_creation_tokens_5m"`
+	WriteCNY  *float64 `json:"display_cny_cache_write,omitempty"`
+	ReadCNY   *float64 `json:"display_cny_cache_read,omitempty"`
+	InputCNY  *float64 `json:"display_cny_input,omitempty"`
+	OutputCNY *float64 `json:"display_cny_output,omitempty"`
+}
 type UsageSnapshot struct {
 	Range            string            `json:"range"`
 	CostCNY          string            `json:"costCny"`
