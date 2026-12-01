@@ -7,7 +7,11 @@ permissions:
 jobs:
   upgrade:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        location: [default, custom]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
       - uses: actions/setup-node@v6
@@ -20,8 +24,18 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP 'beta17.exe'
           curl.exe -fSL --retry 3 'https://jieshangai.com/client-dist/downloads/jieshangai-0.2.0-beta.17-win-x64.exe' -o $installer
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
-          $proc = Start-Process -FilePath $installer -ArgumentList "/S /D=$root" -PassThru -Wait
+          $argsList = if ('${{ matrix.location }}' -eq 'custom') { "/S /D=$root" } else { '/S' }
+          $proc = Start-Process -FilePath $installer -ArgumentList $argsList -PassThru -Wait
           if ($proc.ExitCode -ne 0) { throw "Installer exited $($proc.ExitCode)" }
+          function Registration {
+            Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq '接上AI' | Select-Object -First 1
+          }
+          $reg = Registration
+          if ($reg.DisplayVersion -ne '0.2.0-beta.17') { throw 'Old version not registered' }
+          if ('${{ matrix.location }}' -eq 'default') {
+            $uninstaller = $reg.UninstallString.Trim('"')
+            $root = if ($reg.InstallLocation) { $reg.InstallLocation.Trim('"') } else { Split-Path $uninstaller }
+          }
           $exe = Get-ChildItem $root -File | Where-Object { $_.Extension -eq '.exe' -and $_.BaseName -notmatch 'engine|uninstall' } | Select-Object -First 1
           if (!$exe) { throw 'Desktop executable missing' }
           function Show-InstalledVersion {
@@ -33,14 +47,42 @@ jobs:
           $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=19222 --remote-debugging-address=127.0.0.1'
           $env:JAI_ACCEPT_EXE=$exe.FullName
           $env:JAI_ACCEPT_PROOF=Join-Path $env:RUNNER_TEMP 'upgrade-proof'
-          Start-Process -FilePath $exe.FullName
+          $original = Start-Process -FilePath $exe.FullName -PassThru
           node scripts/verify-live-windows-upgrade.mjs
-          if ($LASTEXITCODE -ne 0) { throw 'Upgrade verification failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not confirm the update in the real desktop UI' }
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $deadline = (Get-Date).AddMinutes(4)
+          $passed = $false
+          while ((Get-Date) -lt $deadline) {
+            $reg = Registration
+            $app = Get-Process -Name $exe.BaseName -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $original.Id -and $_.Path -eq $exe.FullName -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+            $binaryVersion = if (Test-Path $exe.FullName) { (Get-Item $exe.FullName).VersionInfo.ProductVersion }
+            if ($reg.DisplayVersion -eq '0.2.0-beta.18' -and $binaryVersion -eq '0.2.0-beta.18' -and $app -and $app.Responding) {
+              Write-Host "Updated registration and executable $binaryVersion. New PID $($app.Id), original PID $($original.Id), active window $($app.MainWindowTitle)"
+              $passed = $true
+              Start-Sleep -Seconds 4
+              break
+            }
+            Write-Host "Registered $($reg.DisplayVersion), disk $binaryVersion, original exited $($original.HasExited)"
+            Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object ProcessName, MainWindowTitle | Format-Table | Out-Host
+            Start-Sleep -Seconds 10
+          }
+          try {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = [Drawing.Bitmap]::new($bounds.Width,$bounds.Height)
+            $gfx = [Drawing.Graphics]::FromImage($bmp)
+            $gfx.CopyFromScreen($bounds.Location,[Drawing.Point]::Empty,$bounds.Size)
+            $bmp.Save((Join-Path $env:JAI_ACCEPT_PROOF '03-desktop-after-update.png'))
+            $gfx.Dispose()
+            $bmp.Dispose()
+          } catch { Write-Host 'Unable to capture runner screen' }
           Show-InstalledVersion
+          if (!$passed) { throw 'Could not observe the installed beta.18 executable and its automatically relaunched app window' }
       - name: Save before and after screens
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: windows-x64-upgrade-evidence
+          name: windows-x64-upgrade-evidence-${{ matrix.location }}
           path: ${{ runner.temp }}/upgrade-proof
           if-no-files-found: ignore

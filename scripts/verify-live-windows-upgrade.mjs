@@ -58,12 +58,3 @@ await old.snap('02-production-update-offer');
 await old.eval("Array.from(document.querySelectorAll('[role=dialog] button')).find(b=>b.innerText.includes('下载并更新')).click()");
 console.log('Confirmed the beta.18 update in the installed beta.17 desktop client.');
 old.close();
-const updated = await until(async function relaunchedVersion(){
-  const app = await connect();
-  if (await app.eval(footer+"?.innerText.includes('0.2.0-beta.18')")) return app;
-  app.close();
-  return false;
-},300_000);
-await updated.snap('03-relaunched-beta18');
-updated.close();
-console.log('Verified that the relaunched Windows app displays 0.2.0-beta.18.');
