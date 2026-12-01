@@ -44,6 +44,14 @@ const old = await until(connect);
 const footer = "Array.from(document.querySelectorAll('button')).find(b=>b.title.startsWith('点击')&&b.title.includes('更新'))";
 await until(async function oldVersionVisible(){return old.eval(footer+"?.innerText.includes('0.2.0-beta.17')");});
 await old.snap('01-installed-beta17');
+console.log('Verified installed beta.17. Waiting for production to advertise the signed update.');
+const manifestURL = 'https://jieshangai.com/client-dist/updates/stable/latest.json';
+await until(async function publishedRelease() {
+  const manifest = await fetch(manifestURL, {signal: AbortSignal.timeout(10_000), cache: 'no-store'}).then(r => r.json());
+  if (manifest.version === '0.2.0-beta.18') return true;
+  await delay(15_000);
+  return false;
+}, 25 * 60_000);
 await old.eval(footer+'?.click()');
 await until(async function releaseOffered(){return old.eval("document.querySelector('[role=dialog]')?.innerText.includes('更新至 0.2.0-beta.18')");});
 await old.snap('02-production-update-offer');
