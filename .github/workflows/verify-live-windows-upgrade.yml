@@ -1,0 +1,40 @@
+name: Verify live Windows upgrade from beta.17
+on:
+  push:
+    branches: [acceptance/beta18-live-upgrade]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install production beta.17 and launch its real desktop shell
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'JieshangUpgrade'
+          $installer = Join-Path $env:RUNNER_TEMP 'beta17.exe'
+          curl.exe -fSL --retry 3 'https://jieshangai.com/client-dist/downloads/jieshangai-0.2.0-beta.17-win-x64.exe' -o $installer
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $proc = Start-Process -FilePath $installer -ArgumentList "/S /D=$root" -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw "Installer exited $($proc.ExitCode)" }
+          $exe = Get-ChildItem $root -File | Where-Object { $_.Extension -eq '.exe' -and $_.BaseName -notmatch 'engine|uninstall' } | Select-Object -First 1
+          if (!$exe) { throw 'Desktop executable missing' }
+          Write-Host "Installed $($exe.Name)"
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=19222 --remote-debugging-address=127.0.0.1'
+          $env:JAI_ACCEPT_EXE=$exe.FullName
+          $env:JAI_ACCEPT_PROOF=Join-Path $env:RUNNER_TEMP 'upgrade-proof'
+          Start-Process -FilePath $exe.FullName
+          node scripts/verify-live-windows-upgrade.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Upgrade verification failed' }
+      - name: Save before and after screens
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-upgrade-evidence
+          path: ${{ runner.temp }}/upgrade-proof
+          if-no-files-found: ignore
