@@ -24,7 +24,7 @@ export function SwitchMessage({ feedback, onRetry, fallback, disabled }: {
     <div className={cn(typeClass("micro"), "min-h-[1lh] text-muted-foreground")}>
       <span role="status" aria-live="polite" aria-atomic="true" className={retry ? "text-foreground" : undefined}>{feedback?.message}</span>
       {!feedback?.message && fallback}
-      {retry && <button type="button" disabled={disabled} onClick={onRetry} className="ml-2 font-medium text-primary underline underline-offset-2">
+      {retry && <button type="button" disabled={disabled} onClick={onRetry} className="action-link ml-2 underline underline-offset-2">
         {feedback.operation === "check-tier" ? "重新检查" : feedback.operation === "sync-catalog" ? "重试同步" : "重试"}
       </button>}
     </div>

@@ -52,6 +52,7 @@ import { useFluidHover } from "@/hooks/use-fluid-hover";
 import { Elevated } from "@/lib/elevated";
 import { FluidProvider } from "@/lib/fluid-provider";
 import { fontWeights } from "@/lib/font-weight";
+import { useTheme } from "@/lib/theme";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
@@ -133,7 +134,7 @@ function AgentTabs({ value, busy, onChange }: { value: Agent; busy: boolean; onC
             className={cn(
               "relative z-10 inline-flex h-7 items-center gap-1.5 rounded-md px-3 whitespace-nowrap transition-colors duration-80 disabled:opacity-50",
               typeClass("caption"),
-              active ? "bg-active text-foreground" : "text-muted-foreground hover:text-foreground",
+              active ? "choice-active" : "choice-idle",
             )}
             style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
           >
@@ -149,6 +150,7 @@ function AgentTabs({ value, busy, onChange }: { value: Agent; busy: boolean; onC
 const message = (err: unknown, fallback: string) => (typeof err === "string" ? err : fallback);
 
 function DesktopShell() {
+  const { mode, setMode } = useTheme();
   const { t } = useTranslation();
   const shape = useShape();
   const navRef = useRef<HTMLElement>(null);
@@ -197,6 +199,9 @@ function DesktopShell() {
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
   const [dismissedView, setDismissedView] = useState("");
+  const [launchFeedback, setLaunchFeedback] = useState<{
+    action: "launch" | "launch-gui"; agent: Agent; error?: string;
+  }>();
   const [goneNotice, setGoneNotice] = useState("");
   // Bumped after each finished action so a repeated, identical notice shows again.
   const [noticeSeq, setNoticeSeq] = useState(0);
@@ -448,6 +453,7 @@ function DesktopShell() {
     }
   }
   function go(next: Page) {
+    setLaunchFeedback(undefined);
     ++panelRequestRef.current;
     if (next === "usage") lastUsageWalletRef.current = "";
     if (next === "models") lastCatalogKeyRef.current = "";
@@ -530,15 +536,21 @@ function DesktopShell() {
   }
   async function act(action: Action, agent?: Agent, confirm = false) {
     if (busy || unavailable) return;
+    const launch = agent && (action === "launch" || action === "launch-gui")
+      ? { action, agent } as const : undefined;
+    setLaunchFeedback(launch);
     const background = ["refresh", "install-suite", "update-tool", "check-updates"].includes(action);
     if (!background) setPending(true);
     setDismissedView("");
     setError("");
     try {
       applyState(await desktopAction(action, agent, confirm));
+      setLaunchFeedback(undefined);
       setNoticeSeq((n) => n + 1);
     } catch (err) {
-      setError(message(err, "操作没能完成，请再试一次。"));
+      const detail = message(err, "操作没能完成，请再试一次。");
+      if (launch) setLaunchFeedback({ ...launch, error: detail });
+      else setError(detail);
     } finally {
       if (!background) setPending(false);
     }
@@ -774,7 +786,7 @@ function DesktopShell() {
                   className={cn(
                     "relative z-10 flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-left transition-colors duration-80",
                     typeClass("body"),
-                    active ? "bg-active text-foreground" : "text-muted-foreground hover:text-foreground",
+                    active ? "choice-active" : "choice-idle",
                   )}
                   style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
                 >
@@ -1305,6 +1317,8 @@ function DesktopShell() {
           )}
           {page === "settings" && (
             <SettingsPage
+              mode={mode}
+              setMode={setMode}
               version={state?.version}
               availableVersion={availableVersion}
               clientChecking={clientChecking}
@@ -1325,17 +1339,23 @@ function DesktopShell() {
         </div>
       </main>
 
-      {notice && (
-        <div className="fixed right-5 bottom-5 z-40 w-[min(26rem,calc(100vw-2.5rem))] shadow-lg">
+      {(launchFeedback || notice) && (
+        <div className="desktop-toast fixed right-5 bottom-5 z-40 w-[min(26rem,calc(100vw-2.5rem))]">
           <Banner
-            status="success"
-            contrast="low"
+            status={launchFeedback?.error ? "error" : launchFeedback ? "info" : view?.noticeTone ?? "success"}
+            icon={launchFeedback && !launchFeedback.error ? Loader2 : undefined}
+            contrast="high"
             size="compact"
-            dismissible
+            dismissible={!launchFeedback || !!launchFeedback.error}
             dismissLabel="关闭提示"
-            onDismiss={() => setGoneNotice(noticeKey)}
+            onDismiss={() => { setLaunchFeedback(undefined); setGoneNotice(noticeKey); }}
           >
-            <BannerTitle>{notice}</BannerTitle>
+            <BannerTitle>{launchFeedback?.error || (launchFeedback ? "正在打开助手…" : notice)}</BannerTitle>
+            {launchFeedback?.error && (
+              <BannerActions>
+                <BannerAction onClick={() => void act(launchFeedback.action, launchFeedback.agent)} disabled={busy || unavailable}>重试</BannerAction>
+              </BannerActions>
+            )}
           </Banner>
         </div>
       )}

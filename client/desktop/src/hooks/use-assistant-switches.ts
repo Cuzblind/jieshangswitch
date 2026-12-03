@@ -3,7 +3,7 @@ import { desktopAction, desktopSelectModel, desktopSwitchTier, type Agent, type 
 
 type Choice =
   | { kind: "tier"; tier: string }
-  | { kind: "model"; model?: string; mode?: "cn" | "native" | "desktop" };
+  | { kind: "model"; model?: string; mode?: "cn" | "native" | "desktop"; tier?: string };
 type Operation = "apply" | "check-tier" | "sync-catalog";
 
 export interface SwitchFeedback {
@@ -57,7 +57,7 @@ export function useAssistantSwitches(state: DesktopState | undefined, blocked: b
     try {
       const next = operation !== "apply" ? await desktopAction(operation, agent)
         : choice.kind === "tier" ? await desktopSwitchTier(agent, choice.tier)
-        : await desktopSelectModel(agent, { model: choice.model, mode: choice.mode });
+        : await desktopSelectModel(agent, { model: choice.model, mode: choice.mode, tier: choice.tier });
       applyState(next);
       if (active.current.get(agent) !== request) return;
       window.clearTimeout(request.timer);

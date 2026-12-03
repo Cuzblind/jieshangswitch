@@ -27,7 +27,7 @@ const buttonVariants = cva(
     // A loading button is disabled too, but stays at full strength: aria-busy
     // marks it as working, not unavailable.
     "disabled:not-aria-busy:opacity-50 disabled:pointer-events-none",
-    "focus-visible:ring-1 focus-visible:ring-[color:var(--focus-ring,#6B97FF)]",
+    "focus-visible:ring-2 focus-visible:ring-[color:var(--focus-ring,#6B97FF)]",
   ],
   {
     variants: {
@@ -35,7 +35,7 @@ const buttonVariants = cva(
         primary: "text-background",
         secondary: "text-foreground",
         tertiary: "text-foreground",
-        ghost: "text-muted-foreground hover:text-foreground",
+        ghost: "text-[color:var(--action-ink)] hover:underline underline-offset-2",
         // Tailwind reds, with their values as fallbacks for projects that
         // haven't emitted them. A red-500 wash in both themes under a
         // red-700 label (light) or a red-400 label (dark).
@@ -121,21 +121,19 @@ interface ButtonProps
    same-color box-shadow spread fills it back out to the full bounds.
    Pressing collapses the spread, shrinking the surface by exactly 1px per
    side at any width — a scale would warp (2% of a 400px button is 8px
-   sideways but under 1px vertically). Primary's fills are opaque
-   color-mix()es. Secondary's are see-through (--tint), so it takes on the
-   surface or tinted banner under it; its fill and spread ring still never
-   double up, since an outer shadow renders only outside the surface box. */
+   sides at any width. Secondary and outlined buttons use a separate border
+   color so their edges remain visible on both themes. */
 const bgVariants: Record<string, string> = {
   primary:
     "[--btn-bg:var(--foreground)] group-hover:[--btn-bg:color-mix(in_oklab,var(--foreground)_90%,var(--background))] group-active:[--btn-bg:color-mix(in_oklab,var(--foreground)_80%,var(--background))] bg-[var(--btn-bg)] shadow-[0_0_0_1px_var(--btn-bg)] group-active:shadow-[0_0_0_0px_var(--btn-bg)]",
   secondary:
-    "[--btn-bg:var(--tint)] group-hover:[--btn-bg:var(--tint-hover)] group-active:[--btn-bg:var(--tint)] bg-[var(--btn-bg)] shadow-[0_0_0_1px_var(--btn-bg)] group-active:shadow-[0_0_0_0px_var(--btn-bg)]",
+    "[--btn-bg:var(--control-fill)] group-hover:[--btn-bg:var(--control-hover)] group-active:[--btn-bg:var(--control-fill)] bg-[var(--btn-bg)] shadow-[0_0_0_1px_var(--control-border)] group-active:shadow-[0_0_0_0px_var(--btn-bg)]",
   // The border ring is an outer 1px shadow at rest that hands off to an
   // inset 1px shadow when pressed, so the ring moves inward with the
   // surface. The translucent fill only ever reaches the ring's inner edge
   // (exactly the surface box), so it needs no spread of its own.
   tertiary:
-    "bg-transparent shadow-[0_0_0_1px_var(--border),inset_0_0_0_0px_var(--border)] group-hover:bg-hover group-active:bg-active group-active:shadow-[0_0_0_0px_var(--border),inset_0_0_0_1px_var(--border)]",
+    "bg-card shadow-[0_0_0_1px_var(--control-border),inset_0_0_0_0px_var(--control-border)] group-hover:bg-[var(--control-hover)] group-active:bg-active group-active:shadow-[0_0_0_0px_var(--control-border),inset_0_0_0_1px_var(--control-border)]",
   // Translucent fill + same-color spread never double up: outer shadows
   // render only outside the surface box.
   ghost:
@@ -166,9 +164,9 @@ const activeBgVariants: Record<string, string> = {
   primary:
     "[--btn-bg:color-mix(in_oklab,var(--foreground)_80%,var(--background))] bg-[var(--btn-bg)] shadow-[0_0_0_1px_var(--btn-bg)] group-active:shadow-[0_0_0_0px_var(--btn-bg)]",
   secondary:
-    "[--btn-bg:var(--tint)] bg-[var(--btn-bg)] shadow-[0_0_0_1px_var(--btn-bg)] group-active:shadow-[0_0_0_0px_var(--btn-bg)]",
+    "[--btn-bg:var(--control-fill)] bg-[var(--btn-bg)] shadow-[0_0_0_1px_var(--control-border)] group-active:shadow-[0_0_0_0px_var(--btn-bg)]",
   tertiary:
-    "bg-active shadow-[0_0_0_1px_var(--border),inset_0_0_0_0px_var(--border)] group-active:shadow-[0_0_0_0px_var(--border),inset_0_0_0_1px_var(--border)]",
+    "bg-active shadow-[0_0_0_1px_var(--control-border),inset_0_0_0_0px_var(--control-border)] group-active:shadow-[0_0_0_0px_var(--control-border),inset_0_0_0_1px_var(--control-border)]",
   ghost:
     "bg-active shadow-[0_0_0_1px_var(--active)] group-active:shadow-[0_0_0_0px_var(--active)]",
   destructive:
@@ -263,17 +261,7 @@ const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         <span className="relative inline-flex items-center justify-center gap-[inherit]">
           {loading ? (
             <>
-              <span className="flex items-center justify-center gap-[inherit] opacity-0">
-                {LeadingIcon && !isIconOnly && (
-                  <LeadingIcon size={iconSize} strokeWidth={2} />
-                )}
-                {label}
-                {TrailingIcon && !isIconOnly && (
-                  <TrailingIcon size={iconSize} strokeWidth={2} />
-                )}
-                {shortcutCaps}
-              </span>
-              <span className="absolute inset-0 flex items-center justify-center">
+              <span className="inline-flex items-center justify-center">
                 {/* Two arcs on one eased lap per second: they stretch while
                     turning fast and shrink back into 2 dots as they settle.
                     The offset moves half the growth so both ends move. The
@@ -298,6 +286,7 @@ const Button = forwardRef<HTMLButtonElement, ButtonProps>(
                   </g>
                 </svg>
               </span>
+              {!isIconOnly && label}
             </>
           ) : isIconOnly ? (
             <span className="[&_svg]:stroke-[1.5] [&_svg]:transition-[stroke-width] [&_svg]:duration-80 group-hover:[&_svg]:stroke-[2]">

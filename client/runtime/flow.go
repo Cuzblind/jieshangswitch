@@ -313,7 +313,7 @@ func cloneDesktopCatalog(cat *DesktopCatalogPayload) *DesktopCatalogPayload {
 }
 
 func (a *App) writeDesktopCatalog(agent, secret string, cat *DesktopCatalogPayload) (string, error) {
-	prefs := loadModelPrefs()
+	prefs := loadConnectionModelPrefs(agent, a.origin, secret)
 	return a.writeDesktopCatalogWithPrefs(agent, secret, cat, &prefs, true)
 }
 
@@ -322,7 +322,14 @@ func (a *App) writeDesktopCatalog(agent, secret string, cat *DesktopCatalogPaylo
 func (a *App) syncClaudeGUI(secret string, snapshot, gui *DesktopCatalogPayload, prefs *modelPrefs, persist bool) error {
 	err := a.syncGUIModels("claude", secret, gui)
 	snapshot.GUIModelPending = err != nil
-	changed := prefs.ClaudeGUIPending != snapshot.GUIModelPending
+	snapshot.GUIModelSynced = err == nil && gui.Enabled && gui.DefaultModel != ""
+	syncedTier := ""
+	if snapshot.GUIModelSynced {
+		syncedTier = snapshot.Tier
+	}
+	changed := prefs.scopeChanged || prefs.ClaudeTierUnconfirmed || prefs.ClaudeGUIPending != snapshot.GUIModelPending || prefs.ClaudeSyncedTier != syncedTier
+	prefs.ClaudeTierUnconfirmed = false
+	prefs.ClaudeSyncedTier = syncedTier
 	prefs.ClaudeGUIPending = snapshot.GUIModelPending
 	if persist && changed {
 		if saveErr := saveModelPrefs(*prefs); saveErr != nil {
@@ -390,12 +397,23 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 		}
 		cat.ClaudeMode = sel.mode
 		cat.ActiveModel = sel.activeModel
-		preferred := prefs.ClaudeDesktopModel
-		if preferred == "" {
-			preferred = installedClaudeDesktopModel(a.origin, secret)
+		if prefs.ClaudeDesktopModel != "" {
+			prefs.migrateDesktopModel(cat, a.origin, secret)
+			if persistFallback {
+				if err := saveModelPrefs(*prefs); err != nil {
+					return "", err
+				}
+			}
 		}
-		guiCat := claudeDesktopCatalog(cat, preferred)
+		guiCat := claudeDesktopCatalog(cat, prefs.ClaudeDesktopByTier[cat.Tier])
 		cat.DesktopModel = guiCat.DefaultModel
+		if guiCat.DefaultModel == "" {
+			if len(guiCat.Models) > 0 {
+				fallbackMsg += "请为当前线路选择桌面默认模型。"
+			}
+			// Claude uses the first entry as its default. Clear a stale menu until chosen.
+			guiCat.Models = nil
+		}
 		return fallbackMsg, a.syncClaudeGUI(secret, cat, &guiCat, prefs, persistFallback)
 	case "codex":
 		if codexNeedsReplacement(cat, *prefs) {
@@ -606,7 +624,7 @@ func (a *App) testChat(agent string) (string, time.Duration, error) {
 		if len(cat.Models) == 0 {
 			return "", 0, errors.New("当前线路暂无授权模型，请切换线路或联系管理员")
 		}
-		decorateCatalogWithPrefs(agent, cat)
+		decorateCatalogWithPrefs(agent, cat, loadModelPrefs())
 		if cat.ActiveModel != "" {
 			model = cat.ActiveModel
 		} else if cat.DefaultModel != "" {
@@ -988,24 +1006,65 @@ func (a *App) fetchReservedUsage(rangeKey string, r desktopRead) (snap *UsageSna
 
 var errTierUnconfirmed = errors.New("暂未确认切换结果，请重新检查当前线路。")
 
-// switchTier changes the connected assistant's routing tier on the gateway
-// without rewriting local config files or restarting the assistant.
+// Serialize the tier mutation with native config writes. Keep a durable
+// pending marker from just before the PUT until the new menu is synchronized.
 func (a *App) switchTier(agent, group string) (string, error) {
 	group = strings.TrimSpace(group)
 	if !validAgent(agent) || group == "" {
 		return "", errors.New("请选择有效的助手和线路")
 	}
+	a.connectionMu.Lock()
+	defer a.connectionMu.Unlock()
 	secret, ok := a.env.Configured(agent, a.origin)
 	if !ok || strings.TrimSpace(secret) == "" {
 		return "", errors.New("请先接上 " + agentName(agent) + " 再切换线路")
 	}
+	var before modelPrefs
+	if agent == "claude" {
+		before = loadModelPrefs()
+		p := loadConnectionModelPrefs(agent, a.origin, secret)
+		if p.ClaudeDesktopModel != "" {
+			// Recover the tier that owned the legacy choice before the PUT.
+			if p.ClaudeSyncedTier != "" && !p.ClaudeGUIPending && !p.ClaudeTierUnconfirmed {
+				p.setDesktopModel(p.ClaudeSyncedTier, p.ClaudeDesktopModel)
+			} else {
+				current, err := a.fetchDesktopCatalog(secret)
+				if err != nil {
+					return "", err
+				}
+				p.migrateDesktopModel(current, a.origin, secret)
+			}
+		}
+		p.ClaudeTierUnconfirmed = true
+		if err := saveModelPrefs(p); err != nil {
+			return "", err
+		}
+	}
+	tm, err := a.requestDesktopTier(secret, group)
+	if err != nil {
+		if agent == "claude" && !errors.Is(err, errTierUnconfirmed) {
+			if restoreErr := saveModelPrefs(before); restoreErr != nil {
+				return "", errors.Join(err, restoreErr)
+			}
+		}
+		if errors.Is(err, errTierUnconfirmed) {
+			// In-flight reads that began before an ambiguous PUT may carry
+			// the old tier. They must never clear the pending marker.
+			a.applyDesktopTierLocked(agent, tierMeta{})
+		}
+		return "", err
+	}
+	return a.applyDesktopTierLocked(agent, tm), nil
+}
+
+func (a *App) requestDesktopTier(secret, group string) (tierMeta, error) {
 	payload, _ := json.Marshal(map[string]string{"group": group})
 	req, _ := http.NewRequest(http.MethodPut, a.origin+"/api/install/tier", bytes.NewReader(payload))
 	req.Header.Set("Authorization", "Bearer "+secret)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.env.HTTP.Do(req)
 	if err != nil {
-		return "", errTierUnconfirmed
+		return tierMeta{}, errTierUnconfirmed
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -1020,26 +1079,31 @@ func (a *App) switchTier(agent, group string) (string, error) {
 	}
 	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out)
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout {
-		return "", errTierUnconfirmed
+		return tierMeta{}, errTierUnconfirmed
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if resp.StatusCode != http.StatusOK || decodeErr != nil || out.Success == nil || (*out.Success && strings.TrimSpace(out.Data.Tier) == "") {
-			return "", errTierUnconfirmed
+			return tierMeta{}, errTierUnconfirmed
 		}
 	}
 	if resp.StatusCode != http.StatusOK || !*out.Success {
 		if msg := strings.TrimSpace(out.Message); msg != "" {
-			return "", errors.New(msg)
+			return tierMeta{}, errors.New(msg)
 		}
-		return "", errors.New("线路切换失败，请重试。")
+		return tierMeta{}, errors.New("线路切换失败，请重试。")
 	}
-	return a.applyDesktopTier(agent, tierMeta{tier: out.Data.Tier, tiers: out.Data.Tiers, locked: out.Data.TierLocked, lockReason: out.Data.TierLockReason}), nil
+	return tierMeta{tier: out.Data.Tier, tiers: out.Data.Tiers, locked: out.Data.TierLocked, lockReason: out.Data.TierLockReason}, nil
 }
 
 func (a *App) applyDesktopTier(agent string, tm tierMeta) string {
+	a.connectionMu.Lock()
+	defer a.connectionMu.Unlock()
+	return a.applyDesktopTierLocked(agent, tm)
+}
+
+func (a *App) applyDesktopTierLocked(agent string, tm tierMeta) string {
 	// Reject reads started on the previous tier, but retain the other
 	// assistant's published catalog and the current wallet's balance.
-	a.connectionMu.Lock()
 	a.mu.Lock()
 	a.walletEpoch++
 	a.usage = nil
@@ -1059,7 +1123,6 @@ func (a *App) applyDesktopTier(agent string, tm tierMeta) string {
 		}
 	}
 	a.mu.Unlock()
-	a.connectionMu.Unlock()
 	label := tm.tier
 	for _, t := range tm.tiers {
 		if t.Name == tm.tier && t.Label != "" {

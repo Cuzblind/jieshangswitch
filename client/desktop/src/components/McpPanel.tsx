@@ -491,7 +491,7 @@ export function McpPanel({
                       className={cn(
                         "relative z-10 inline-flex h-7 items-center rounded-md px-3 whitespace-nowrap transition-colors duration-80",
                         typeClass("caption"),
-                        active ? "bg-active text-foreground" : "text-muted-foreground hover:text-foreground",
+                        active ? "choice-active" : "choice-idle",
                       )}
                       style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
                     >

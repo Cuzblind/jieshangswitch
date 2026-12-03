@@ -735,6 +735,7 @@ describe("desktop assistant flow", () => {
       version: 1,
       agent: "claude_code",
       tier: "stable",
+      desktop_model: "claude-sonnet-5-5",
       default_model: "claude-sonnet-5-5",
       active_model: "claude-sonnet-5-5",
       claude_mode: "native",

@@ -530,6 +530,24 @@ func TestDesktopBalanceMetaUsageAndCatalogLoad(t *testing.T) {
 	}
 }
 
+func TestDesktopPickerUsesTierCapabilityForEveryBrand(t *testing.T) {
+	route, unsupported := "claude-jieshang-example", ""
+	cat := DesktopCatalogPayload{Enabled: true, Models: []DesktopCatalogModel{
+		{ID: "partner-chat", DesktopID: &route},
+		{ID: "claude-sonnet", DesktopID: &unsupported},
+		{ID: "claude-haiku"}, // Older gateway with no capability field.
+	}}
+	menu := claudeDesktopCatalog(&cat, "partner-chat")
+	if len(menu.Models) != 2 || menu.DefaultModel != "partner-chat" {
+		t.Fatalf("unexpected eligible models: %+v", menu)
+	}
+	cat.Models[0].DesktopID = &unsupported
+	menu = claudeDesktopCatalog(&cat, "partner-chat")
+	if len(menu.Models) != 1 || menu.DefaultModel != "claude-haiku" {
+		t.Fatalf("stale model after tier change: %+v", menu)
+	}
+}
+
 func TestDesktopSelectModelCnModeAndTierAutoFallback(t *testing.T) {
 	var publishOpus, withdrawCatalog atomic.Bool
 	home := t.TempDir()
@@ -633,7 +651,7 @@ func TestDesktopSelectModelCnModeAndTierAutoFallback(t *testing.T) {
 						{"id": "claude-sonnet-5-5", "display_name": "claude-sonnet-5-5", "vendor": "Anthropic", "is_latest": true},
 						{"id": "claude-opus-4-6", "display_name": "claude-opus-4-6", "vendor": "Anthropic", "is_latest": true},
 						{"id": "claude-haiku-4-5", "display_name": "claude-haiku-4-5", "vendor": "Anthropic", "is_latest": true},
-						{"id": "deepseek-v3.2", "display_name": "deepseek-v3.2", "vendor": "DeepSeek", "is_cn_alternative": true},
+						{"id": "deepseek-v3.2", "desktop_id": "claude-jieshang-646565707365656b2d76332e32", "display_name": "deepseek-v3.2", "vendor": "DeepSeek", "is_cn_alternative": true},
 					},
 				},
 			})
@@ -707,6 +725,17 @@ func TestDesktopSelectModelCnModeAndTierAutoFallback(t *testing.T) {
 	if profile["inferenceModels"].([]any)[0].(map[string]any)["name"] != "claude-sonnet-5-5" || readEnv()["ANTHROPIC_MODEL"] != "deepseek-v3.2" {
 		t.Fatal("GUI used stale model")
 	}
+	if err := app.DesktopAction(DesktopRequest{Action: "select-model", Agent: "claude", Mode: "desktop", Model: "deepseek-v3.2"}); err != nil {
+		t.Fatal(err)
+	}
+	profile, err = readJSONObject(desktopGUIFiles()[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := profile["inferenceModels"].([]any)[0].(map[string]any)
+	if first["name"] != "claude-jieshang-646565707365656b2d76332e32" || first["labelOverride"] != "deepseek-v3.2" || loadModelPrefs().ClaudeDesktopByTier["balanced"] != "deepseek-v3.2" {
+		t.Fatalf("wrong desktop routing entry or preference: %v", first)
+	}
 	// 2) Switch tier to 优选 (stable, no deepseek) -> auto-fallbacks to native 3-slot Claude!
 	if err := app.DesktopAction(DesktopRequest{Action: "switch-tier", Agent: "claude", Tier: "stable"}); err != nil {
 		t.Fatalf("switch-tier stable failed: %v", err)
@@ -755,6 +784,106 @@ func TestDesktopSelectModelCnModeAndTierAutoFallback(t *testing.T) {
 	for _, key := range []string{"ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"} {
 		if _, remains := env[key]; remains {
 			t.Errorf("%s survived catalog withdrawal", key)
+		}
+	}
+}
+
+// Run through the action boundary with the same models on different tiers.
+func TestDesktopTierDefaultsSurviveRestartAndWithdrawal(t *testing.T) {
+	const sonnet, opus = "claude-sonnet", "claude-opus"
+	tier, phase := "balanced", "normal"
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/install/tier" {
+			var req struct{ Group string }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			tier = req.Group
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]string{"tier": tier}})
+			return
+		}
+		cat := DesktopCatalogPayload{Enabled: true, Tier: tier, DefaultModel: sonnet, Models: []DesktopCatalogModel{{ID: sonnet}, {ID: opus}}}
+		switch phase {
+		case "costly":
+			cat.DefaultModel = opus
+		case "withdraw":
+			cat.Models = []DesktopCatalogModel{{ID: sonnet}, {ID: "claude-haiku"}}
+		case "unrecommended":
+			cat.DefaultModel = "unsupported"
+			cat.Models = []DesktopCatalogModel{{ID: sonnet}, {ID: "claude-haiku"}}
+		case "empty":
+			cat.Models = []DesktopCatalogModel{{ID: "cli-only"}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": cat})
+	}))
+	defer gw.Close()
+	app, _ := testDesktopApp(t, gw)
+	old := TestOrigin
+	TestOrigin = gw.URL
+	defer func() { TestOrigin = old }()
+	app.env.Configured = func(string, string) (string, bool) { return fakeKey, true }
+	app.env.SyncGUIModels = func(agent, origin, secret string, cat *DesktopCatalogPayload) error {
+		return configureDesktopGUIWithCatalog(agent, origin, secret, cat, nil)
+	}
+	launched := false
+	app.env.LaunchGUI = func(string, string, string) error { launched = true; return nil }
+	action := func(request DesktopRequest) {
+		t.Helper()
+		request.Agent = "claude"
+		if err := app.DesktopAction(request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want string, synced bool) {
+		t.Helper()
+		action(DesktopRequest{Action: "catalog-load"})
+		cat := app.DesktopState().Catalogs["claude"]
+		if cat.DesktopModel != want || cat.GUIModelSynced != synced {
+			t.Fatalf("tier %s: default %q synced %v, want %q %v", cat.Tier, cat.DesktopModel, cat.GUIModelSynced, want, synced)
+		}
+	}
+	check(sonnet, false)
+	action(DesktopRequest{Action: "select-model", Mode: "desktop", Tier: tier, Model: opus})
+	check(opus, true)
+	for _, next := range []string{"economy", "stable", "balanced"} {
+		action(DesktopRequest{Action: "switch-tier", Tier: next})
+		want := sonnet
+		if next == "balanced" {
+			want = opus
+		}
+		check(want, true)
+	}
+	app = NewDesktop(app.env, "test")
+	check(opus, true)
+	if err := app.DesktopAction(DesktopRequest{Agent: "claude", Action: "select-model", Mode: "desktop", Tier: "stable", Model: sonnet}); err == nil {
+		t.Fatal("accepted a selection from an outdated tier")
+	}
+	action(DesktopRequest{Action: "switch-tier", Tier: "economy"})
+	phase = "costly"
+	action(DesktopRequest{Action: "launch-gui"})
+	if launched || app.getView().Screen != "confirm" {
+		t.Fatal("expected Opus price confirmation")
+	}
+	action(DesktopRequest{Action: "launch-gui", Confirm: true})
+	if !launched {
+		t.Fatal("approved launch did not proceed")
+	}
+	phase = "normal"
+	action(DesktopRequest{Action: "sync-catalog"})
+	check(sonnet, true)
+	action(DesktopRequest{Action: "switch-tier", Tier: "balanced"})
+	launched = false
+	phase = "withdraw"
+	check(sonnet, false)
+	action(DesktopRequest{Action: "sync-catalog"})
+	check(sonnet, true)
+	for _, next := range []string{"unrecommended", "empty"} {
+		phase = next
+		action(DesktopRequest{Action: "sync-catalog"})
+		check("", false)
+		if err := app.DesktopAction(DesktopRequest{Agent: "claude", Action: "launch-gui"}); err == nil || launched {
+			t.Fatal("launched without a valid default")
+		}
+		if installedClaudeDesktopModel(gw.URL, fakeKey) != "" {
+			t.Fatal("stale menu remained installed")
 		}
 	}
 }

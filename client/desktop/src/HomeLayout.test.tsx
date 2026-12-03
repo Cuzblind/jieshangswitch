@@ -59,6 +59,30 @@ beforeEach(() => {
 });
 
 describe("home layout", () => {
+  it("shows the whole compatible tier menu and distinguishes available from synced", async () => {
+    const state = fixture({ catalogs: { claude: {
+      enabled: true, agent: "claude", version: 1, tier: "vip", tier_label: "省钱",
+      default_model: "claude-haiku", desktop_model: "claude-haiku",
+      models: [
+        { id: "claude-haiku", display_name: "Claude Haiku" },
+        { id: "deepseek-v3.2", display_name: "DeepSeek V3.2", desktop_id: "claude-jieshang-test", visibility: "hide" },
+        { id: "cli-only", desktop_id: "" },
+      ],
+    } } });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const panel = within(await screen.findByRole("region", { name: "桌面默认模型" }));
+    expect(panel.getByText("本档可用 2 款 · 待同步")).toBeVisible();
+    await userEvent.click(panel.getByRole("button", { name: "查看清单" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "省钱线路 · 桌面模型" }));
+    expect(dialog.getAllByRole("listitem")).toHaveLength(2);
+    expect(dialog.getByText("当前默认")).toBeVisible();
+    await userEvent.type(dialog.getByRole("textbox"), "DEEP");
+    expect(dialog.getAllByRole("listitem")).toHaveLength(1);
+    expect(dialog.getByRole("button", { name: "将 DeepSeek V3.2 设为默认" })).toBeEnabled();
+  });
+
   it("offers workspace repair on installed Windows Claude and keeps the CLI available", async () => {
     const state = fixture({ os: "Windows 11", tools: [tool({ workspace: { state: "disabled", detail: "需要启用虚拟机平台" } }), tool({ agent: "codex" })] });
     api.state.mockResolvedValue(state);

@@ -9,7 +9,7 @@ import { Elevated } from "@/lib/elevated";
 import { fontWeights } from "@/lib/font-weight";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
-import { useTheme, type ThemeMode } from "@/lib/theme";
+import type { ThemeMode } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "react-i18next";
 
@@ -42,6 +42,8 @@ function SettingRow({
 }
 
 export function SettingsPage({
+  mode,
+  setMode,
   version,
   availableVersion,
   clientChecking,
@@ -58,6 +60,8 @@ export function SettingsPage({
   onCopyReport,
   onRestore,
 }: {
+  mode: ThemeMode;
+  setMode: (mode: ThemeMode) => void;
   version?: string;
   availableVersion: string;
   clientChecking: boolean;
@@ -74,7 +78,6 @@ export function SettingsPage({
   onCopyReport?: () => void;
   onRestore: () => void;
 }) {
-  const { mode, setMode } = useTheme();
   const { t } = useTranslation();
   const shape = useShape();
   const themeGroupRef = useRef<HTMLDivElement>(null);
@@ -109,7 +112,7 @@ export function SettingsPage({
                     className={cn(
                       "relative z-10 inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 whitespace-nowrap transition-colors duration-80",
                       typeClass("caption"),
-                      active ? "bg-active text-foreground" : "text-muted-foreground hover:text-foreground",
+                      active ? "choice-active" : "choice-idle",
                     )}
                     style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
                   >

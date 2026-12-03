@@ -44,6 +44,7 @@ type View struct {
 	Busy         bool              `json:"busy,omitempty"`
 	Cancellable  bool              `json:"cancellable,omitempty"`
 	Notice       string            `json:"notice,omitempty"` // desktop: success line shown as a toast on home
+	NoticeTone   string            `json:"noticeTone,omitempty"`
 	SwitchStatus string            `json:"switchStatus,omitempty"`
 	Data         map[string]string `json:"data,omitempty"`
 }

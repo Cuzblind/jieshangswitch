@@ -1,3 +1,4 @@
+import { DesktopModelPicker } from "./DesktopModelPicker";
 import { SwitchLabel, SwitchMessage } from "./SwitchFeedback";
 import { switchPending, type SwitchFeedback } from "@/hooks/use-assistant-switches";
 import { useRef } from "react";
@@ -136,6 +137,9 @@ function ComponentRow({
 }
 
 const TIER_SHORT_LABELS: Record<string, string> = {
+  vip: "省钱",
+  default: "均衡",
+  svip: "优选",
   economy: "省钱",
   balanced: "均衡",
   stable: "优选",
@@ -214,7 +218,9 @@ function TierSelector({
     );
   }
 
-  if (list.length <= 1 || !onSwitchTier) return null;
+  if (list.length <= 1 || !onSwitchTier) {
+    return activeLabel ? <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 text-xs"><span>当前线路</span><strong>{activeLabel}</strong></div> : null;
+  }
 
   return (
     <div className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70">
@@ -259,8 +265,8 @@ function TierSelector({
                 "relative z-10 flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap active:scale-[0.97] aria-busy:ring-1 aria-busy:ring-primary disabled:not-aria-busy:opacity-50",
                 typeClass("caption"),
                 active
-                  ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border"
-                  : "text-muted-foreground hover:text-foreground",
+                  ? "choice-active"
+                  : "choice-idle",
               )}
               style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
             >
@@ -309,7 +315,7 @@ export function AssistantCard({
   act: (action: Action, agent?: Agent) => void;
   cancelInstall: (agent?: Agent) => void;
   onSwitchTier?: (agent: Agent, tier: string) => void;
-  onSelectModel?: (agent: Agent, opts: { model?: string; mode?: "native" | "cn" | "desktop" }) => void;
+  onSelectModel?: (agent: Agent, opts: { model?: string; mode?: "native" | "cn" | "desktop"; tier?: string }) => void;
   onOpenModels?: (agent: Agent) => void;
 }) {
   const s = state?.statuses?.find((item) => item.agent === agent);
@@ -317,8 +323,13 @@ export function AssistantCard({
   const task = state?.installTasks?.find((item) => item.agent === agent);
   const switching = switchPending(feedback);
   const recovering = feedback?.phase !== "done" && (feedback?.operation === "check-tier" || feedback?.operation === "sync-catalog");
-  const catalog = recovering && feedback?.choice.kind === "tier" ? undefined : state?.catalogs?.[agent] ?? (switching ? feedback?.previousCatalog : undefined);
-  const modelFeedback = feedback?.choice.kind === "model" && feedback.operation === "apply" ? feedback : undefined;
+  const currentCatalog = state?.catalogs?.[agent];
+  const unknownTier = recovering && feedback?.choice.kind === "tier" && !(feedback.operation === "sync-catalog" && currentCatalog?.gui_model_pending);
+  const catalog = unknownTier ? undefined : currentCatalog ?? (switching ? feedback?.previousCatalog : undefined);
+  const catalogTier = catalog?.tier_label || s?.tiers?.find(t => t.name === catalog?.tier)?.label || TIER_SHORT_LABELS[catalog?.tier || ""];
+  const appliedModel = feedback?.choice.kind === "model" && feedback.operation === "apply" ? feedback : undefined;
+  const desktopFeedback = appliedModel?.choice.kind === "model" && appliedModel.choice.mode === "desktop" ? appliedModel : undefined;
+  const modelFeedback = desktopFeedback ? undefined : appliedModel;
   const modelChoice = modelFeedback?.choice.kind === "model" ? modelFeedback.choice : undefined;
   const retryDisabled = busy || unavailable || !!task?.busy;
   const checking = tool?.inspected === false;
@@ -565,11 +576,11 @@ export function AssistantCard({
               </div>
             )}
 
-            {ready && s && ((s.tiers && s.tiers.length > 1 && onSwitchTier) || s.tierLocked) && (
+            {ready && s && (s.tier || catalog?.tier || s.tiers?.length || s.tierLocked) ? (
               <TierSelector
                 agent={agent}
                 name={name}
-                tier={s.tier}
+                tier={s.tier || catalog?.tier}
                 tiers={s.tiers}
                 tierLocked={s.tierLocked}
                 tierLockReason={s.tierLockReason}
@@ -579,7 +590,7 @@ export function AssistantCard({
                 recoveryDisabled={retryDisabled}
                 onSwitchTier={onSwitchTier}
               />
-            )}
+            ) : null}
 
             {feedback?.operation === "sync-catalog" && (
               <div className="rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70">
@@ -590,21 +601,16 @@ export function AssistantCard({
             {feedback?.operation !== "sync-catalog" && ready && agent === "claude" && catalog?.gui_model_pending && (
               <div className="flex items-center justify-between gap-2 text-xs" role="status">
                 <span>CLI 已更新 · 桌面版待同步</span>
-                <button type="button" disabled={retryDisabled} className="underline" onClick={() => act("launch-gui", agent)}>已退出，重新同步并打开</button>
+                <button type="button" disabled={retryDisabled} className="rounded-md border border-[var(--control-border)] px-2 py-1 font-medium" onClick={() => act(catalog.desktop_model ? "launch-gui" : "sync-catalog", agent)}>
+                  {catalog.desktop_model ? "已退出，重新同步并打开" : "重试同步"}
+                </button>
               </div>
             )}
-            {ready && agent === "claude" && catalog?.enabled && catalog.desktop_model && onSelectModel && (
-              <label className="flex items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 text-xs">
-                <span className="shrink-0">桌面版{catalog.tier_label && ` · ${catalog.tier_label}`}</span>
-                <select className="min-w-0 max-w-full bg-transparent" aria-label="桌面版默认模型"
-                  disabled={busy || unavailable} value={catalog.desktop_model}
-                  onChange={event => onSelectModel("claude", { mode: "desktop", model: event.target.value })}>
-                  {catalog.models.filter(m => m.id.startsWith("claude-") && !m.is_cn_alternative).map(m => (
-                    <option key={m.id} value={m.id}>{m.id}{m.price_label && ` · ${m.price_label}`}</option>
-                  ))}
-                </select>
-              </label>
+            {ready && agent === "claude" && catalog && onSelectModel && (
+              <DesktopModelPicker key={catalog.tier} catalog={catalog} tierLabel={catalogTier} disabled={off || !!unknownTier || !!task?.busy}
+                onSelect={model => onSelectModel(agent, { mode: "desktop", model, tier: catalog.tier })} />
             )}
+            {desktopFeedback && <SwitchMessage feedback={desktopFeedback} onRetry={onRetry} disabled={retryDisabled} />}
             {ready && agent === "claude" && catalog?.enabled && onSelectModel && (() => {
               const cnAlts = catalog.cn_alternatives ?? [];
               const activeModel = catalog.active_model || catalog.default_model;
@@ -625,14 +631,15 @@ export function AssistantCard({
                           </span>
                         )}
                         {onOpenModels && (
-                          <button
+                          <Button
                             type="button"
+                            variant="tertiary"
+                            size="compact"
                             disabled={busy || unavailable}
                             onClick={() => onOpenModels("claude")}
-                            className={cn(typeClass("micro"), "shrink-0 text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-50")}
                           >
-                            换模型 →
-                          </button>
+                            更换模型
+                          </Button>
                         )}
                       </div>
                     </div>
@@ -652,7 +659,7 @@ export function AssistantCard({
                         className={cn(
                           "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap active:scale-[0.97] aria-busy:ring-1 aria-busy:ring-primary disabled:not-aria-busy:opacity-50",
                           typeClass("caption"),
-                          !isCn ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
+                          !isCn ? "choice-active" : "choice-idle",
                         )}
                         style={{ fontVariationSettings: !isCn ? fontWeights.semibold : fontWeights.normal }}
                       >
@@ -669,7 +676,7 @@ export function AssistantCard({
                         className={cn(
                           "flex h-7 flex-1 items-center justify-center rounded-md px-2 whitespace-nowrap active:scale-[0.97] aria-busy:ring-1 aria-busy:ring-primary disabled:not-aria-busy:opacity-50",
                           typeClass("caption"),
-                          isCn ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
+                          isCn ? "choice-active" : "choice-idle",
                         )}
                         style={{ fontVariationSettings: isCn ? fontWeights.semibold : fontWeights.normal }}
                       >
@@ -697,8 +704,8 @@ export function AssistantCard({
                                 "rounded-md border px-2 py-0.5 font-mono active:scale-[0.97] aria-busy:ring-1 aria-busy:ring-primary disabled:not-aria-busy:opacity-50",
                                 typeClass("micro"),
                                 picked
-                                  ? "border-primary/40 bg-active text-foreground"
-                                  : "border-border bg-background text-muted-foreground hover:text-foreground",
+                                  ? "choice-active"
+                                  : "border-[var(--control-border)] choice-idle",
                               )}
                             >
                               <SwitchLabel spin={modelFeedback?.phase === "slow" && modelChoice?.model === alt.id}>{alt.id}</SwitchLabel>
@@ -715,16 +722,17 @@ export function AssistantCard({
               return (
                 <div className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70">
                   <div className="flex items-center justify-between gap-2">
-                    <span className={cn(typeClass("caption"), "text-muted-foreground")}>当前主力</span>
+                    <span className={cn(typeClass("caption"), "text-muted-foreground")}>命令行模型</span>
                     {onOpenModels && (
-                      <button
+                      <Button
                         type="button"
+                        variant="tertiary"
+                        size="compact"
                         disabled={busy || unavailable}
                         onClick={() => onOpenModels("claude")}
-                        className={cn(typeClass("micro"), "text-muted-foreground hover:text-foreground disabled:opacity-50")}
                       >
-                        换模型 →
-                      </button>
+                        更换模型
+                      </Button>
                     )}
                   </div>
                   <span className={cn(typeClass("caption"), "truncate font-mono text-foreground")}>
@@ -740,14 +748,15 @@ export function AssistantCard({
                 <div className="flex items-center justify-between gap-2">
                   <span className={cn(typeClass("caption"), "text-muted-foreground")}>当前默认模型</span>
                   {onOpenModels && (
-                    <button
+                    <Button
                       type="button"
+                      variant="tertiary"
+                      size="compact"
                       disabled={busy || unavailable}
                       onClick={() => onOpenModels("codex")}
-                      className={cn(typeClass("micro"), "text-muted-foreground hover:text-foreground disabled:opacity-50")}
                     >
-                      换模型 →
-                    </button>
+                      更换模型
+                    </Button>
                   )}
                 </div>
                 <span className={cn(typeClass("caption"), "truncate font-mono text-foreground")}>
@@ -765,7 +774,7 @@ export function AssistantCard({
                   className="primary flex-1"
                   variant="primary"
                   leadingIcon={Play}
-                  disabled={off || !!task?.busy}
+                  disabled={off || !!task?.busy || (agent === "claude" && (!!recovering || (!!catalog && !catalog.desktop_model)))}
                   onClick={() => act("launch-gui", agent)}
                 >
                   打开桌面版

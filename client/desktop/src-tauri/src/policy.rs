@@ -218,6 +218,11 @@ pub fn skill_dir_fits(dir: &str) -> bool {
     dir.chars().count() <= 64 && dir.len() <= 256
 }
 
+// The gateway accepts canonical desktop model IDs of up to 255 UTF-8 bytes.
+pub fn model_id_fits(model: &str) -> bool {
+    model.len() <= 255
+}
+
 pub fn valid_agent(agent: &str) -> bool {
     matches!(agent, "claude" | "codex")
 }
@@ -274,6 +279,12 @@ pub fn parse_deep_link(raw: &str) -> Result<DeepLink, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_model_ids_match_the_gateway_byte_limit() {
+        assert!(model_id_fits(&"m".repeat(129)));
+        assert!(model_id_fits(&"模".repeat(85)));
+        assert!(!model_id_fits(&("模".repeat(85) + "x")));
+    }
     #[test]
     fn rejects_provider_imports_and_origin_injection() {
         for raw in [

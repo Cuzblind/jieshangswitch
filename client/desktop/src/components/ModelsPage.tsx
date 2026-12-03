@@ -247,8 +247,8 @@ export function ModelsPage({
               className={cn(
                 "rounded-md border px-2.5 py-1 text-xs font-medium transition-none",
                 effectiveFilterMode === tab.id
-                  ? "border-primary bg-primary text-primary-foreground"
-                  : "border-border bg-surface-1 text-muted-foreground hover:text-foreground",
+                  ? "choice-active"
+                  : "border-[var(--control-border)] choice-idle",
               )}
             >
               {tab.label}
@@ -389,7 +389,7 @@ export function ModelsPage({
                               type="button"
                               aria-label={`复制模型 ID ${m.id}`}
                               onClick={() => void copyModelId(m.id)}
-                              className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-hover hover:text-foreground"
+                              className="inline-flex size-7 shrink-0 items-center justify-center rounded text-[color:var(--action-ink)] hover:bg-hover"
                             >
                               {copiedId === m.id ? <Check size={12} className="text-success" aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
                             </button>

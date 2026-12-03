@@ -221,13 +221,24 @@ func (a *App) DesktopState() DesktopState {
 	}
 }
 
-func (a *App) desktopOpusConfirmation() string {
+func (a *App) desktopOpusConfirmation(tier, scope string) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.view.Screen == "confirm" && a.view.Action == "launch-gui" {
+	if a.view.Screen == "confirm" && a.view.Action == "launch-gui" && a.view.Data["tier"] == tier && a.view.Data["scope"] == scope {
 		return a.view.Note
 	}
 	return ""
+}
+
+func (a *App) saveDesktopOpusApproval(secret, tier, model string) error {
+	a.connectionMu.Lock()
+	defer a.connectionMu.Unlock()
+	if current, ok := a.env.Configured("claude", a.origin); !ok || current != secret {
+		return errors.New("接入账号已变更，请重新确认桌面模型")
+	}
+	prefs := loadConnectionModelPrefs("claude", a.origin, secret)
+	prefs.approveDesktopOpus(tier, model)
+	return saveModelPrefs(prefs)
 }
 
 func (a *App) refreshDesktopBalance() error {
@@ -316,7 +327,7 @@ func (a *App) finishDesktopConnection(agent string) {
 	if guiAutoStarted && a.getView().Screen == "home" {
 		a.setView(View{
 			Screen: "home", Agent: agent,
-			Notice: agentName(agent) + " 已接通，正在后台为你安装官方桌面版……",
+			NoticeTone: "info", Notice: agentName(agent) + " 已接通，正在后台为你安装官方桌面版……",
 		})
 	}
 	a.desktopRefresh()
@@ -571,7 +582,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if err := a.env.Launch(r.Agent, a.secretFor(r.Agent)); err != nil {
 			return errors.New("没能打开助手，请再试一次或联系客服")
 		}
-		a.setView(View{Screen: "home", Agent: r.Agent, Notice: "已请求打开 " + agentName(r.Agent) + "，请在新窗口中继续。"})
+		a.setView(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开 " + agentName(r.Agent) + "，请在新窗口中继续。"})
 	case "check-workspace", "enable-workspace":
 		if r.Agent != "claude" || a.env.GOOS != "windows" || a.env.WorkspaceCheck == nil {
 			return errors.New("此操作仅适用于 Windows 上的 Claude 桌面版")
@@ -593,37 +604,47 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if r.Agent == "claude" {
 			err := a.loadDesktopCatalog(r.Agent, secret, true)
 			// Opening an existing, synchronized setup still works offline.
-			if err != nil && !(errors.Is(err, errNetwork) && !loadModelPrefs().ClaudeGUIPending) {
+			prefs := loadConnectionModelPrefs(r.Agent, a.origin, secret)
+			if err != nil && !(errors.Is(err, errNetwork) && !prefs.ClaudeGUIPending && !prefs.ClaudeTierUnconfirmed) {
 				return fmt.Errorf("桌面模型同步失败：%w", err)
 			}
 			a.mu.Lock()
 			catalog := a.catalogs["claude"]
 			a.mu.Unlock()
-			if catalog == nil && err != nil {
-				cached := installedClaudeDesktopModel(a.origin, secret)
-				if cached == "" || (strings.Contains(strings.ToLower(cached), "opus") && loadModelPrefs().ClaudeDesktopModel != cached) {
+			if err != nil {
+				cached := offlineClaudeDesktopModel(a.origin, secret)
+				if cached == "" || prefs.ClaudeSyncedTier == "" {
 					return errors.New("无法确认桌面模型，请联网刷新后再打开")
+				}
+				if catalog != nil {
+					gui := claudeDesktopCatalog(catalog, prefs.ClaudeDesktopByTier[catalog.Tier])
+					if catalog.Tier != prefs.ClaudeSyncedTier || !desktopMenuSynced(a.origin, secret, &gui) {
+						return errors.New("当前线路的桌面清单待同步，请联网刷新后再打开")
+					}
+				} else if strings.Contains(strings.ToLower(cached), "opus") && !prefs.desktopOpusApproved(prefs.ClaudeSyncedTier, cached) {
+					return errors.New("无法确认桌面模型价格，请联网刷新后再打开")
 				}
 			}
 			if catalog != nil {
 				model := catalog.DesktopModel
 				if model == "" {
+					if gui := claudeDesktopCatalog(catalog, ""); catalog.Enabled && len(gui.Models) > 0 {
+						return errors.New("请先为当前线路选择桌面默认模型")
+					}
 					return errors.New("当前线路没有可用的 Claude 桌面模型，请使用命令行或切换线路")
 				}
-				if strings.Contains(strings.ToLower(model), "opus") && loadModelPrefs().ClaudeDesktopModel != model {
-					if !r.Confirm || a.desktopOpusConfirmation() != model {
+				if strings.Contains(strings.ToLower(model), "opus") && !prefs.desktopOpusApproved(catalog.Tier, model) {
+					if !r.Confirm || a.desktopOpusConfirmation(catalog.Tier, prefs.ClaudeScope) != model {
 						price := ""
 						for _, m := range catalog.Models {
 							if m.ID == model && m.InputCNY != nil && m.OutputCNY != nil {
 								price = fmt.Sprintf("，每百万 token 输入 ¥%.2f、输出 ¥%.2f，缓存另计", *m.InputCNY, *m.OutputCNY)
 							}
 						}
-						a.setView(View{Screen: "confirm", Agent: "claude", Line: "桌面版将使用 " + model + price, Note: model, Button: "使用此模型打开", Action: "launch-gui", Second: "取消", Second2: "home"})
+						a.setView(View{Screen: "confirm", Agent: "claude", Line: "桌面版将使用 " + model + price, Note: model, Data: map[string]string{"tier": catalog.Tier, "scope": prefs.ClaudeScope}, Button: "使用此模型打开", Action: "launch-gui", Second: "取消", Second2: "home"})
 						return nil
 					}
-					prefs := loadModelPrefs()
-					prefs.ClaudeDesktopModel = model
-					if err := saveModelPrefs(prefs); err != nil {
+					if err := a.saveDesktopOpusApproval(secret, catalog.Tier, model); err != nil {
 						return err
 					}
 				}
@@ -638,7 +659,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			}
 			return err
 		}
-		a.setView(View{Screen: "home", Agent: r.Agent, Notice: "已请求打开官方桌面版，请在新窗口中继续。"})
+		a.setView(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开官方桌面版，请在新窗口中继续。"})
 	case "check":
 		a.setView(working(r.Agent, "正在检查连接……"))
 		err := a.checkConnection(r.Agent, a.secretFor(r.Agent))
@@ -715,6 +736,9 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if !ok || secret == "" {
 			return errors.New("请先接上 " + agentName(r.Agent) + " 再切换默认模型")
 		}
+		a.mu.Lock()
+		epoch := a.walletEpoch
+		a.mu.Unlock()
 		cat, err := a.fetchDesktopCatalog(secret)
 		if err != nil || cat == nil || !cat.Enabled || len(cat.Models) == 0 {
 			return errors.New("暂时读不到当前线路的模型列表，请稍后再试")
@@ -724,18 +748,30 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if current, ok := a.env.Configured(r.Agent, a.origin); !ok || current != secret {
 			return errors.New("接入账号已变更，请刷新模型列表后再试")
 		}
-		prefs := loadModelPrefs()
+		a.mu.Lock()
+		currentEpoch := a.walletEpoch
+		a.mu.Unlock()
+		if epoch != currentEpoch {
+			return errors.New("线路或账号已变化，请刷新模型清单再选择")
+		}
+		prefs := loadConnectionModelPrefs(r.Agent, a.origin, secret)
 		mode := strings.ToLower(strings.TrimSpace(r.Mode))
 		chosenModel := strings.TrimSpace(r.Model)
 		summary := ""
 		if r.Agent == "claude" {
 			switch {
 			case mode == "desktop":
+				if r.Tier != "" && r.Tier != cat.Tier {
+					return errors.New("线路已变化，请重新打开本档清单再选择")
+				}
 				gui := claudeDesktopCatalog(cat, chosenModel)
 				if chosenModel == "" || gui.DefaultModel != chosenModel {
 					return errors.New("该模型无法用于 Claude 桌面版")
 				}
-				prefs.ClaudeDesktopModel = chosenModel
+				prefs.setDesktopModel(cat.Tier, chosenModel)
+				if strings.Contains(strings.ToLower(chosenModel), "opus") {
+					prefs.approveDesktopOpus(cat.Tier, chosenModel)
+				}
 				summary = "桌面版 " + chosenModel
 			case mode == "native" && chosenModel == "":
 				prefs.ClaudeMode = "native"
@@ -792,7 +828,11 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			return errors.New("本地配置已写入，但偏好未保存，请重试。")
 		}
 		if guiSyncIncomplete(writeErr) {
-			a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: "sync-catalog", Notice: "命令行已切换到 " + snapshot.ActiveModel + "。" + writeErr.Error()})
+			notice := "命令行已切换到 " + snapshot.ActiveModel + "。"
+			if mode == "desktop" {
+				notice = "已保存本档桌面默认模型。"
+			}
+			a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: "sync-catalog", Notice: notice + writeErr.Error()})
 		} else {
 			a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: "done", Notice: "新会话将使用 " + summary + "。" + desktopRestartHint})
 		}

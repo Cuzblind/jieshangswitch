@@ -142,6 +142,7 @@ export interface View {
   cancellable?: boolean;
   // One-line success message shown as a self-dismissing toast, never a dialog.
   notice?: string;
+  noticeTone?: "info" | "success";
   switchStatus?: "done" | "retry" | "check-tier" | "sync-catalog";
 }
 export interface TierOption {
@@ -213,6 +214,7 @@ export interface UsageSnapshot {
   logs: UsageLogRow[];
 }
 export interface CatalogModel {
+  desktop_id?: string;
   id: string;
   display_name?: string;
   vendor?: string;
@@ -234,6 +236,7 @@ export interface ClaudeSlots {
 }
 export interface CatalogSnapshot {
   gui_model_pending?: boolean;
+  gui_model_synced?: boolean;
   enabled: boolean;
   source?: string;
   version: number;
@@ -371,7 +374,7 @@ export const desktopSwitchTier = (agent: Agent, tier: string) =>
 
 export const desktopSelectModel = (
   agent: Agent,
-  opts: { model?: string; mode?: "native" | "cn" | "desktop" },
+  opts: { model?: string; mode?: "native" | "cn" | "desktop"; tier?: string },
 ) => invoke<DesktopState>("desktop_action", { action: "select-model", agent, confirm: false, ...opts });
 
 export const desktopUsage = (range: UsageRange) =>

@@ -155,7 +155,7 @@ export function SkillsPanel({
                 onClick={() => setSectionTab(tab.id)}
                 className={cn(
                   "rounded-md px-2.5 py-1 text-xs font-medium transition-none",
-                  sectionTab === tab.id ? "bg-surface-1 text-foreground shadow-xs ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
+                  sectionTab === tab.id ? "choice-active" : "choice-idle",
                 )}
               >
                 {tab.label}
@@ -320,7 +320,7 @@ export function SkillsPanel({
                         onClick={() => setSortBy(opt.id)}
                         className={cn(
                           "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
-                          sortBy === opt.id ? "bg-active text-foreground" : "text-muted-foreground hover:text-foreground",
+                          sortBy === opt.id ? "choice-active" : "choice-idle",
                         )}
                       >
                         {opt.label}

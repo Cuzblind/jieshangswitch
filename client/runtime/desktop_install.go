@@ -234,7 +234,7 @@ func installErrorMessage(err error) string {
 }
 func desktopInstallFailure(agent, component string, err error) View {
 	if errors.Is(err, context.Canceled) {
-		return View{Screen: "home", Agent: agent, Notice: "已取消安装，已经装好的组件会保留。"}
+		return View{Screen: "home", Agent: agent, NoticeTone: "info", Notice: "已取消安装，已经装好的组件会保留。"}
 	}
 	if err == nil {
 		err = errors.New("installation did not become runnable")

@@ -130,7 +130,7 @@ async fn desktop_action(
         return Err("线路名称无效".into());
     }
     let model = model.unwrap_or_default();
-    if model.len() > 128 {
+    if !policy::model_id_fits(&model) {
         return Err("模型名称无效".into());
     }
     let mode = mode.unwrap_or_default();

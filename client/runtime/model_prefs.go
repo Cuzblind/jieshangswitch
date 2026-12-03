@@ -1,6 +1,8 @@
 package clientruntime
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -8,11 +10,82 @@ import (
 )
 
 type modelPrefs struct {
-	ClaudeDesktopModel string `json:"claude_desktop_model,omitempty"`
-	ClaudeGUIPending   bool   `json:"claude_gui_pending,omitempty"`
-	ClaudeMode         string `json:"claude_mode,omitempty"`  // "" | "native" | "cn"
-	ClaudeModel        string `json:"claude_model,omitempty"` // explicit selected model ID
-	CodexModel         string `json:"codex_model,omitempty"`  // explicit selected Codex model ID
+	ClaudeScope           string `json:"claude_desktop_scope,omitempty"`
+	ClaudeTierUnconfirmed bool   `json:"claude_tier_unconfirmed,omitempty"`
+	scopeChanged          bool
+	ClaudeDesktopModel    string            `json:"claude_desktop_model,omitempty"`
+	ClaudeDesktopByTier   map[string]string `json:"claude_desktop_by_tier,omitempty"`
+	ClaudeApprovedOpus    map[string]string `json:"claude_approved_opus,omitempty"`
+	ClaudeSyncedTier      string            `json:"claude_synced_tier,omitempty"`
+	ClaudeGUIPending      bool              `json:"claude_gui_pending,omitempty"`
+	ClaudeMode            string            `json:"claude_mode,omitempty"`  // "" | "native" | "cn"
+	ClaudeModel           string            `json:"claude_model,omitempty"` // explicit selected model ID
+	CodexModel            string            `json:"codex_model,omitempty"`  // explicit selected Codex model ID
+}
+
+func (p modelPrefs) desktopOpusApproved(tier, model string) bool {
+	return model != "" && model == p.ClaudeApprovedOpus[tier]
+}
+
+func (p *modelPrefs) approveDesktopOpus(tier, model string) {
+	if p.ClaudeApprovedOpus == nil {
+		p.ClaudeApprovedOpus = map[string]string{}
+	}
+	p.ClaudeApprovedOpus[tier] = model
+}
+
+// A gateway-issued connection key belongs to one account/workspace. Rotation
+// starts a new desktop preference scope, including fresh price confirmation.
+func desktopCredentialScope(origin, secret string) string {
+	sum := sha256.Sum256([]byte(origin + "\x00" + secret))
+	return hex.EncodeToString(sum[:])
+}
+
+func loadConnectionModelPrefs(agent, origin, secret string) modelPrefs {
+	p := loadModelPrefs()
+	if agent != "claude" {
+		return p
+	}
+	scope := desktopCredentialScope(origin, secret)
+	if p.ClaudeScope == scope {
+		return p
+	}
+	if p.ClaudeScope != "" || !installedGUIOwnsKey(origin, secret) {
+		p.ClaudeDesktopModel = ""
+		p.ClaudeDesktopByTier = nil
+		p.ClaudeSyncedTier = ""
+		p.ClaudeGUIPending = false
+		p.ClaudeTierUnconfirmed = false
+	}
+	p.ClaudeApprovedOpus = nil // Unscoped confirmations have no billing identity.
+	p.ClaudeScope = scope
+	p.scopeChanged = true
+	return p
+}
+
+func (p *modelPrefs) setDesktopModel(tier, model string) {
+	if p.ClaudeDesktopByTier == nil {
+		p.ClaudeDesktopByTier = map[string]string{}
+	}
+	p.ClaudeDesktopByTier[tier] = model
+	p.ClaudeDesktopModel = ""
+}
+
+// The legacy explicit choice lacked a tier. Bind it once when the active
+// managed profile confirms the same model, including its desktop alias.
+func (p *modelPrefs) migrateDesktopModel(cat *DesktopCatalogPayload, origin, secret string) {
+	if p.ClaudeDesktopModel == "" {
+		return
+	}
+	installed := installedClaudeDesktopModel(origin, secret)
+	gui := claudeDesktopCatalog(cat, "")
+	for _, m := range gui.Models {
+		if m.ID == p.ClaudeDesktopModel && installed != "" && (installed == m.ID || m.DesktopID != nil && installed == *m.DesktopID) {
+			p.setDesktopModel(cat.Tier, m.ID)
+			break
+		}
+	}
+	p.ClaudeDesktopModel = ""
 }
 
 func modelPrefsPath() string {
@@ -198,27 +271,31 @@ func claudeDesktopCatalog(cat *DesktopCatalogPayload, preferred string) DesktopC
 	gui := *cat
 	gui.Models = nil
 	gui.DefaultModel = ""
+	if !cat.Enabled {
+		return gui
+	}
 	for _, m := range cat.Models {
-		if strings.HasPrefix(strings.ToLower(m.ID), "claude-") && !m.IsCnAlternative {
+		// Older gateways omit desktop_id. New gateways explicitly return an
+		// empty ID when this tier cannot serve the model through Messages.
+		legacyNative := m.DesktopID == nil && !m.IsCnAlternative && strings.HasPrefix(strings.ToLower(m.ID), "claude-")
+		if legacyNative || (m.DesktopID != nil && *m.DesktopID != "") {
 			gui.Models = append(gui.Models, m)
 		}
 	}
 	if len(gui.Models) == 0 {
 		return gui
 	}
-	if catalogContainsModel(&gui, preferred) {
-		gui.DefaultModel = preferred
-		return gui
-	}
-	for _, family := range []string{"sonnet", "haiku"} {
-		for _, m := range gui.Models {
-			if strings.Contains(strings.ToLower(m.ID), family) {
-				gui.DefaultModel = m.ID
-				return gui
-			}
+	for _, m := range gui.Models {
+		if m.ID == preferred || (preferred != "" && m.DesktopID != nil && *m.DesktopID == preferred) {
+			gui.DefaultModel = m.ID
+			return gui
 		}
 	}
-	gui.DefaultModel = gui.Models[0].ID
+	if catalogContainsModel(&gui, cat.DefaultModel) {
+		gui.DefaultModel = cat.DefaultModel
+	} else if len(gui.Models) == 1 {
+		gui.DefaultModel = gui.Models[0].ID
+	}
 	return gui
 }
 
@@ -226,14 +303,13 @@ func codexNeedsReplacement(cat *DesktopCatalogPayload, prefs modelPrefs) bool {
 	return cat != nil && prefs.CodexModel == "glm-5.3-flashx" && !catalogContainsModel(cat, prefs.CodexModel)
 }
 
-func decorateCatalogWithPrefs(agent string, cat *DesktopCatalogPayload) {
+func decorateCatalogWithPrefs(agent string, cat *DesktopCatalogPayload, prefs modelPrefs) {
 	if cat == nil {
 		return
 	}
-	prefs := loadModelPrefs()
 	if agent == "claude" {
 		sel := resolveClaudeSelection(cat, prefs)
-		cat.DesktopModel = claudeDesktopCatalog(cat, prefs.ClaudeDesktopModel).DefaultModel
+		cat.DesktopModel = claudeDesktopCatalog(cat, prefs.ClaudeDesktopByTier[cat.Tier]).DefaultModel
 		cat.GUIModelPending = prefs.ClaudeGUIPending
 		cat.ClaudeMode = sel.mode
 		cat.ActiveModel = sel.activeModel

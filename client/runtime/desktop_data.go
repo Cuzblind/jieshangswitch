@@ -161,9 +161,14 @@ func (a *App) loadReservedDesktopCatalogWithNotice(r desktopRead, expectedSecret
 	}
 	fallbackMsg := ""
 	if err == nil && !native && writeCat != nil {
-		decorateCatalogWithPrefs(agent, writeCat)
-		if agent == "claude" && loadModelPrefs().ClaudeDesktopModel == "" {
-			writeCat.DesktopModel = claudeDesktopCatalog(writeCat, installedClaudeDesktopModel(a.origin, r.secret)).DefaultModel
+		prefs := loadConnectionModelPrefs(agent, a.origin, r.secret)
+		if agent == "claude" {
+			prefs.migrateDesktopModel(writeCat, a.origin, r.secret)
+		}
+		decorateCatalogWithPrefs(agent, writeCat, prefs)
+		if agent == "claude" {
+			gui := claudeDesktopCatalog(writeCat, writeCat.DesktopModel)
+			writeCat.GUIModelSynced = !prefs.ClaudeTierUnconfirmed && !writeCat.GUIModelPending && desktopMenuSynced(a.origin, r.secret, &gui)
 		}
 	}
 	if err == nil && native && writeCat != nil {
