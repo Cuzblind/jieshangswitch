@@ -59,8 +59,10 @@ export function PromptsPanel({
   const [editing, setEditing] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [content, setContent] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState("");
   const target = agent === "claude" ? "CLAUDE.md" : "AGENTS.md";
   const begin = (p?: Prompt) => {
+    setConfirmDeleteId("");
     setEditing(p?.id ?? "");
     setName(p?.name ?? "");
     setContent(p?.content ?? "");
@@ -122,19 +124,41 @@ export function PromptsPanel({
                       variant="tertiary"
                       size="compact"
                       disabled={busy}
-                      onClick={() => void run("prompt-enable", { promptId: p.enabled ? "" : p.id })}
+                      onClick={() => {
+                        setConfirmDeleteId("");
+                        void run("prompt-enable", { promptId: p.enabled ? "" : p.id });
+                      }}
                     >
                       {p.enabled ? "停用" : "启用"}
                     </Button>
                     {!p.enabled && (
-                      <Button
-                        variant="ghost"
-                        size="compact"
-                        disabled={busy}
-                        onClick={() => void run("prompt-delete", { promptId: p.id })}
-                      >
-                        删除
-                      </Button>
+                      confirmDeleteId === p.id ? (
+                        <div className="flex items-center gap-1">
+                          <Button
+                            variant="destructive"
+                            size="compact"
+                            disabled={busy}
+                            onClick={() => {
+                              setConfirmDeleteId("");
+                              void run("prompt-delete", { promptId: p.id });
+                            }}
+                          >
+                            确认删除
+                          </Button>
+                          <Button variant="ghost" size="compact" disabled={busy} onClick={() => setConfirmDeleteId("")}>
+                            取消
+                          </Button>
+                        </div>
+                      ) : (
+                        <Button
+                          variant="ghost"
+                          size="compact"
+                          disabled={busy}
+                          onClick={() => setConfirmDeleteId(p.id)}
+                        >
+                          删除
+                        </Button>
+                      )
                     )}
                   </div>
                 </li>

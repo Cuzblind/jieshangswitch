@@ -252,7 +252,7 @@ describe("desktop assistant flow", () => {
     let finish!: (s: ReturnType<typeof fixture>) => void;
     api.action.mockImplementation(async action => action === "balance-refresh" ? new Promise<ReturnType<typeof fixture>>(resolve => { finish=resolve; }) : fixture());
     render(<App />);
-    const button = await screen.findByRole("button", { name: "刷新状态与余额" });
+    const button = await screen.findByRole("button", { name: "刷新余额" });
     await userEvent.click(button);
     expect(button).toBeDisabled();
     await userEvent.click(screen.getByRole("button",{name:"设置"}));
@@ -717,6 +717,7 @@ describe("desktop assistant flow", () => {
 
     expect(screen.getByText("接上AI 有新版本 0.2.0-beta.12 可用")).toBeInTheDocument();
     expect(screen.getByText("有更新")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "接上AI 有更新" })).toBeNull();
 
     // Banner remains visible on other tabs until dismissed, and sidebar version opens dialog again.
     await userEvent.click(screen.getByRole("button", { name: "设置" }));
@@ -745,7 +746,7 @@ describe("desktop assistant flow", () => {
       ],
       models: [
         { id: "claude-sonnet-5-5", display_name: "Claude Sonnet 5.5", vendor: "Anthropic", is_latest: true, role_label: "日常主力" },
-        { id: "deepseek-v3.2", display_name: "DeepSeek V3.2", vendor: "DeepSeek", is_cn_alternative: true, role_label: "国模省钱" },
+        { id: "deepseek-v3.2", display_name: "DeepSeek V3.2", vendor: "DeepSeek", desktop_id: "claude-jieshang-ds", is_cn_alternative: true, role_label: "国模省钱" },
         { id: "glm-5.3", display_name: "GLM 5.3", vendor: "Zhipu", is_cn_alternative: true, role_label: "国模省钱" },
       ],
     };
@@ -783,6 +784,10 @@ describe("desktop assistant flow", () => {
     const setDefaultBtns = screen.getAllByRole("button", { name: "设为默认" });
     await userEvent.click(setDefaultBtns[0]);
     expect(api.selectModel).toHaveBeenLastCalledWith("claude", { model: "claude-sonnet-5-5", mode: undefined });
+
+    expect(screen.getByText("桌面默认")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "将 DeepSeek V3.2 设为桌面默认" }));
+    expect(api.selectModel).toHaveBeenLastCalledWith("claude", { model: "deepseek-v3.2", mode: "desktop", tier: "stable" });
   });
 
   it("resets ModelsPage filters across assistant/catalog changes and shows empty search recovery", async () => {
@@ -851,6 +856,11 @@ describe("desktop assistant flow", () => {
     await userEvent.click(screen.getByRole("button", { name: "可用模型" }));
     expect(await screen.findByText("当前线路 · 均衡")).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "切换线路查看模型" })).toBeNull();
+    expect(screen.getByRole("group", { name: "Claude Code 切换计费线路" })).toBeInTheDocument();
+    expect(screen.getByText(/后续请求直接按新线路计费/)).toBeInTheDocument();
+
+    const modelTierGroup = screen.getByRole("group", { name: "Claude Code 切换计费线路" });
+    expect(within(modelTierGroup).getByRole("button", { name: "均衡" })).toHaveAttribute("aria-pressed", "true");
 
     // 1. Select CN filter on Claude -> switch to Codex -> GPT 5.4 immediately visible
     await userEvent.click(screen.getByRole("button", { name: "国产省钱平替" }));

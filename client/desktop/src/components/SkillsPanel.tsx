@@ -67,6 +67,7 @@ export function SkillsPanel({
   const [installingSlug, setInstallingSlug] = useState("");
   const [copiedSlug, setCopiedSlug] = useState("");
   const [copyHint, setCopyHint] = useState("");
+  const [confirmDeleteDir, setConfirmDeleteDir] = useState("");
 
   const installedDirs = useMemo(() => new Set(skills.map((s) => s.dir)), [skills]);
 
@@ -250,20 +251,42 @@ export function SkillsPanel({
                             variant="tertiary"
                             size="compact"
                             disabled={busy || s.conflict}
-                            onClick={() => void run(s.enabled ? "skill-disable" : "skill-enable", s.dir)}
+                            onClick={() => {
+                              setConfirmDeleteDir("");
+                              void run(s.enabled ? "skill-disable" : "skill-enable", s.dir);
+                            }}
                           >
                             {s.enabled ? "停用" : "启用"}
                             <span className="sr-only"> · {s.name}</span>
                           </Button>
                           {!s.enabled && (
-                            <Button
-                              variant="ghost"
-                              size="compact"
-                              disabled={busy}
-                              onClick={() => void run("skill-delete", s.dir)}
-                            >
-                              删除<span className="sr-only"> · {s.name}</span>
-                            </Button>
+                            confirmDeleteDir === s.dir ? (
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  variant="destructive"
+                                  size="compact"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setConfirmDeleteDir("");
+                                    void run("skill-delete", s.dir);
+                                  }}
+                                >
+                                  确认删除
+                                </Button>
+                                <Button variant="ghost" size="compact" disabled={busy} onClick={() => setConfirmDeleteDir("")}>
+                                  取消
+                                </Button>
+                              </div>
+                            ) : (
+                              <Button
+                                variant="ghost"
+                                size="compact"
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteDir(s.dir)}
+                              >
+                                删除<span className="sr-only"> · {s.name}</span>
+                              </Button>
+                            )
                           )}
                         </>
                       ) : s.unsupported ? (

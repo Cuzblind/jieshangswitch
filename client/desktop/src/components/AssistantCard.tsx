@@ -1,7 +1,8 @@
 import { DesktopModelPicker } from "./DesktopModelPicker";
 import { SwitchLabel, SwitchMessage } from "./SwitchFeedback";
 import { switchPending, type SwitchFeedback } from "@/hooks/use-assistant-switches";
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { getDesktopCompatibleModels } from "@/lib/model-catalog";
 import {
   Activity,
   AlertCircle,
@@ -318,6 +319,7 @@ export function AssistantCard({
   onSelectModel?: (agent: Agent, opts: { model?: string; mode?: "native" | "cn" | "desktop"; tier?: string }) => void;
   onOpenModels?: (agent: Agent) => void;
 }) {
+  const [desktopPickerOpen, setDesktopPickerOpen] = useState(false);
   const s = state?.statuses?.find((item) => item.agent === agent);
   const tool = state?.tools?.find((item) => item.agent === agent);
   const task = state?.installTasks?.find((item) => item.agent === agent);
@@ -326,6 +328,10 @@ export function AssistantCard({
   const currentCatalog = state?.catalogs?.[agent];
   const unknownTier = recovering && feedback?.choice.kind === "tier" && !(feedback.operation === "sync-catalog" && currentCatalog?.gui_model_pending);
   const catalog = unknownTier ? undefined : currentCatalog ?? (switching ? feedback?.previousCatalog : undefined);
+  useEffect(() => {
+    setDesktopPickerOpen(false);
+  }, [catalog?.tier]);
+  const desktopModels = agent === "claude" ? getDesktopCompatibleModels(catalog) : [];
   const catalogTier = catalog?.tier_label || s?.tiers?.find(t => t.name === catalog?.tier)?.label || TIER_SHORT_LABELS[catalog?.tier || ""];
   const appliedModel = feedback?.choice.kind === "model" && feedback.operation === "apply" ? feedback : undefined;
   const desktopFeedback = appliedModel?.choice.kind === "model" && appliedModel.choice.mode === "desktop" ? appliedModel : undefined;
@@ -598,19 +604,29 @@ export function AssistantCard({
               </div>
             )}
 
-            {feedback?.operation !== "sync-catalog" && ready && agent === "claude" && catalog?.gui_model_pending && (
-              <div className="flex items-center justify-between gap-2 text-xs" role="status">
-                <span>CLI 已更新 · 桌面版待同步</span>
-                <button type="button" disabled={retryDisabled} className="rounded-md border border-[var(--control-border)] px-2 py-1 font-medium" onClick={() => act(catalog.desktop_model ? "launch-gui" : "sync-catalog", agent)}>
-                  {catalog.desktop_model ? "已退出，重新同步并打开" : "重试同步"}
-                </button>
-              </div>
-            )}
             {ready && agent === "claude" && catalog && onSelectModel && (
-              <DesktopModelPicker key={catalog.tier} catalog={catalog} tierLabel={catalogTier} disabled={off || !!unknownTier || !!task?.busy}
-                onSelect={model => onSelectModel(agent, { mode: "desktop", model, tier: catalog.tier })} />
+              <DesktopModelPicker
+                key={catalog.tier}
+                catalog={catalog}
+                tierLabel={catalogTier}
+                disabled={off || !!unknownTier || !!task?.busy}
+                open={desktopPickerOpen}
+                onOpenChange={setDesktopPickerOpen}
+                pendingSyncAction={
+                  feedback?.operation !== "sync-catalog" && catalog.gui_model_pending
+                    ? {
+                        label: catalog.desktop_model ? "已退出，重新同步并打开" : "重试同步",
+                        disabled: retryDisabled,
+                        onClick: () => act(catalog.desktop_model ? "launch-gui" : "sync-catalog", agent),
+                      }
+                    : undefined
+                }
+                feedback={desktopFeedback}
+                onRetry={onRetry}
+                recoveryDisabled={retryDisabled}
+                onSelect={(model) => onSelectModel(agent, { mode: "desktop", model, tier: catalog.tier })}
+              />
             )}
-            {desktopFeedback && <SwitchMessage feedback={desktopFeedback} onRetry={onRetry} disabled={retryDisabled} />}
             {ready && agent === "claude" && catalog?.enabled && onSelectModel && (() => {
               const cnAlts = catalog.cn_alternatives ?? [];
               const activeModel = catalog.active_model || catalog.default_model;
@@ -684,7 +700,7 @@ export function AssistantCard({
                       </button>
                     </div>
                     <SwitchMessage feedback={modelFeedback} onRetry={onRetry} disabled={retryDisabled} fallback={
-                      isCn ? `CLI 默认模型及三个档位均使用 ${activeModel}` : "CLI 默认使用本档 Sonnet / Opus / Haiku 三档"
+                      isCn ? `命令行默认及各档位均使用 ${activeModel}` : "命令行自动使用本档 Sonnet / Opus / Haiku 三档"
                     } />
                     {isCn && cnAlts.length > 1 && (
                       <div className="flex flex-wrap items-center gap-1 pt-0.5" aria-label="选择国产平替模型">
@@ -717,7 +733,6 @@ export function AssistantCard({
                   </div>
                 );
               }
-              if (catalog.needs_replacement) return <button type="button" onClick={() => onOpenModels?.("codex")}>当前线路的 GLM 暂不支持 Codex · 选择替代模型</button>;
               if (!activeModel) return null;
               return (
                 <div className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70">
@@ -742,6 +757,29 @@ export function AssistantCard({
                 </div>
               );
             })()}
+
+            {ready && agent === "codex" && catalog?.needs_replacement && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-warning/40"
+              >
+                <span className={cn(typeClass("caption"), "inline-flex min-w-0 flex-1 items-center gap-1.5 text-foreground")}>
+                  <AlertCircle size={14} className="shrink-0 text-warning" aria-hidden="true" />
+                  当前线路的 GLM 暂不支持 Codex
+                </span>
+                {onOpenModels && (
+                  <Button
+                    type="button"
+                    variant="tertiary"
+                    size="compact"
+                    disabled={busy || unavailable}
+                    onClick={() => onOpenModels("codex")}
+                  >
+                    选择替代模型
+                  </Button>
+                )}
+              </div>
+            )}
 
             {ready && agent === "codex" && catalog?.enabled && (catalog.active_model || catalog.default_model) && (
               <div className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70">
@@ -769,18 +807,24 @@ export function AssistantCard({
 
           <CardFooter className="mt-auto flex flex-col items-stretch gap-2 p-0 pt-2">
             <div className="flex flex-wrap items-center gap-2">
-              {desktopReady && (
-                <Button
-                  className="primary flex-1"
-                  variant="primary"
-                  leadingIcon={Play}
-                  disabled={off || !!task?.busy || (agent === "claude" && (!!recovering || (!!catalog && !catalog.desktop_model)))}
-                  onClick={() => act("launch-gui", agent)}
-                >
-                  打开桌面版
-                  <span className="sr-only"> · {name}</span>
-                </Button>
-              )}
+              {desktopReady && (() => {
+                const needsPick = agent === "claude" && !!catalog && !catalog.desktop_model && !recovering;
+                const canPick = needsPick && desktopModels.length > 0 && !!onSelectModel;
+                const noCompatible = needsPick && desktopModels.length === 0;
+                return (
+                  <Button
+                    className="primary flex-1"
+                    variant="primary"
+                    leadingIcon={Play}
+                    title={noCompatible ? "当前线路暂无兼容的桌面模型，请先切换线路或打开命令行" : undefined}
+                    disabled={off || !!task?.busy || (agent === "claude" && (!!recovering || noCompatible))}
+                    onClick={() => (canPick ? setDesktopPickerOpen(true) : act("launch-gui", agent))}
+                  >
+                    {canPick ? "先选桌面模型" : "打开桌面版"}
+                    <span className="sr-only"> · {name}</span>
+                  </Button>
+                );
+              })()}
               {desktopInstallPrimary && !task?.error && (
                 <Button
                   className="primary flex-1"

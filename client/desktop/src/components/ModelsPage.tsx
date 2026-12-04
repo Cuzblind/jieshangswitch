@@ -1,29 +1,22 @@
 import { SwitchMessage, SwitchLabel } from "./SwitchFeedback";
 import { type SwitchFeedback, switchPending } from "@/hooks/use-assistant-switches";
 import { useMemo, useState } from "react";
-import { Check, Copy, ExternalLink, RefreshCw, Search, Sparkles } from "lucide-react";
+import { Check, Copy, ExternalLink, Monitor, RefreshCw, Search, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Banner, BannerAction, BannerActions, BannerDescription, BannerTitle } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Elevated } from "@/lib/elevated";
 import { fontWeights } from "@/lib/font-weight";
+import {
+  formatContextWindow,
+  getDesktopCompatibleModels,
+  groupModelsByVendor,
+  isDesktopCompatibleModel,
+} from "@/lib/model-catalog";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
-import type { Agent, CatalogModel, CatalogSnapshot } from "@/lib/desktop";
-
-const VENDOR_ORDER = ["Anthropic", "OpenAI", "Google", "DeepSeek", "Zhipu", "智谱 GLM", "Moonshot", "月之暗面 Kimi"];
-
-const VENDOR_LABEL: Record<string, string> = {
-  Anthropic: "Anthropic · Claude",
-  OpenAI: "OpenAI · GPT",
-  Google: "Google · Gemini",
-  DeepSeek: "DeepSeek · 深度求索",
-  Zhipu: "Zhipu · 智谱 GLM",
-  "智谱 GLM": "Zhipu · 智谱 GLM",
-  Moonshot: "Moonshot · Kimi",
-  "月之暗面 Kimi": "Moonshot · Kimi",
-};
+import type { Agent, Assistant, CatalogSnapshot } from "@/lib/desktop";
 
 const TIER_LABEL: Record<string, string> = {
   economy: "省钱线路",
@@ -49,19 +42,6 @@ function formatTierShortLabel(tier?: string, tierLabel?: string): string {
   return formatTierBadge(tier, tierLabel).replace(/线路$/, "");
 }
 
-function formatContextWindow(tokens?: number): string {
-  if (!tokens || tokens <= 0) return "";
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M 上下文`;
-  return `${Math.round(tokens / 1_000)}K 上下文`;
-}
-
-function normalizeVendor(raw?: string): string {
-  const v = (raw ?? "").trim();
-  if (!v) return "其他模型";
-  const found = VENDOR_ORDER.find((known) => known.toLowerCase() === v.toLowerCase());
-  return found ?? v;
-}
-
 export function ModelsPage({
   agent,
   catalog,
@@ -71,12 +51,15 @@ export function ModelsPage({
   feedback,
   onRetry,
   activeTier,
+  tiers,
   tierLocked = false,
   tierLockReason,
   onRefresh,
   onGoHome,
   onOpenPricing,
+  onSwitchTier,
   onSelectModel,
+  onSelectDesktopModel,
 }: {
   agent: Agent;
   catalog?: CatalogSnapshot;
@@ -86,16 +69,21 @@ export function ModelsPage({
   feedback?: SwitchFeedback;
   onRetry?: () => void;
   activeTier?: string;
+  tiers?: Assistant["tiers"];
   tierLocked?: boolean;
   tierLockReason?: string;
   onRefresh: () => void;
   onGoHome: () => void;
   onOpenPricing?: () => void;
+  onSwitchTier?: (tier: string) => void;
   onSelectModel?: (model: string, mode?: "native" | "cn") => void;
+  onSelectDesktopModel?: (model: string, tier?: string) => void;
 }) {
   const switching = switchPending(feedback);
-  const recovering = feedback?.phase !== "done" && (feedback?.operation === "check-tier" || feedback?.operation === "sync-catalog");
+  const recovering =
+    feedback?.phase !== "done" && (feedback?.operation === "check-tier" || feedback?.operation === "sync-catalog");
   const target = feedback?.choice.kind === "model" ? feedback.choice : undefined;
+  const targetTier = feedback?.choice.kind === "tier" ? feedback.choice.tier : undefined;
   if (recovering && feedback?.choice.kind === "tier") catalog = undefined;
   else if (switching) catalog ??= feedback?.previousCatalog;
   const agentTitle = agent === "codex" ? "Codex" : "Claude Code";
@@ -114,27 +102,17 @@ export function ModelsPage({
       if (!q) return true;
       return `${m.id} ${m.display_name ?? ""} ${m.vendor ?? ""} ${m.role_label ?? ""}`.toLowerCase().includes(q);
     });
-    const byVendor = new Map<string, CatalogModel[]>();
-    for (const model of list) {
-      const vendor = normalizeVendor(model.vendor);
-      const bucket = byVendor.get(vendor) ?? [];
-      bucket.push(model);
-      byVendor.set(vendor, bucket);
-    }
-    const keys = Array.from(byVendor.keys()).sort((a, b) => {
-      const ia = VENDOR_ORDER.indexOf(a);
-      const ib = VENDOR_ORDER.indexOf(b);
-      if (ia !== -1 && ib !== -1) return ia - ib;
-      if (ia !== -1) return -1;
-      if (ib !== -1) return 1;
-      return a.localeCompare(b);
-    });
-    return keys.map((vendor) => ({
-      vendor,
-      label: VENDOR_LABEL[vendor] ?? vendor,
-      models: byVendor.get(vendor) ?? [],
-    }));
+    return groupModelsByVendor(list);
   }, [catalog?.models, query, effectiveFilterMode]);
+
+  const desktopModels = useMemo(
+    () => (agent === "claude" ? getDesktopCompatibleModels(catalog) : []),
+    [agent, catalog],
+  );
+  const desktopModel =
+    agent === "claude" && catalog?.desktop_model
+      ? desktopModels.find((m) => m.id === catalog.desktop_model)?.display_name || catalog.desktop_model
+      : "";
 
   async function copyModelId(id: string) {
     try {
@@ -167,7 +145,11 @@ export function ModelsPage({
   const targetInList = !!target?.model && groups.some((group) => group.models.some((m) => m.id === target.model));
   const totalModels = catalog?.models?.length ?? 0;
   const activeModel = catalog?.active_model || catalog?.default_model || "";
-  const tierShortLabel = formatTierShortLabel(catalog?.tier ?? activeTier, catalog?.tier_label);
+  const currentTier = activeTier || catalog?.tier;
+  const tierShortLabel = formatTierShortLabel(currentTier, catalog?.tier_label);
+  const tierList = tiers ?? [];
+  const canSwitchTier = !tierLocked && tierList.length > 1 && !!onSwitchTier;
+  const unknownTier = feedback?.operation === "check-tier" && feedback.phase !== "done";
 
   return (
     <div className="flex flex-col gap-4">
@@ -177,21 +159,22 @@ export function ModelsPage({
           <Badge variant="solid" color="gray" size="compact">
             共 {totalModels} 个可用模型
           </Badge>
-          {feedback && !targetInList && <SwitchMessage feedback={feedback} onRetry={onRetry} disabled={busy} />}
           {tierShortLabel && !(recovering && feedback?.operation === "check-tier") && (
             <Badge variant="solid" color="blue" size="compact">
               当前线路 · {tierShortLabel}
             </Badge>
           )}
-          {tierLocked ? (
-            <Badge variant="solid" color="gray" size="compact" title={tierLockReason || "团队已锁定默认线路，如需调整请联系管理员。"}>
+          {tierLocked && (
+            <Badge
+              variant="solid"
+              color="gray"
+              size="compact"
+              title={tierLockReason || "团队已锁定默认线路，如需调整请联系管理员。"}
+            >
               团队已锁定
             </Badge>
-          ) : (
-            <Button variant="ghost" size="compact" onClick={onGoHome}>
-              去首页切线路
-            </Button>
           )}
+          {feedback && !targetInList && <SwitchMessage feedback={feedback} onRetry={onRetry} disabled={busy} />}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {totalModels > 0 && (
@@ -208,12 +191,7 @@ export function ModelsPage({
             </label>
           )}
           {onOpenPricing && (
-            <Button
-              variant="ghost"
-              size="compact"
-              trailingIcon={ExternalLink}
-              onClick={onOpenPricing}
-            >
+            <Button variant="ghost" size="compact" trailingIcon={ExternalLink} onClick={onOpenPricing}>
               比较线路价格
             </Button>
           )}
@@ -229,6 +207,49 @@ export function ModelsPage({
           </Button>
         </div>
       </div>
+
+      {/* Inline billing tier switcher with explicit billing disclosure */}
+      {canSwitchTier && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={cn(typeClass("caption"), "text-muted-foreground")}>计费线路</span>
+            <div
+              role="group"
+              aria-label={`${agentTitle} 切换计费线路`}
+              className="inline-flex items-center gap-0.5 rounded-md bg-background p-0.5 ring-1 ring-border/70"
+            >
+              {tierList.map((t) => {
+                const active = !unknownTier && t.name === currentTier;
+                const isTarget = targetTier === t.name && feedback?.operation === "apply";
+                const label = t.label === "稳定" ? "优选" : t.label;
+                return (
+                  <button
+                    key={t.name}
+                    type="button"
+                    aria-pressed={active}
+                    aria-busy={(isTarget && switchPending(feedback)) || undefined}
+                    disabled={busy || loading || switching || recovering}
+                    onClick={() => {
+                      if (!active) onSwitchTier(t.name);
+                    }}
+                    className={cn(
+                      "inline-flex h-6 items-center justify-center rounded px-2.5 whitespace-nowrap active:scale-[0.97] aria-busy:ring-1 aria-busy:ring-primary disabled:not-aria-busy:opacity-50",
+                      typeClass("caption"),
+                      active ? "choice-active" : "choice-idle",
+                    )}
+                    style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
+                  >
+                    <SwitchLabel spin={isTarget && feedback?.phase === "slow"}>{label}</SwitchLabel>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <span className={cn(typeClass("micro"), "text-muted-foreground")}>
+            切换后，{agentTitle} 的后续请求直接按新线路计费
+          </span>
+        </div>
+      )}
 
       {agent === "claude" && hasCnModels && totalModels > 0 && (
         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="模型类别筛选">
@@ -257,14 +278,23 @@ export function ModelsPage({
         </div>
       )}
 
-      {activeModel && (
+      {(activeModel || desktopModel) && (
         <Banner status="info" contrast="low" size="compact" icon={Sparkles}>
           <BannerTitle>
-            当前默认主模型：{activeModel}
-            {agent === "claude" && catalog?.claude_mode === "cn" ? "（国产省钱模式）" : ""}
+            {agent === "claude" ? (
+              <>
+                命令行默认：{activeModel || "未设置"}
+                {catalog?.claude_mode === "cn" ? "（国产省钱模式）" : ""}
+                {desktopModels.length > 0 && ` · 桌面默认：${desktopModel || "未选择"}`}
+              </>
+            ) : (
+              <>当前默认主模型：{activeModel}</>
+            )}
           </BannerTitle>
           <BannerDescription>
-            在 {agentTitle} 中无需手动改文件即可直接开聊；点击下方任意模型卡片的「设为默认」可一键切换，或复制模型 ID 临时使用。
+            {agent === "claude"
+              ? "命令行与 Claude 桌面版分别记忆默认模型；点击下方卡片可一键设为默认，或复制模型 ID 临时使用。"
+              : `在 ${agentTitle} 中无需手动改文件即可直接开聊；点击下方任意模型卡片的「设为默认」可一键切换，或复制模型 ID 临时使用。`}
           </BannerDescription>
           {agent === "claude" && catalog?.claude_mode === "cn" && onSelectModel && (
             <BannerActions>
@@ -329,12 +359,16 @@ export function ModelsPage({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {group.models.map((m) => {
                   const isDefault = !!activeModel && m.id === activeModel;
+                  const desktopCompatible = agent === "claude" && isDesktopCompatibleModel(m);
+                  const isDesktopDefault = desktopCompatible && !!catalog?.desktop_model && m.id === catalog.desktop_model;
+                  const isSettingCli = target?.model === m.id && target.mode !== "desktop";
+                  const isSettingDesktop = target?.model === m.id && target.mode === "desktop";
                   const ctx = formatContextWindow(m.context_window);
                   return (
                     <Elevated key={m.id} offset={2} shadowLevel={1} className="rounded-xl">
-                      <Card className="flex flex-col gap-2 rounded-xl p-3.5">
+                      <Card className="flex h-full flex-col gap-2 rounded-xl p-3.5">
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                             <span
                               className={cn(typeClass("body"), "text-foreground")}
                               style={{ fontVariationSettings: fontWeights.semibold }}
@@ -362,11 +396,11 @@ export function ModelsPage({
                                 variant="tertiary"
                                 size="compact"
                                 leadingIcon={Check}
-                                loading={feedback?.phase === "slow" && target?.model === m.id}
-                                aria-busy={switching && target?.model === m.id || undefined}
+                                loading={feedback?.phase === "slow" && isSettingCli}
+                                aria-busy={(switching && isSettingCli) || undefined}
                                 title={
                                   agent === "claude" && m.is_cn_alternative
-                                    ? "设为默认后将自动切换为国产省钱模式（四槽位统一使用此模型）"
+                                    ? "设为默认后将切换为国产省钱模式，命令行各档位统一使用此模型"
                                     : undefined
                                 }
                                 disabled={busy || loading || switching || recovering}
@@ -383,7 +417,11 @@ export function ModelsPage({
                         <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <code className={cn(typeClass("micro"), "truncate rounded bg-surface-2 px-1.5 py-0.5 font-mono text-foreground ring-1 ring-border/60")}>
-                              {feedback?.phase === "slow" && target?.model === m.id ? <span role="status">{feedback.message}</span> : m.id}
+                              {feedback?.phase === "slow" && target?.model === m.id ? (
+                                <span role="status">{feedback.message}</span>
+                              ) : (
+                                m.id
+                              )}
                             </code>
                             <button
                               type="button"
@@ -391,7 +429,11 @@ export function ModelsPage({
                               onClick={() => void copyModelId(m.id)}
                               className="inline-flex size-7 shrink-0 items-center justify-center rounded text-[color:var(--action-ink)] hover:bg-hover"
                             >
-                              {copiedId === m.id ? <Check size={12} className="text-success" aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                              {copiedId === m.id ? (
+                                <Check size={12} className="text-success" aria-hidden="true" />
+                              ) : (
+                                <Copy size={12} aria-hidden="true" />
+                              )}
                             </button>
                           </div>
                           <div className="flex shrink-0 items-center gap-2 tabular-nums">
@@ -400,13 +442,34 @@ export function ModelsPage({
                                 {m.price_label}
                               </span>
                             )}
-                            {ctx && (
-                              <span className={cn(typeClass("micro"), "text-muted-foreground")}>
-                                {ctx}
-                              </span>
-                            )}
+                            {ctx && <span className={cn(typeClass("micro"), "text-muted-foreground")}>{ctx}</span>}
                           </div>
                         </div>
+                        {desktopCompatible && onSelectDesktopModel && (
+                          <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/60 pt-2">
+                            <span className={cn(typeClass("micro"), "inline-flex items-center gap-1 text-muted-foreground")}>
+                              <Monitor size={11} aria-hidden="true" />
+                              支持 Claude 桌面版
+                            </span>
+                            {isDesktopDefault ? (
+                              <Badge variant="solid" color="blue" size="compact">
+                                桌面默认
+                              </Badge>
+                            ) : (
+                              <Button
+                                variant="ghost"
+                                size="compact"
+                                loading={feedback?.phase === "slow" && isSettingDesktop}
+                                aria-busy={(switching && isSettingDesktop) || undefined}
+                                disabled={busy || loading || switching || recovering}
+                                aria-label={`将 ${m.display_name || m.id} 设为桌面默认`}
+                                onClick={() => onSelectDesktopModel(m.id, catalog?.tier)}
+                              >
+                                设为桌面默认
+                              </Button>
+                            )}
+                          </div>
+                        )}
                       </Card>
                     </Elevated>
                   );

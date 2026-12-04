@@ -50,6 +50,11 @@ describe("SkillsPanel", () => {
     await userEvent.click(screen.getByRole("button", { name: "启用 · 表格" }));
     expect(run).toHaveBeenLastCalledWith("skill-enable", "sheet");
     await userEvent.click(screen.getByRole("button", { name: "删除 · 表格" }));
+    expect(run).not.toHaveBeenLastCalledWith("skill-delete", "sheet");
+    await userEvent.click(screen.getByRole("button", { name: "启用 · 表格" }));
+    expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "删除 · 表格" }));
+    await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
     expect(run).toHaveBeenLastCalledWith("skill-delete", "sheet");
     await userEvent.click(screen.getByRole("button", { name: "纳入管理 · 自己的" }));
     expect(run).toHaveBeenLastCalledWith("skill-import", "mine");

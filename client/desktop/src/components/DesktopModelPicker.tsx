@@ -1,92 +1,285 @@
-import { useRef, useState } from "react";
-import { Check, Search } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, Check, Search } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import type { CatalogModel, CatalogSnapshot } from "@/lib/desktop";
+import { SwitchMessage } from "@/components/SwitchFeedback";
+import type { SwitchFeedback } from "@/hooks/use-assistant-switches";
+import type { CatalogSnapshot } from "@/lib/desktop";
+import { fontWeights } from "@/lib/font-weight";
+import {
+  formatContextWindow,
+  formatModelPrice,
+  getDesktopCompatibleModels,
+  groupModelsByVendor,
+} from "@/lib/model-catalog";
+import { typeClass } from "@/lib/size-context";
+import { cn } from "@/lib/utils";
 
-export function DesktopModelPicker({ catalog, tierLabel, disabled, onSelect }: {
+export function DesktopModelPicker({
+  catalog,
+  tierLabel,
+  disabled,
+  open: controlledOpen,
+  onOpenChange,
+  pendingSyncAction,
+  feedback,
+  onRetry,
+  recoveryDisabled,
+  onSelect,
+}: {
   catalog: CatalogSnapshot;
   tierLabel?: string;
   disabled: boolean;
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
+  pendingSyncAction?: { label: string; disabled: boolean; onClick: () => void };
+  feedback?: SwitchFeedback;
+  onRetry?: () => void;
+  recoveryDisabled?: boolean;
   onSelect: (model: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
   const [query, setQuery] = useState("");
   const opener = useRef<HTMLButtonElement | null>(null);
   const search = useRef<HTMLInputElement>(null);
-  const models = catalog.enabled ? catalog.models.filter(m => m.desktop_id !== undefined
-    ? !!m.desktop_id
-    : !m.is_cn_alternative && m.id.toLowerCase().startsWith("claude-")) : [];
-  const selected = models.find(m => m.id === catalog.desktop_model);
+
+  const open = controlledOpen ?? internalOpen;
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (open && !wasOpen.current) {
+      setQuery("");
+      if (!opener.current && document.activeElement instanceof HTMLButtonElement) {
+        opener.current = document.activeElement;
+      }
+    }
+    wasOpen.current = open;
+  }, [open]);
+
+  function setOpen(next: boolean) {
+    if (next) setQuery("");
+    if (controlledOpen === undefined) setInternalOpen(next);
+    onOpenChange?.(next);
+  }
+
+  const models = useMemo(() => getDesktopCompatibleModels(catalog), [catalog]);
+  const selected = models.find((m) => m.id === catalog.desktop_model);
   const term = query.trim().toLowerCase();
-  const matches = models.filter(m => [m.id, m.display_name, m.vendor].some(text => text?.toLowerCase().includes(term)));
+  const matches = useMemo(
+    () =>
+      models.filter((m) =>
+        [m.id, m.display_name, m.vendor, m.role_label].some((text) => text?.toLowerCase().includes(term)),
+      ),
+    [models, term],
+  );
+  const groups = useMemo(() => groupModelsByVendor(matches), [matches]);
+  const showVendorHeaders = groups.length > 1;
+
   function show(button: HTMLButtonElement) {
     opener.current = button;
-    setQuery("");
     setOpen(true);
   }
-  function price(model: CatalogModel) {
-    if (model.price_label === "免费") return "免费";
-    const rates = [];
-    if (model.input_cny != null) rates.push(`输入 ¥${model.input_cny}`);
-    if (model.output_cny != null) rates.push(`输出 ¥${model.output_cny}`);
-    return rates.length ? rates.join(" · ") + " / 百万 token" : model.price_label;
-  }
+
+  const synced = catalog.gui_model_synced && !catalog.gui_model_pending;
+  const actionLabel = !selected ? "选择模型" : models.length > 1 ? "更换模型" : "查看清单";
+
   return (
-    <section aria-label="桌面默认模型" className="rounded-lg border border-border bg-surface-2 px-3 py-2.5">
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="text-xs text-muted-foreground">桌面默认模型</div>
-          <div className="mt-1 break-words text-sm font-semibold text-foreground">
-            {selected?.display_name || selected?.id || (models.length ? "请选择默认模型" : "本档暂无兼容模型")}
-          </div>
+    <section
+      aria-label="桌面默认模型"
+      className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className={cn(typeClass("caption"), "text-muted-foreground")}>桌面默认模型</span>
+          {models.length > 0 && (
+            <span
+              role="status"
+              className={cn(
+                typeClass("micro"),
+                "rounded bg-background px-1.5 py-0.5 tabular-nums ring-1 ring-border/70",
+                synced ? "text-muted-foreground" : "text-foreground",
+              )}
+            >
+              {synced
+                ? `已同步 ${models.length} 款`
+                : pendingSyncAction
+                  ? `本档可用 ${models.length} 款`
+                  : `本档可用 ${models.length} 款 · 待同步`}
+            </span>
+          )}
         </div>
-        {(models.length > 1 || (models.length === 1 && !selected)) && (
-          <Button size="compact" variant="secondary" disabled={disabled} onClick={e => show(e.currentTarget)}>
-            {selected ? "更换" : "选择模型"}
+        {models.length > 0 && (
+          <Button size="compact" variant="tertiary" disabled={disabled} onClick={(e) => show(e.currentTarget)}>
+            {actionLabel}
           </Button>
         )}
       </div>
-      {models.length > 0 ? (
-        <div className="mt-2 flex items-center justify-between gap-2 border-t border-border pt-2">
-          <span role="status" className="text-xs text-muted-foreground">
-            {catalog.gui_model_synced && !catalog.gui_model_pending ? `已同步 ${models.length} 款模型` : `本档可用 ${models.length} 款 · 待同步`}
-          </span>
-          <Button size="compact" variant="secondary" disabled={disabled} onClick={e => show(e.currentTarget)}>查看清单</Button>
+
+      <div className="flex min-w-0 items-baseline justify-between gap-2">
+        <div
+          className={cn(
+            typeClass("body"),
+            "min-w-0 break-words",
+            selected ? "text-foreground" : "text-muted-foreground",
+          )}
+          style={{ fontVariationSettings: selected ? fontWeights.semibold : fontWeights.normal }}
+        >
+          {selected?.display_name || selected?.id || (models.length ? "尚未选择默认模型" : "本档暂无兼容模型")}
         </div>
-      ) : <p className="mt-1 text-xs text-muted-foreground">可使用命令行，或切换线路查看。</p>}
+        {selected?.display_name && selected.display_name !== selected.id && (
+          <span className={cn(typeClass("micro"), "shrink-0 truncate font-mono text-muted-foreground")}>
+            {selected.id}
+          </span>
+        )}
+      </div>
+
+      {models.length === 0 && (
+        <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
+          可使用命令行，或切换其他线路查看支持的桌面模型。
+        </p>
+      )}
+
+      {pendingSyncAction && (
+        <div
+          role="status"
+          className="mt-0.5 flex flex-wrap items-center justify-between gap-2 rounded-md bg-background/80 px-2.5 py-1.5 ring-1 ring-border/70"
+        >
+          <span className={cn(typeClass("micro"), "inline-flex items-center gap-1.5 text-foreground")}>
+            <AlertCircle size={12} className="shrink-0 text-warning" aria-hidden="true" />
+            命令行已更新 · 桌面版待同步
+          </span>
+          <Button
+            type="button"
+            size="compact"
+            variant="tertiary"
+            disabled={pendingSyncAction.disabled}
+            onClick={pendingSyncAction.onClick}
+          >
+            {pendingSyncAction.label}
+          </Button>
+        </div>
+      )}
+
+      {feedback && <SwitchMessage feedback={feedback} onRetry={onRetry} disabled={recoveryDisabled} />}
+
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent size="lg" className="flex max-h-[85dvh] flex-col"
-          onOpenAutoFocus={e => { e.preventDefault(); search.current?.focus(); }}
-          onCloseAutoFocus={e => { e.preventDefault(); opener.current?.focus(); }}>
+        <DialogContent
+          size="lg"
+          className="flex max-h-[85dvh] flex-col"
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            search.current?.focus();
+          }}
+          onCloseAutoFocus={(e) => {
+            e.preventDefault();
+            const target = opener.current;
+            opener.current = null;
+            target?.focus();
+          }}
+        >
           <DialogHeader>
-            <DialogTitle>{tierLabel ? tierLabel + "线路" : "当前线路"} · 桌面模型</DialogTitle>
-            <DialogDescription>本档共 {models.length} 款。默认模型用于新对话，其他模型可在 Claude 桌面版中切换。</DialogDescription>
+            <DialogTitle>{tierLabel ? `${tierLabel}线路` : "当前线路"} · 桌面模型</DialogTitle>
+            <DialogDescription>
+              本档共 {models.length} 款支持桌面版。默认模型用于新对话，其余可在 Claude 桌面版中随时切换。
+            </DialogDescription>
           </DialogHeader>
           <label className="flex shrink-0 items-center gap-2 rounded-md border border-[var(--control-border)] bg-background px-3 py-2 focus-within:ring-2 focus-within:ring-ring">
-            <Search size={16} aria-hidden="true" />
-            <input ref={search} aria-label="搜索桌面模型" placeholder="搜索模型名称或厂商" value={query}
-              onChange={e => setQuery(e.target.value)} className="min-w-0 flex-1 bg-transparent text-sm outline-none" />
+            <Search size={15} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+            <input
+              ref={search}
+              aria-label="搜索桌面模型"
+              placeholder="搜索模型名称、厂商或定位"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className={cn(typeClass("body"), "min-w-0 flex-1 bg-transparent text-foreground placeholder:text-muted-foreground outline-none")}
+            />
           </label>
-          <ul className="mt-3 min-h-0 overflow-y-auto">
-            {matches.map(m => {
-              const current = m.id === selected?.id;
-              const rate = price(m);
-              return (
-                <li key={m.id} className="flex items-center justify-between gap-3 border-b border-border py-2.5 last:border-0">
-                  <div className="min-w-0">
-                    <div className="break-words text-sm font-medium">{m.display_name || m.id}</div>
-                    {rate && <div className="mt-0.5 text-xs text-muted-foreground">{rate}</div>}
+          <div className="mt-3 min-h-0 flex-1 overflow-y-auto pr-1">
+            {groups.map((group) => (
+              <div key={group.vendor} className="mb-3 last:mb-0">
+                {showVendorHeaders && (
+                  <div className="mb-1 flex items-center gap-1.5">
+                    <span
+                      className={cn(typeClass("caption"), "text-muted-foreground")}
+                      style={{ fontVariationSettings: fontWeights.semibold }}
+                    >
+                      {group.label}
+                    </span>
+                    <Badge variant="solid" color="gray" size="compact">
+                      {group.models.length}
+                    </Badge>
                   </div>
-                  {current ? <span className="flex shrink-0 items-center gap-1 text-xs font-semibold text-foreground"><Check size={14} />当前默认</span>
-                    : <Button variant="secondary" size="compact" disabled={disabled}
-                        aria-label={`将 ${m.display_name || m.id} 设为默认`}
-                        onClick={() => { setOpen(false); onSelect(m.id); }}>设为默认</Button>}
-                </li>
-              );
-            })}
-          </ul>
-          {!matches.length && <p role="status" className="py-4 text-center text-sm text-muted-foreground">没有找到匹配的模型</p>}
+                )}
+                <ul className="m-0 list-none divide-y divide-border/70 p-0">
+                  {group.models.map((m) => {
+                    const current = m.id === selected?.id;
+                    const rate = formatModelPrice(m);
+                    const ctx = formatContextWindow(m.context_window);
+                    return (
+                      <li key={m.id} className="flex items-center justify-between gap-3 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={cn(typeClass("body"), "break-words text-foreground")}
+                              style={{ fontVariationSettings: fontWeights.semibold }}
+                            >
+                              {m.display_name || m.id}
+                            </span>
+                            {m.is_latest && (
+                              <Badge variant="solid" color="accent" size="compact">
+                                最新
+                              </Badge>
+                            )}
+                            {m.role_label && (
+                              <Badge variant="ghost" color="gray" size="compact">
+                                {m.role_label}
+                              </Badge>
+                            )}
+                            {m.is_cn_alternative && !m.role_label && (
+                              <Badge variant="ghost" color="gray" size="compact">
+                                国产省钱
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground">
+                            {m.display_name && m.display_name !== m.id && (
+                              <code className={cn(typeClass("micro"), "font-mono text-muted-foreground")}>{m.id}</code>
+                            )}
+                            {rate && <span className={cn(typeClass("micro"), "tabular-nums")}>{rate}</span>}
+                            {ctx && <span className={cn(typeClass("micro"), "tabular-nums")}>{ctx}</span>}
+                          </div>
+                        </div>
+                        {current ? (
+                          <Badge variant="solid" color="green" size="compact">
+                            <Check size={12} className="mr-1 inline" aria-hidden="true" />
+                            当前默认
+                          </Badge>
+                        ) : (
+                          <Button
+                            variant="tertiary"
+                            size="compact"
+                            disabled={disabled}
+                            aria-label={`将 ${m.display_name || m.id} 设为默认`}
+                            onClick={() => {
+                              setOpen(false);
+                              onSelect(m.id);
+                            }}
+                          >
+                            设为默认
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+            {!matches.length && (
+              <p role="status" className={cn(typeClass("body"), "py-6 text-center text-muted-foreground")}>
+                没有找到匹配的模型
+              </p>
+            )}
+          </div>
         </DialogContent>
       </Dialog>
     </section>

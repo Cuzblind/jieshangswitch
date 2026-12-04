@@ -74,13 +74,100 @@ describe("home layout", () => {
     render(<App />);
     const panel = within(await screen.findByRole("region", { name: "桌面默认模型" }));
     expect(panel.getByText("本档可用 2 款 · 待同步")).toBeVisible();
-    await userEvent.click(panel.getByRole("button", { name: "查看清单" }));
+    expect(panel.getAllByRole("button")).toHaveLength(1);
+    await userEvent.click(panel.getByRole("button", { name: "更换模型" }));
     const dialog = within(await screen.findByRole("dialog", { name: "省钱线路 · 桌面模型" }));
     expect(dialog.getAllByRole("listitem")).toHaveLength(2);
     expect(dialog.getByText("当前默认")).toBeVisible();
     await userEvent.type(dialog.getByRole("textbox"), "DEEP");
     expect(dialog.getAllByRole("listitem")).toHaveLength(1);
     expect(dialog.getByRole("button", { name: "将 DeepSeek V3.2 设为默认" })).toBeEnabled();
+  });
+
+  it("turns the primary desktop CTA into a model picker trigger when no desktop model is chosen yet", async () => {
+    const state = fixture({
+      catalogs: {
+        claude: {
+          enabled: true,
+          agent: "claude",
+          version: 1,
+          tier: "balanced",
+          tier_label: "均衡",
+          default_model: "claude-sonnet-4-5",
+          models: [
+            { id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5", vendor: "Anthropic" },
+            { id: "deepseek-v3.2", display_name: "DeepSeek V3.2", vendor: "DeepSeek", desktop_id: "claude-ds" },
+          ],
+        },
+      },
+    });
+    api.state.mockResolvedValue(state);
+    render(<App />);
+    const claude = await screen.findByRole("article", { name: "Claude Code" });
+    const cta = await within(claude).findByRole("button", { name: "先选桌面模型 · Claude Code" });
+    expect(cta).toBeEnabled();
+    await userEvent.click(cta);
+    const dialog = await screen.findByRole("dialog", { name: "均衡线路 · 桌面模型" });
+    expect(dialog).toBeVisible();
+    await userEvent.type(within(dialog).getByRole("textbox"), "Deep");
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(cta).toHaveFocus();
+    await userEvent.click(cta);
+    const reopened = await screen.findByRole("dialog", { name: "均衡线路 · 桌面模型" });
+    expect(within(reopened).getByRole("textbox")).toHaveValue("");
+  });
+
+  it("avoids repeating 待同步 in the top pill when the inline sync recovery bar is shown", async () => {
+    const state = fixture({
+      catalogs: {
+        claude: {
+          enabled: true,
+          agent: "claude",
+          version: 1,
+          tier: "balanced",
+          tier_label: "均衡",
+          default_model: "claude-sonnet-4-5",
+          desktop_model: "claude-sonnet-4-5",
+          gui_model_synced: true,
+          gui_model_pending: true,
+          models: [
+            { id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5", vendor: "Anthropic" },
+          ],
+        },
+      },
+    });
+    api.state.mockResolvedValue(state);
+    render(<App />);
+    const panel = within(await screen.findByRole("region", { name: "桌面默认模型" }));
+    expect(panel.getByText("本档可用 1 款")).toBeVisible();
+    expect(panel.queryByText("本档可用 1 款 · 待同步")).toBeNull();
+    expect(panel.getByText("命令行已更新 · 桌面版待同步")).toBeVisible();
+  });
+
+  it("shows the styled GLM replacement prompt on the Codex card when needed", async () => {
+    const state = fixture({
+      statuses: [
+        { agent: "claude", name: "Claude Code", state: "ok", badge: "能用了" },
+        { agent: "codex", name: "Codex", state: "ok", badge: "能用了" },
+      ],
+      catalogs: {
+        codex: {
+          enabled: true,
+          agent: "codex",
+          version: 1,
+          tier: "economy",
+          default_model: "gpt-5.4",
+          needs_replacement: true,
+          models: [{ id: "gpt-5.4", display_name: "GPT 5.4", vendor: "OpenAI" }],
+        },
+      },
+    });
+    api.state.mockResolvedValue(state);
+    render(<App />);
+    const codex = await screen.findByRole("article", { name: "Codex" });
+    expect(within(codex).getByText("当前线路的 GLM 暂不支持 Codex")).toBeVisible();
+    expect(within(codex).getByRole("button", { name: "选择替代模型" })).toBeEnabled();
   });
 
   it("offers workspace repair on installed Windows Claude and keeps the CLI available", async () => {

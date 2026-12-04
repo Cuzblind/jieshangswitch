@@ -1,5 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, Coins, Hash, RefreshCw } from "lucide-react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, ChevronDown, Coins, Hash, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -304,6 +304,7 @@ export function UsagePage({
   onGoHome: () => void;
 }) {
   const [modelFilter, setModelFilter] = useState("all");
+  const [expandedLogId, setExpandedLogId] = useState<number | null>(null);
   const rangeLabel = RANGES.find((r) => r.value === range)?.label ?? "24小时";
   const matched = !!usage && usage.range === range;
   const logs = useMemo(() => (matched ? (usage?.logs ?? []) : []), [matched, usage?.logs]);
@@ -443,10 +444,17 @@ export function UsagePage({
       {modelBreakdown.length > 1 && (
         <Elevated offset={2} shadowLevel={1} className="rounded-xl">
           <Card className="flex flex-col gap-2.5 rounded-xl p-4" aria-label="按模型花费分布" role="region">
-            <div className="flex items-center justify-between gap-2">
-              <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-                近期模型花费分布
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                  近期模型花费分布
+                </span>
+                <span className={cn(typeClass("micro"), "text-muted-foreground")}>
+                  {totalRequests > logs.length
+                    ? `仅统计下方最近 ${logs.length} 条记录（周期共 ${totalRequests.toLocaleString("zh-CN")} 条）`
+                    : `基于下方最近 ${logs.length} 条记录统计`}
+                </span>
+              </div>
               <span className={cn(typeClass("micro"), "text-muted-foreground")}>
                 点击模型可筛选下方日志
               </span>
@@ -529,31 +537,110 @@ export function UsagePage({
                   description="在 Claude Code 或 Codex 中发出对话后，这里会自动展示模型、Token 与费用明细。"
                 />
               ) : (
-                filteredLogs.map((row, index) => (
-                  <TableRow key={row.id} index={index}>
-                    <TableCell className="whitespace-nowrap tabular-nums">
-                      {formatLogTime(row.createdAt)}
-                    </TableCell>
-                    <TableCell className="max-w-[240px] truncate font-mono text-foreground">
-                      {row.model || "-"}
-                    </TableCell>
-                    <TableCell className="text-right whitespace-nowrap tabular-nums">
-                      {formatCompactTokens(row.promptTokens)} / {formatCompactTokens(row.completionTokens)}
-                    </TableCell>
-                    <TableCell className="text-right whitespace-nowrap tabular-nums">
-                      {formatLatency(row.useTimeMs)}
-                    </TableCell>
-                    <TableCell className="text-right whitespace-nowrap tabular-nums text-foreground">
-                      ¥{row.costCny}
-                      {row.billing && <details className="text-xs text-muted-foreground"><summary className="cursor-pointer">{row.billing.display_cny_cache_write != null ? `缓存写入 ¥${row.billing.display_cny_cache_write.toFixed(2)}` : "费用明细"}</summary>
-                        <div>输入 {row.promptTokens}{row.billing.display_cny_input != null && ` · ¥${row.billing.display_cny_input.toFixed(4)}`}</div>
-                        <div>输出 {row.completionTokens}{row.billing.display_cny_output != null && ` · ¥${row.billing.display_cny_output.toFixed(4)}`}</div>
-                        <div>缓存读取 {row.billing.cache_tokens}{row.billing.display_cny_cache_read != null && ` · ¥${row.billing.display_cny_cache_read.toFixed(4)}`} · 写入 {row.billing.cache_write_tokens}</div>
-                        {(row.billing.cache_creation_tokens_1h > 0 || row.billing.cache_creation_tokens_5m > 0) && <div>5 分钟 {row.billing.cache_creation_tokens_5m} · 1 小时 {row.billing.cache_creation_tokens_1h}</div>}
-                      </details>}
-                    </TableCell>
-                  </TableRow>
-                ))
+                filteredLogs.map((row, index) => {
+                  const billing = row.billing;
+                  const expanded = !!billing && expandedLogId === row.id;
+                  const triggerText = billing
+                    ? billing.display_cny_cache_write != null
+                      ? `缓存写入 ¥${billing.display_cny_cache_write.toFixed(2)}`
+                      : "费用明细"
+                    : "";
+                  return (
+                    <Fragment key={row.id}>
+                      <TableRow index={index}>
+                        <TableCell className="whitespace-nowrap tabular-nums">
+                          {formatLogTime(row.createdAt)}
+                        </TableCell>
+                        <TableCell className="max-w-[240px] truncate font-mono text-foreground">
+                          {row.model || "-"}
+                        </TableCell>
+                        <TableCell className="text-right whitespace-nowrap tabular-nums">
+                          {formatCompactTokens(row.promptTokens)} / {formatCompactTokens(row.completionTokens)}
+                        </TableCell>
+                        <TableCell className="text-right whitespace-nowrap tabular-nums">
+                          {formatLatency(row.useTimeMs)}
+                        </TableCell>
+                        <TableCell className="text-right whitespace-nowrap tabular-nums text-foreground">
+                          <div className="inline-flex flex-col items-end gap-0.5">
+                            <span>¥{row.costCny}</span>
+                            {billing && (
+                              <button
+                                type="button"
+                                aria-expanded={expanded}
+                                onClick={() => setExpandedLogId(expanded ? null : row.id)}
+                                className={cn(
+                                  typeClass("micro"),
+                                  "inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[color:var(--action-ink)] hover:bg-hover",
+                                )}
+                              >
+                                <span>{triggerText}</span>
+                                <ChevronDown
+                                  size={11}
+                                  aria-hidden="true"
+                                  className={cn("transition-transform duration-150", expanded && "rotate-180")}
+                                />
+                              </button>
+                            )}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                      {expanded && billing && (
+                        <tr className="border-b border-border/60 bg-surface-2/70">
+                          <td colSpan={5} className="px-3 py-2.5">
+                            <div className="flex flex-col gap-2">
+                              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                                <div className="rounded-md bg-background px-2.5 py-1.5 ring-1 ring-border/60">
+                                  <div className={cn(typeClass("micro"), "text-muted-foreground")}>输入 Token</div>
+                                  <div className={cn(typeClass("caption"), "mt-0.5 tabular-nums text-foreground")}>
+                                    {row.promptTokens.toLocaleString("zh-CN")}
+                                    {billing.display_cny_input != null && (
+                                      <span className="ml-1 text-muted-foreground">· ¥{billing.display_cny_input.toFixed(4)}</span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="rounded-md bg-background px-2.5 py-1.5 ring-1 ring-border/60">
+                                  <div className={cn(typeClass("micro"), "text-muted-foreground")}>输出 Token</div>
+                                  <div className={cn(typeClass("caption"), "mt-0.5 tabular-nums text-foreground")}>
+                                    {row.completionTokens.toLocaleString("zh-CN")}
+                                    {billing.display_cny_output != null && (
+                                      <span className="ml-1 text-muted-foreground">· ¥{billing.display_cny_output.toFixed(4)}</span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="rounded-md bg-background px-2.5 py-1.5 ring-1 ring-border/60">
+                                  <div className={cn(typeClass("micro"), "text-muted-foreground")}>缓存读取</div>
+                                  <div className={cn(typeClass("caption"), "mt-0.5 tabular-nums text-foreground")}>
+                                    {billing.cache_tokens.toLocaleString("zh-CN")}
+                                    {billing.display_cny_cache_read != null && (
+                                      <span className="ml-1 text-muted-foreground">· ¥{billing.display_cny_cache_read.toFixed(4)}</span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="rounded-md bg-background px-2.5 py-1.5 ring-1 ring-border/60">
+                                  <div className={cn(typeClass("micro"), "text-muted-foreground")}>缓存写入</div>
+                                  <div className={cn(typeClass("caption"), "mt-0.5 tabular-nums text-foreground")}>
+                                    {billing.cache_write_tokens.toLocaleString("zh-CN")}
+                                    {billing.display_cny_cache_write != null && (
+                                      <span className="ml-1 text-muted-foreground">· ¥{billing.display_cny_cache_write.toFixed(2)}</span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                              {(billing.cache_creation_tokens_1h > 0 || billing.cache_creation_tokens_5m > 0) && (
+                                <div className={cn(typeClass("micro"), "flex flex-wrap items-center justify-between gap-2 text-muted-foreground tabular-nums")}>
+                                  <span>
+                                    缓存写入细分：5 分钟 {billing.cache_creation_tokens_5m} · 1 小时 {billing.cache_creation_tokens_1h}
+                                  </span>
+                                  <span>预先缓存长上下文会在首次写入时计费，后续多轮对话复用可大幅省钱</span>
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })
               )}
             </TableBody>
           </Table>

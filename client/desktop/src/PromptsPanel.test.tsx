@@ -29,6 +29,15 @@ describe("PromptsPanel", () => {
     expect(run).toHaveBeenCalledWith("prompt-enable", { promptId: "" });
     expect(screen.getAllByRole("button", { name: "删除" })).toHaveLength(1);
     await userEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(run).not.toHaveBeenCalledWith("prompt-delete", { promptId: "p-2" });
+    await userEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(run).not.toHaveBeenCalledWith("prompt-delete", { promptId: "p-2" });
+    await userEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(screen.getByRole("button", { name: "确认删除" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "启用" }));
+    expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "删除" }));
+    await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
     expect(run).toHaveBeenCalledWith("prompt-delete", { promptId: "p-2" });
   });
 

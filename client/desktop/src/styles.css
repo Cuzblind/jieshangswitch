@@ -164,6 +164,7 @@
 }
 
 :root {
+  color-scheme: light;
   --radius: 0.625rem;
   --fluid-accent: #6B97FF;
   --action-ink: #2455a4;
@@ -252,6 +253,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --action-ink: #9dc1ff;
   --control-border: #8390a2;
   --control-fill: #2a2e35;

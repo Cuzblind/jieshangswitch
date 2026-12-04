@@ -10,7 +10,6 @@ import {
   ChevronsUpDown,
   Copy,
   Cpu,
-  Download,
   ExternalLink,
   FileText,
   FolderOpen,
@@ -834,11 +833,11 @@ function DesktopShell() {
                 >
                   去网页充值
                 </Button>
-                <Tooltip content="刷新状态与余额" side="top">
+                <Tooltip content="刷新余额" side="top">
                   <Button
                     variant="ghost"
                     size="compact"
-                    aria-label="刷新状态与余额"
+                    aria-label="刷新余额"
                     disabled={balanceLoading || unavailable}
                     onClick={() => void refreshBalance()}
                   >
@@ -894,17 +893,6 @@ function DesktopShell() {
             </div>
             {page === "home" && (
               <div className="flex items-center gap-2">
-                {availableVersion && (
-                  <Button
-                    variant={toolUpdatesReady.length > 0 ? "tertiary" : "primary"}
-                    size="compact"
-                    leadingIcon={Download}
-                    disabled={clientChecking || clientUpdating}
-                    onClick={openAvailableUpdate}
-                  >
-                    接上AI 有更新
-                  </Button>
-                )}
                 {toolUpdatesReady.length > 0 ? (
                   <Tooltip
                     content={
@@ -1128,7 +1116,7 @@ function DesktopShell() {
                           <div className="flex min-w-0 flex-1 items-center gap-2.5">
                             <FolderOpen size={15} className="shrink-0 text-primary" aria-hidden="true" />
                             <div className="min-w-0">
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
                                 <span
                                   className={cn(typeClass("caption"), "text-muted-foreground")}
                                   style={{ fontVariationSettings: fontWeights.semibold }}
@@ -1141,6 +1129,9 @@ function DesktopShell() {
                                 >
                                   {shortDir}
                                 </span>
+                                <Badge variant="ghost" color="gray" size="compact">
+                                  仅打开命令行时生效
+                                </Badge>
                               </div>
                               <p className={cn(typeClass("micro"), "m-0 truncate text-muted-foreground")} title={fullDir}>
                                 {fullDir}
@@ -1271,12 +1262,17 @@ function DesktopShell() {
                 feedback={switches.forAgent(panelAgent)}
                 onRetry={() => switches.retry(panelAgent)}
                 activeTier={panelStatus?.tier}
+                tiers={panelStatus?.tiers}
                 tierLocked={panelStatus?.tierLocked}
                 tierLockReason={panelStatus?.tierLockReason}
                 onRefresh={() => void loadPanel("models", panelAgent)}
                 onGoHome={() => go("home")}
                 onOpenPricing={() => void act("open-pricing")}
+                onSwitchTier={(tier) => void switches.run(panelAgent, { kind: "tier", tier })}
                 onSelectModel={(model, mode) => void switches.run(panelAgent, { kind: "model", model, mode })}
+                onSelectDesktopModel={(model, tier) =>
+                  void switches.run(panelAgent, { kind: "model", mode: "desktop", model, tier })
+                }
               />
             );
           })()}
