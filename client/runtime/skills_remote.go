@@ -1,6 +1,8 @@
 package clientruntime
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,8 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -152,6 +154,31 @@ func (a *App) fetchRemoteSkillsCatalog(secret string) (*RemoteSkillsCatalog, err
 	return &out.Data, nil
 }
 
+func (a *App) remoteSkillItem(secret, slug string) (RemoteSkillItem, error) {
+	a.mu.Lock()
+	catalog := a.skillCatalog
+	a.mu.Unlock()
+	// Keep the digest of the item shown to the user. For direct installs that
+	// have no cached item, check the catalog before downloading the archive.
+	if catalog != nil {
+		for _, item := range catalog.Items {
+			if item.Slug == slug {
+				return item, nil
+			}
+		}
+	}
+	catalog, err := a.fetchRemoteSkillsCatalog(secret)
+	if err != nil {
+		return RemoteSkillItem{}, err
+	}
+	for _, item := range catalog.Items {
+		if item.Slug == slug {
+			return item, nil
+		}
+	}
+	return RemoteSkillItem{}, nil
+}
+
 func (a *App) installRemoteSkill(agent, slug string) ([]Skill, error) {
 	if !validAgent(agent) {
 		return nil, errors.New("请选择 Claude Code 或 Codex")
@@ -163,6 +190,15 @@ func (a *App) installRemoteSkill(agent, slug string) ([]Skill, error) {
 	secret := a.desktopSkillSecret(agent)
 	if secret == "" {
 		return nil, errors.New("请先接上 Claude Code 或 Codex 后再一键安装")
+	}
+	item, err := a.remoteSkillItem(secret, slug)
+	if err != nil {
+		return nil, err
+	}
+	if len(item.SupportedAgents) > 0 && !slices.ContainsFunc(item.SupportedAgents, func(s string) bool {
+		return strings.EqualFold(strings.TrimSpace(s), agent)
+	}) {
+		return nil, errors.New("这个 Skill 不支持所选助手")
 	}
 
 	req, err := http.NewRequest(http.MethodGet, a.origin+"/api/install/skills/"+slug+"/download", nil)
@@ -211,29 +247,18 @@ func (a *App) installRemoteSkill(agent, slug string) ([]Skill, error) {
 		return nil, errors.New("安装包超过 20 MB 上限，已拒绝安装")
 	}
 
-	expectedSHA := strings.TrimSpace(strings.ToLower(resp.Header.Get("X-Content-SHA256")))
-	if expectedSHA != "" {
-		sum := sha256.Sum256(data)
-		actualSHA := hex.EncodeToString(sum[:])
-		if actualSHA != expectedSHA {
+	sum := sha256.Sum256(data)
+	actualSHA := hex.EncodeToString(sum[:])
+	expected := append([]string{item.ZipSHA256}, resp.Header.Values("X-Content-SHA256")...)
+	for _, digest := range expected {
+		if digest = strings.TrimSpace(digest); digest != "" && !strings.EqualFold(digest, actualSHA) {
 			return nil, errors.New("安装包校验失败（SHA-256 不一致），请重新尝试")
 		}
 	}
 
-	tmpFile, err := os.CreateTemp("", "jieshangai-skill-*.zip")
+	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil, errors.New("无法创建临时文件以安装 Skill")
+		return nil, errors.New("这不是可以打开的 zip 文件")
 	}
-	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
-
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return nil, errors.New("写入临时安装包失败")
-	}
-	if err := tmpFile.Close(); err != nil {
-		return nil, errors.New("保存临时安装包失败")
-	}
-
-	return ImportSkillZipWithName(agent, tmpPath, slug)
+	return importSkillZip(agent, z.File, slug+".zip", slug, skillSourceRemote)
 }

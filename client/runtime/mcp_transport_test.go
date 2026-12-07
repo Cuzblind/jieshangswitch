@@ -112,3 +112,19 @@ func TestMCPTransportValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPNetworkTransportsRequireHTTPHost(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	for _, transport := range []string{"http", "sse"} {
+		for _, address := range []string{"https://", "https:///mcp", "https://:443/mcp", "http:opaque", "http://[bad", "https://host:port", "https://host/%broken", "ftp://example.test"} {
+			s := MCPServer{Name: "invalid", Type: transport, URL: address}
+			if _, err := SaveMCP("claude", s); err == nil {
+				t.Fatalf("%s accepted %q", transport, address)
+			}
+		}
+		s := MCPServer{Name: transport, Type: transport, URL: "http://[::1]:8080/mcp?demo=1"}
+		if _, err := SaveMCP("claude", s); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

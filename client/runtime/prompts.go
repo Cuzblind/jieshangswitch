@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,27 +53,6 @@ func newPromptID(prefix string) string {
 	return prefix + hex.EncodeToString(b)
 }
 
-// writeUserFile replaces a file atomically without touching the permissions of
-// its directory, which belongs to the assistant rather than to this app.
-func writeUserFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	mode := os.FileMode(0o644)
-	if st, err := os.Stat(path); err == nil {
-		mode = st.Mode().Perm()
-	}
-	tmp := path + ".jieshangai.tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
 func loadPrompts(agent string) ([]Prompt, error) {
 	data, err := os.ReadFile(promptStore(agent))
 	if os.IsNotExist(err) {
@@ -95,7 +76,7 @@ func savePrompts(agent string, list []Prompt) error {
 	if err := os.MkdirAll(filepath.Dir(promptStore(agent)), 0o700); err != nil {
 		return err
 	}
-	return writePrivateFile(promptStore(agent), data)
+	return writeRuntimeFile(promptStore(agent), data, 0o600)
 }
 
 func validatePrompt(name, content string) error {
@@ -112,32 +93,32 @@ func now() string { return time.Now().UTC().Format(time.RFC3339) }
 
 // syncLive folds hand edits made to the live file back into the enabled prompt,
 // or keeps them as a disabled backup when nothing is enabled.
-func syncLive(agent, target string, list []Prompt) ([]Prompt, error) {
-	raw, err := os.ReadFile(target)
-	if os.IsNotExist(err) {
-		return list, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	live := string(raw)
+func syncLive(live string, list []Prompt) ([]Prompt, bool) {
 	if strings.TrimSpace(live) == "" {
-		return list, nil
+		return list, false
 	}
 	for i := range list {
 		if list[i].Enabled {
 			if list[i].Content != live {
 				list[i].Content, list[i].UpdatedAt = live, now()
+				return list, true
 			}
-			return list, nil
+			return list, false
 		}
 	}
 	for _, p := range list {
 		if strings.TrimSpace(p.Content) == strings.TrimSpace(live) {
-			return list, nil
+			return list, false
 		}
 	}
-	return append(list, Prompt{ID: newPromptID("backup-"), Name: "原有设置（自动备份）", Content: live, UpdatedAt: now()}), nil
+	return append(list, Prompt{ID: newPromptID("backup-"), Name: "原有设置（自动备份）", Content: live, UpdatedAt: now()}), true
+}
+
+func commitLivePrompt(agent string, previous runtimeFileSnapshot, content []byte, list []Prompt) error {
+	if err := writeUserFile(previous.path, content); err != nil {
+		return fmt.Errorf("没能写入助手的提示词文件：%w", err)
+	}
+	return previous.rollbackOnError(savePrompts(agent, list))
 }
 
 func ListPrompts(agent string) ([]Prompt, error) {
@@ -178,13 +159,35 @@ func SavePrompt(agent, id, name, content string) ([]Prompt, error) {
 		list = append(list, Prompt{ID: newPromptID("p-"), Name: name, Content: content, UpdatedAt: now()})
 		return list, savePrompts(agent, list)
 	}
-	list[index].Name, list[index].Content, list[index].UpdatedAt = name, content, now()
-	if list[index].Enabled {
-		if err := writeUserFile(target, []byte(content)); err != nil {
-			return nil, errors.New("没能写入助手的提示词文件")
+	old := list[index]
+	updated := Prompt{ID: id, Name: name, Content: content, UpdatedAt: now(), Enabled: old.Enabled}
+	if !old.Enabled {
+		list[index] = updated
+		return list, savePrompts(agent, list)
+	}
+	previous, err := snapshotRuntimeFile(target)
+	if err != nil {
+		return nil, err
+	}
+	live := string(previous.data)
+	const backupName = "外部修改备份 "
+	if live != old.Content && strings.TrimSpace(live) != "" && !slices.ContainsFunc(list, func(p Prompt) bool {
+		return !p.Enabled && p.Content == live && strings.HasPrefix(p.Name, backupName)
+	}) {
+		timestamp := now()
+		list = append(list, Prompt{
+			ID: newPromptID("backup-"), Name: backupName + timestamp,
+			Content: live, UpdatedAt: timestamp,
+		})
+		if err := savePrompts(agent, list); err != nil {
+			return nil, err
 		}
 	}
-	return list, savePrompts(agent, list)
+	list[index] = updated
+	if err := commitLivePrompt(agent, previous, []byte(content), list); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
 
 // EnablePrompt makes one prompt live. An empty id disables the current one.
@@ -208,25 +211,31 @@ func EnablePrompt(agent, id string) ([]Prompt, error) {
 	if id != "" && chosen < 0 {
 		return nil, errors.New("没有找到这条提示词")
 	}
-	// Save whatever is in the live file first, so nothing is silently lost.
-	if list, err = syncLive(agent, target, list); err != nil {
+	previous, err := snapshotRuntimeFile(target)
+	if err != nil {
 		return nil, err
 	}
-	if err := savePrompts(agent, list); err != nil {
-		return nil, err
+	// Save whatever is in the live file first, so nothing is silently lost.
+	list, changed := syncLive(string(previous.data), list)
+	if changed {
+		if err := savePrompts(agent, list); err != nil {
+			return nil, err
+		}
 	}
 	for i := range list {
 		list[i].Enabled = i == chosen
 	}
+	if chosen < 0 && !previous.exists {
+		return list, savePrompts(agent, list)
+	}
+	var content []byte
 	if chosen >= 0 {
-		err = writeUserFile(target, []byte(list[chosen].Content))
-	} else if _, statErr := os.Stat(target); statErr == nil {
-		err = writeUserFile(target, nil)
+		content = []byte(list[chosen].Content)
 	}
-	if err != nil {
-		return nil, errors.New("没能写入助手的提示词文件")
+	if err := commitLivePrompt(agent, previous, content, list); err != nil {
+		return nil, err
 	}
-	return list, savePrompts(agent, list)
+	return list, nil
 }
 
 // DeletePrompt refuses to remove the prompt that is currently live.

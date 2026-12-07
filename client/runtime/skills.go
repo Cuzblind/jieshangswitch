@@ -3,6 +3,7 @@ package clientruntime
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -26,7 +27,12 @@ const (
 	maxSkillBytes  = 50 << 20
 	maxSkillFiles  = 5000
 	maxSkillsCount = 200
+	skillImported  = "imported"
+	skillInstalled = "installed"
+	skillEnabled   = "enabled"
 )
+
+var errSkillTooLarge = errors.New("这个 Skill 太大了（超过 50 MB 或 5000 个文件）")
 
 const maxSkillDirRunes = 64
 
@@ -47,15 +53,24 @@ func skillDirProblem(dir string) string {
 	case strings.HasSuffix(dir, " ") || strings.HasSuffix(dir, "."):
 		return "文件夹名不能以空格或点结尾"
 	}
-	base, _, _ := strings.Cut(strings.ToLower(dir), ".")
-	switch base {
-	case "con", "prn", "aux", "nul":
-		return "这是 Windows 保留的名字"
-	}
-	if len(base) == 4 && (strings.HasPrefix(base, "com") || strings.HasPrefix(base, "lpt")) && base[3] >= '1' && base[3] <= '9' {
+	if reservedSkillDirName(dir) {
 		return "这是 Windows 保留的名字"
 	}
 	return ""
+}
+
+func reservedSkillDirName(dir string) bool {
+	base, _, _ := strings.Cut(strings.ToLower(dir), ".")
+	base = strings.TrimRight(base, " ")
+	switch base {
+	case "con", "prn", "aux", "nul", "conin$", "conout$":
+		return true
+	}
+	if strings.HasPrefix(base, "com") || strings.HasPrefix(base, "lpt") {
+		digit, size := utf8.DecodeRuneInString(base[3:])
+		return len(base) == 3+size && (digit >= '1' && digit <= '9' || strings.ContainsRune("¹²³", digit))
+	}
+	return false
 }
 
 type Skill struct {
@@ -64,6 +79,8 @@ type Skill struct {
 	Description string `json:"description,omitempty"`
 	// Origin is the assistant the skill was imported from.
 	Origin string `json:"origin,omitempty"`
+	// Source is set for app-installed skills. Older records may omit it.
+	Source string `json:"source,omitempty"`
 	// Derived on every read, never stored.
 	Enabled  bool `json:"enabled"`
 	Managed  bool `json:"managed"`
@@ -108,7 +125,7 @@ func loadSkills() ([]Skill, error) {
 func saveSkills(list []Skill) error {
 	clean := make([]Skill, len(list))
 	for i, s := range list {
-		clean[i] = Skill{Dir: s.Dir, Name: s.Name, Description: s.Description, Origin: s.Origin}
+		clean[i] = Skill{Dir: s.Dir, Name: s.Name, Description: s.Description, Origin: s.Origin, Source: s.Source}
 	}
 	data, err := json.MarshalIndent(clean, "", "  ")
 	if err != nil {
@@ -117,7 +134,7 @@ func saveSkills(list []Skill) error {
 	if err := os.MkdirAll(skillRoot(), 0o700); err != nil {
 		return err
 	}
-	return writePrivateFile(skillIndexPath(), data)
+	return writeRuntimeFile(skillIndexPath(), data, 0o600)
 }
 
 // readSkillMeta takes name and description from the SKILL.md front matter.
@@ -169,8 +186,7 @@ func isSkillFolder(path string) bool {
 	if err != nil || !st.IsDir() {
 		return false
 	}
-	_, err = os.Stat(filepath.Join(path, "SKILL.md"))
-	return err == nil
+	return isRegularSkillFile(filepath.Join(path, "SKILL.md"))
 }
 
 // linkedSkillFolder reports a symlink or junction that leads to a skill. Copies
@@ -184,13 +200,38 @@ func linkedSkillFolder(path string) bool {
 	if err != nil || !target.IsDir() {
 		return false
 	}
-	_, err = os.Stat(filepath.Join(path, "SKILL.md"))
-	return err == nil
+	return isRegularSkillFile(filepath.Join(path, "SKILL.md"))
+}
+
+func isRegularSkillFile(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func skillMarkerKind(path string) string {
+	marker := filepath.Join(path, skillMarker)
+	if !isRegularSkillFile(marker) {
+		return ""
+	}
+	f, err := os.Open(marker)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 64))
+	if err != nil || len(data) == 64 {
+		return ""
+	}
+	kind := strings.TrimSpace(string(data))
+	switch kind {
+	case skillImported, skillInstalled, skillEnabled:
+		return kind
+	}
+	return ""
 }
 
 func hasMarker(path string) bool {
-	_, err := os.Lstat(filepath.Join(path, skillMarker))
-	return err == nil
+	return skillMarkerKind(path) != ""
 }
 
 // copySkill copies regular files only; links are skipped rather than followed
@@ -207,6 +248,9 @@ func copySkill(src, dst string) error {
 			return err
 		}
 		if rel == skillMarker {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		target := filepath.Join(dst, rel)
@@ -221,49 +265,57 @@ func copySkill(src, dst string) error {
 			return err
 		}
 		files++
-		total += info.Size()
-		if files > maxSkillFiles || total > maxSkillBytes {
-			return errors.New("这个 Skill 太大了（超过 50 MB 或 5000 个文件）")
+		if files > maxSkillFiles || info.Size() > maxSkillBytes-total {
+			return errSkillTooLarge
 		}
 		in, err := os.Open(path)
 		if err != nil {
 			return err
 		}
 		defer in.Close()
+		opened, err := in.Stat()
+		if err != nil {
+			return err
+		}
+		if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+			return errors.New("Skill 文件在复制期间发生了变化，请重试")
+		}
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm()|0o200)
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(out, in); err != nil {
-			out.Close()
+		written, copyErr := io.Copy(out, io.LimitReader(in, info.Size()+1))
+		if err := errors.Join(copyErr, out.Close()); err != nil {
 			return err
 		}
-		return out.Close()
+		if written != info.Size() {
+			return errors.New("Skill 文件在复制期间发生了变化，请重试")
+		}
+		total += written
+		return nil
 	})
 }
 
 // placeSkill copies a folder next to its destination and renames it into place.
 func placeSkill(src, dst, marker string) error {
-	tmp := filepath.Join(filepath.Dir(dst), ".jieshangai-tmp-"+filepath.Base(dst))
-	_ = os.RemoveAll(tmp)
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
+	stage, err := os.MkdirTemp(filepath.Dir(dst), ".jieshangai-tmp-")
+	if err != nil {
 		return err
 	}
+	defer os.RemoveAll(stage)
+	tmp := filepath.Join(stage, "skill")
 	if err := copySkill(src, tmp); err != nil {
-		_ = os.RemoveAll(tmp)
 		return err
+	}
+	if !isSkillFolder(tmp) {
+		return errors.New("Skill 缺少有效的 SKILL.md")
 	}
 	if marker != "" {
 		if err := os.WriteFile(filepath.Join(tmp, skillMarker), []byte(marker+"\n"), 0o644); err != nil {
-			_ = os.RemoveAll(tmp)
 			return err
 		}
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.RemoveAll(tmp)
-		return err
-	}
-	return nil
+	return os.Rename(tmp, dst)
 }
 
 func findSkill(list []Skill, dir string) int {
@@ -345,46 +397,72 @@ func ListSkills(agent string) ([]Skill, error) {
 func ImportSkill(agent, dir string) ([]Skill, error) {
 	skillMu.Lock()
 	defer skillMu.Unlock()
-	agentDir, err := skillAgentDir(agent)
-	if err != nil {
+	if err := registerSkill(agent, dir, ""); err != nil {
 		return nil, err
 	}
+	return listSkills(agent)
+}
+
+// registerSkill requires skillMu and takes ownership of a live skill folder.
+func registerSkill(agent, dir, source string) error {
+	agentDir, err := skillAgentDir(agent)
+	if err != nil {
+		return err
+	}
 	if problem := skillDirProblem(dir); problem != "" {
-		return nil, errors.New("Skill " + problem)
+		return errors.New("Skill " + problem)
 	}
 	stored, err := loadSkills()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if findSkill(stored, dir) >= 0 {
-		return nil, errors.New("已经有同名的 Skill")
+	key := skillPathKey(dir)
+	for _, skill := range stored {
+		if skillPathKey(skill.Dir) == key {
+			return errors.New("已经有同名的 Skill")
+		}
 	}
 	if len(stored) >= maxSkillsCount {
-		return nil, errors.New("Skills 太多了，请先删掉一些")
+		return errors.New("Skills 太多了，请先删掉一些")
 	}
 	src := filepath.Join(agentDir, dir)
 	// A marker without an index entry (lost index, folder copied from another
 	// machine) is stale; the folder is unmanaged and the marker is rewritten below.
 	if !isSkillFolder(src) {
-		return nil, errors.New("没有找到这个 Skill，或它缺少 SKILL.md")
+		return errors.New("没有找到这个 Skill，或它缺少 SKILL.md")
+	}
+	marker := filepath.Join(src, skillMarker)
+	if st, err := os.Lstat(marker); err == nil && !st.Mode().IsRegular() {
+		return errors.New("Skill 的管理标记不是普通文件，原文件未改动")
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	previous, err := snapshotRuntimeFile(marker)
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(filepath.Join(skillRoot(), "files"), 0o700); err != nil {
-		return nil, err
+		return err
 	}
-	_ = os.RemoveAll(skillFiles(dir))
+	if err := os.RemoveAll(skillFiles(dir)); err != nil {
+		return err
+	}
 	if err := placeSkill(src, skillFiles(dir), ""); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(src, skillMarker), []byte("imported\n"), 0o644); err != nil {
-		return nil, errors.New("没能标记这个 Skill，原文件未改动")
+		return err
 	}
 	name, desc := readSkillMeta(src, dir)
-	stored = append(stored, Skill{Dir: dir, Name: name, Description: desc, Origin: agent})
-	if err := saveSkills(stored); err != nil {
-		_ = os.Remove(filepath.Join(src, skillMarker))
-		return nil, err
+	skill := Skill{Dir: dir, Name: name, Description: desc, Source: source}
+	kind := skillInstalled
+	if source == "" {
+		kind, skill.Origin = skillImported, agent
 	}
-	return listSkills(agent)
+	if err := writeRuntimeFile(marker, []byte(kind+"\n"), 0o644); err != nil {
+		return errors.Join(errors.New("没能标记这个 Skill"), err, os.RemoveAll(skillFiles(dir)))
+	}
+	if err := previous.rollbackOnError(saveSkills(append(stored, skill))); err != nil {
+		return errors.Join(err, os.RemoveAll(skillFiles(dir)))
+	}
+	return nil
 }
 
 func SetSkillEnabled(agent, dir string, on bool) ([]Skill, error) {
@@ -409,7 +487,7 @@ func SetSkillEnabled(agent, dir string, on bool) ([]Skill, error) {
 		if err := os.MkdirAll(agentDir, 0o755); err != nil {
 			return nil, err
 		}
-		if err := placeSkill(skillFiles(dir), filepath.Join(agentDir, dir), "enabled"); err != nil {
+		if err := placeSkill(skillFiles(dir), filepath.Join(agentDir, dir), skillEnabled); err != nil {
 			return nil, errors.New("没能启用这个 Skill：" + err.Error())
 		}
 	case !on && enabled:
@@ -423,13 +501,42 @@ func SetSkillEnabled(agent, dir string, on bool) ([]Skill, error) {
 // disableSkill keeps hand edits made in the assistant's copy, then removes it.
 func disableSkill(agentDir, dir string) error {
 	live := filepath.Join(agentDir, dir)
-	fresh := skillFiles(dir) + ".new"
-	_ = os.RemoveAll(fresh)
-	if err := placeSkill(live, fresh, ""); err == nil {
-		_ = os.RemoveAll(skillFiles(dir))
-		if err := os.Rename(fresh, skillFiles(dir)); err != nil {
-			return err
+	canonical := skillFiles(dir)
+	if err := os.MkdirAll(filepath.Dir(canonical), 0o700); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(canonical), ".jieshangai-disable-")
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(stage)
 		}
+	}()
+	fresh := filepath.Join(stage, "new")
+	if err := copySkill(live, fresh); err != nil {
+		return fmt.Errorf("没能保存 Skill 的修改：%w", err)
+	}
+	if !isSkillFolder(fresh) {
+		return errors.New("没能保存 Skill 的修改：缺少有效的 SKILL.md")
+	}
+	old := filepath.Join(stage, "old")
+	hadOld := true
+	if err := os.Rename(canonical, old); os.IsNotExist(err) {
+		hadOld = false
+	} else if err != nil {
+		return err
+	}
+	if err := os.Rename(fresh, canonical); err != nil {
+		if hadOld {
+			if restoreErr := os.Rename(old, canonical); restoreErr != nil {
+				cleanup = false
+				return errors.Join(err, fmt.Errorf("无法恢复原 Skill 副本，副本保存在 %s：%w", old, restoreErr))
+			}
+		}
+		return err
 	}
 	if err := os.RemoveAll(live); err != nil {
 		return errors.New("没能停用这个 Skill，请关闭正在使用它的程序后再试")
@@ -479,8 +586,7 @@ func clearSkills() error {
 				continue
 			}
 			live := filepath.Join(agentDir, s.Dir)
-			marker, _ := os.ReadFile(filepath.Join(live, skillMarker))
-			if s.Origin == agent && strings.TrimSpace(string(marker)) == "imported" {
+			if s.Source == "" && s.Origin == agent && skillMarkerKind(live) == skillImported {
 				err = os.Remove(filepath.Join(live, skillMarker))
 			} else {
 				err = disableSkill(agentDir, s.Dir)

@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -37,9 +39,9 @@ func TestDesktopRemoteSkillsCatalogAndInstall(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 
 	zipBytes, zipSHA := buildTestSkillZipBytes(t, "lit-review", "---\nname: lit-review\ndescription: Systematic literature review helper\n---\n# Literature Review\n")
-	var lastAuth string
+	var lastAuth atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		lastAuth = r.Header.Get("Authorization")
+		lastAuth.Store(r.Header.Get("Authorization"))
 		switch r.URL.Path {
 		case "/api/install/skills":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -110,7 +112,7 @@ func TestDesktopRemoteSkillsCatalogAndInstall(t *testing.T) {
 	if err := app.DesktopAction(DesktopRequest{Action: "skills-catalog-load", Agent: "claude"}); err != nil {
 		t.Fatalf("skills-catalog-load failed: %v", err)
 	}
-	if lastAuth != "Bearer sk-test-desktop-key" {
+	if lastAuth := lastAuth.Load(); lastAuth != "Bearer sk-test-desktop-key" {
 		t.Fatalf("unexpected auth header: %q", lastAuth)
 	}
 	st := app.DesktopState()
@@ -195,5 +197,93 @@ func TestDesktopRemoteSkillsCatalogAndInstall(t *testing.T) {
 	app.connectionMu.Unlock()
 	if app.DesktopState().SkillCatalog != nil {
 		t.Fatal("expected skillCatalog cleared on invalidateConnectionData")
+	}
+}
+
+func TestRemoteSkillInstallVerifiesCatalogAndHeaderDigests(t *testing.T) {
+	data, actual := buildTestSkillZipBytes(t, "sample", "body")
+	bad := strings.Repeat("0", 64)
+	for _, tc := range []struct {
+		name, catalogSHA, headerSHA, wantError string
+		agents                                 []string
+		loadFirst                              bool
+		noDownload                             bool
+	}{
+		{name: "catalog only success", catalogSHA: strings.ToUpper(actual)},
+		{name: "catalog only mismatch", catalogSHA: bad, wantError: "SHA-256"},
+		{name: "header cannot override catalog", catalogSHA: bad, headerSHA: actual, wantError: "SHA-256", loadFirst: true},
+		{name: "catalog cannot override header", catalogSHA: actual, headerSHA: bad, wantError: "SHA-256"},
+		{name: "header only mismatch", headerSHA: bad, wantError: "SHA-256"},
+		{name: "legacy no metadata"},
+		{name: "selected assistant supported", agents: []string{" CLAUDE "}, headerSHA: actual},
+		{name: "selected assistant unsupported", agents: []string{"codex"}, wantError: "不支持", noDownload: true, loadFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RELAY_HOME", t.TempDir())
+			var downloads atomic.Int32
+			var catalogReads atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/install/skills":
+					catalogReads.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": RemoteSkillsCatalog{
+						Items: []RemoteSkillItem{{
+							Slug: "sample", ZipSHA256: tc.catalogSHA, SupportedAgents: tc.agents, HasZip: true,
+						}},
+					}})
+				case "/api/install/skills/sample/download":
+					downloads.Add(1)
+					if tc.headerSHA != "" {
+						w.Header().Set("X-Content-SHA256", tc.headerSHA)
+					}
+					_, _ = w.Write(data)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			env := baseEnv()
+			env.Origin, env.HTTP = srv.URL, srv.Client()
+			env.Configured = func(agent, origin string) (string, bool) {
+				if agent == "codex" && origin == srv.URL {
+					return "test-token", true
+				}
+				return "", false
+			}
+			a := NewDesktop(env, "test")
+			if tc.loadFirst {
+				if err := a.DesktopAction(DesktopRequest{Action: "skills-catalog-load", Agent: "claude"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			list, err := a.installRemoteSkill("claude", "sample")
+			agentDir, _ := skillAgentDir("claude")
+			dest := filepath.Join(agentDir, "sample")
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("got %v, want error containing %q", err, tc.wantError)
+				}
+				if _, err := os.Stat(dest); !os.IsNotExist(err) {
+					t.Fatalf("failed install left a live skill: %v", err)
+				}
+			} else {
+				if s, _ := skillByDir(list, "sample"); err != nil || !s.Enabled || s.Source != skillSourceRemote {
+					t.Fatalf("remote install = %+v, %v", s, err)
+				}
+				assertRuntimeFile(t, filepath.Join(dest, skillMarker), skillInstalled+"\n")
+				if err := clearSkills(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(dest); !os.IsNotExist(err) {
+					t.Fatalf("restore left the app-installed skill: %v", err)
+				}
+			}
+			if got := downloads.Load(); (tc.noDownload && got != 0) || (!tc.noDownload && got != 1) {
+				t.Fatalf("unexpected download count: %d", got)
+			}
+			if got := catalogReads.Load(); got != 1 {
+				t.Fatalf("expected exactly one catalog read, got %d", got)
+			}
+		})
 	}
 }

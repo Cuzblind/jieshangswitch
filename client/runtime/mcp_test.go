@@ -2,8 +2,10 @@ package clientruntime
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -172,5 +174,196 @@ func TestClaudeMCPRefusesBrokenConfig(t *testing.T) {
 	got, _ := os.ReadFile(claudeJSONPath())
 	if string(got) != "{broken" {
 		t.Fatal("broken file was changed")
+	}
+}
+
+func assertRuntimeFile(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != want {
+		t.Fatalf("%s: got %q, %v, want %q", path, got, err, want)
+	}
+}
+
+func runtimeFileMode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Mode().Perm()
+}
+
+func preventRegistryWrite(t *testing.T, path string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions required")
+	}
+	dir := filepath.Dir(path)
+	mode := runtimeFileMode(t, dir)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, mode) })
+	if f, err := os.CreateTemp(dir, "write-probe-"); err == nil {
+		f.Close()
+		os.Remove(f.Name())
+		t.Skip("process can write to a read-only directory")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
+}
+
+func TestMCPBackupLeavesHomeAndConfigModesAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes required")
+	}
+	home := t.TempDir()
+	t.Setenv("RELAY_HOME", home)
+	if err := os.Chmod(home, 0o751); err != nil {
+		t.Fatal(err)
+	}
+	original := "{\"preserved\":true}\n"
+	path := claudeJSONPath()
+	if err := os.WriteFile(path, []byte(original), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// A predictable temp path used by older writers is user-owned.
+	blockedTemp := path + ".jieshangai.tmp"
+	if err := os.WriteFile(blockedTemp, []byte("untouched"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	enableMCP(t, "claude", MCPServer{Name: "one", Type: "http", URL: "https://example.test/mcp"})
+	assertRuntimeFile(t, blockedTemp, "untouched")
+	backup := path + ".jieshangai-mcp.bak"
+	assertRuntimeFile(t, backup, original)
+	for path, want := range map[string]os.FileMode{home: 0o751, path: 0o640, backup: 0o600, mcpStore("claude"): 0o600} {
+		if got := runtimeFileMode(t, path); got != want {
+			t.Fatalf("mode of %s is %o, want %o", path, got, want)
+		}
+	}
+}
+
+func TestClaudeMCPRequiresObjectRoot(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	list, err := SaveMCP("claude", MCPServer{Name: "one", Type: "stdio", Command: "example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{" \nnull\n", "[]", "17", "\"string\"", "\n"} {
+		if err := os.WriteFile(claudeJSONPath(), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ListMCP("claude"); err == nil || !strings.Contains(err.Error(), "JSON 对象") {
+			t.Fatalf("read %q: %v", raw, err)
+		}
+		if _, err := SetMCPEnabled("claude", list[0].ID, true); err == nil || !strings.Contains(err.Error(), "JSON 对象") {
+			t.Fatalf("enable with %q: %v", raw, err)
+		}
+		assertRuntimeFile(t, claudeJSONPath(), raw)
+	}
+}
+
+func TestCodexMCPRejectsMalformedBlockWithoutChangingConfig(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	list, err := SaveMCP("codex", MCPServer{Name: "one", Type: "stdio", Command: "example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := codexConfigPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		mcpBlockStart + "\r\n[mcp_servers.one]\r\ncommand = 'example'\r\n# keep\r\n[profiles.work]\r\nmodel = 'x'\r\n",
+		mcpBlockEnd + "\n# keep\n",
+		mcpBlockStart + "\n" + mcpBlockStart + "\n" + mcpBlockEnd + "\n",
+		mcpBlockStart + "\n[profiles.work]\nmodel = 'x'\n" + mcpBlockEnd + "\n",
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SetMCPEnabled("codex", list[0].ID, true); !errors.Is(err, errCodexMCPBlock) {
+			t.Fatalf("enable should reject malformed block: %v", err)
+		}
+		if err := clearMCP(); !errors.Is(err, errCodexMCPBlock) {
+			t.Fatalf("restore should reject malformed block: %v", err)
+		}
+		assertRuntimeFile(t, path, raw)
+	}
+}
+
+func TestCodexMCPPreservesCRLFAndRecognizesQuotedTables(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	path := codexConfigPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := strings.Join([]string{
+		"developer_instructions = '''", mcpBlockStart, "[mcp_servers.fake]", "'''",
+		"[ 'mcp_servers' . 'two.parts' ] # external literal key", "command = 'custom'",
+		"[mcp_servers . \"\\u006dine\" . env]", "USER_KEY = 'custom'", "# trailing comment", "", "",
+	}, "\r\n")
+	after := "[profiles.work]\r\nmodel = 'x'\r\n\r\n# keep this exact tail\r\n"
+	if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	list := enableMCP(t, "codex", MCPServer{Name: "fake", Type: "stdio", Command: "example"})
+	externals := map[string]bool{}
+	for _, s := range list {
+		if s.External {
+			externals[s.Name] = true
+		}
+	}
+	if !externals["two.parts"] || !externals["mine"] || externals["fake"] {
+		t.Fatalf("wrong external names: %v", externals)
+	}
+	if _, err := SaveMCP("codex", MCPServer{Name: "mine", Type: "stdio", Command: "another"}); err == nil {
+		t.Fatal("accepted name already defined by a quoted subtable")
+	}
+	block := mcpBlockStart + "\r\n[mcp_servers.fake]\r\ncommand = \"example\"\r\nargs = []\r\n" + mcpBlockEnd + "\r\n"
+	assertRuntimeFile(t, path, before+block)
+	if err := os.WriteFile(path, []byte(before+block+after), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearMCP(); err != nil {
+		t.Fatal(err)
+	}
+	assertRuntimeFile(t, path, before+after)
+}
+
+func TestActiveMCPChangesRollBackOnRegistryFailure(t *testing.T) {
+	for _, agent := range []string{"claude", "codex"} {
+		t.Run(agent, func(t *testing.T) {
+			t.Setenv("RELAY_HOME", t.TempDir())
+			s := enableMCP(t, agent, MCPServer{Name: "one", Type: "stdio", Command: "old"})[0]
+			path := claudeJSONPath()
+			if agent == "codex" {
+				path = codexConfigPath()
+			}
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry, err := os.ReadFile(mcpStore(agent))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mode := runtimeFileMode(t, path)
+			preventRegistryWrite(t, mcpStore(agent))
+			s.Name, s.Command = "new", "new"
+			if _, err := SaveMCP(agent, s); !os.IsPermission(err) {
+				t.Fatalf("active edit = %v, want permission error", err)
+			}
+			assertRuntimeFile(t, path, string(original))
+			if _, err := DeleteMCP(agent, s.ID); !os.IsPermission(err) {
+				t.Fatalf("active delete = %v, want permission error", err)
+			}
+			assertRuntimeFile(t, path, string(original))
+			assertRuntimeFile(t, mcpStore(agent), string(registry))
+			if got := runtimeFileMode(t, path); got != mode {
+				t.Fatalf("rollback changed live mode from %o to %o", mode, got)
+			}
+		})
 	}
 }

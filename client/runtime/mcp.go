@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -64,6 +67,128 @@ func codexConfigPath() string {
 	return filepath.Join(homeDir(), ".codex", "config.toml")
 }
 
+// writeRuntimeFile publishes a complete file from a unique temp file on the
+// same volume. Only the temp file's permissions are changed.
+func writeRuntimeFile(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	var f *os.File
+	var err error
+	if runtime.GOOS == "windows" && mode == 0o600 {
+		// Go's file modes cannot express a private Windows DACL. Restrict the
+		// staging directory and empty file before writing any sensitive data.
+		stage, err := os.MkdirTemp(dir, ".jieshangai-private-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(stage)
+		tmp := filepath.Join(stage, "file")
+		if err := writePrivateFile(tmp, nil); err != nil {
+			return err
+		}
+		f, err = os.OpenFile(tmp, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+	} else {
+		f, err = os.CreateTemp(dir, ".jieshangai-*")
+		if err != nil {
+			return err
+		}
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// resolveUserFile preserves links to an assistant's user-owned config.
+func resolveUserFile(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return filepath.EvalSymlinks(path)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	return path, nil
+}
+
+// writeUserFile preserves an existing file's mode and leaves its parent alone.
+func writeUserFile(path string, data []byte) error {
+	path, err := resolveUserFile(path)
+	if err != nil {
+		return err
+	}
+	mode := os.FileMode(0o600)
+	if st, err := os.Stat(path); err == nil {
+		if !st.Mode().IsRegular() {
+			return errors.New("助手的配置路径不是普通文件")
+		}
+		mode = st.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writeRuntimeFile(path, data, mode)
+}
+
+type runtimeFileSnapshot struct {
+	path   string
+	data   []byte
+	mode   os.FileMode
+	exists bool
+}
+
+func snapshotRuntimeFile(path string) (runtimeFileSnapshot, error) {
+	path, err := resolveUserFile(path)
+	if err != nil {
+		return runtimeFileSnapshot{}, err
+	}
+	snapshot := runtimeFileSnapshot{path: path}
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return snapshot, nil
+	}
+	if err != nil {
+		return snapshot, err
+	}
+	if !info.Mode().IsRegular() {
+		return snapshot, errors.New("助手的配置路径不是普通文件")
+	}
+	snapshot.exists, snapshot.mode = true, info.Mode().Perm()
+	snapshot.data, err = os.ReadFile(path)
+	return snapshot, err
+}
+
+func (s runtimeFileSnapshot) rollbackOnError(commitErr error) error {
+	if commitErr == nil {
+		return nil
+	}
+	var err error
+	if s.exists {
+		err = writeRuntimeFile(s.path, s.data, s.mode)
+	} else if err = os.Remove(s.path); os.IsNotExist(err) {
+		err = nil
+	}
+	if err != nil {
+		return errors.Join(commitErr, fmt.Errorf("保存失败，恢复助手原配置也失败：%w", err))
+	}
+	return commitErr
+}
+
 func loadMCP(agent string) ([]MCPServer, error) {
 	data, err := os.ReadFile(mcpStore(agent))
 	if os.IsNotExist(err) {
@@ -95,7 +220,7 @@ func saveMCP(agent string, list []MCPServer) error {
 	if err := os.MkdirAll(filepath.Dir(mcpStore(agent)), 0o700); err != nil {
 		return err
 	}
-	return writePrivateFile(mcpStore(agent), data)
+	return writeRuntimeFile(mcpStore(agent), data, 0o600)
 }
 
 func validateMCP(s MCPServer) error {
@@ -120,8 +245,12 @@ func validateMCP(s MCPServer) error {
 			return errors.New("工作目录无效")
 		}
 	case "http", "sse":
-		if !(strings.HasPrefix(s.URL, "https://") || strings.HasPrefix(s.URL, "http://")) || !ok(s.URL, 2048) || strings.ContainsAny(s.URL, " \n\r\t") {
-			return errors.New("请填写以 http:// 或 https:// 开头的地址")
+		if !ok(s.URL, 2048) || strings.ContainsAny(s.URL, " \n\r\t") {
+			return errors.New("请填写有效的 HTTP 或 HTTPS 地址")
+		}
+		u, err := url.Parse(s.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return errors.New("请填写有效的 HTTP 或 HTTPS 地址")
 		}
 		if len(s.Headers) > 32 {
 			return errors.New("请求头太多")
@@ -183,10 +312,8 @@ func readClaudeJSON() (map[string]json.RawMessage, map[string]json.RawMessage, e
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(bytes.TrimSpace(data)) > 0 {
-		if err := json.Unmarshal(data, &top); err != nil {
-			return nil, nil, errors.New("Claude 的配置文件 ~/.claude.json 格式不正确，没有改动它")
-		}
+	if err := json.Unmarshal(data, &top); err != nil || top == nil {
+		return nil, nil, errors.New("Claude 的配置文件 ~/.claude.json 必须是 JSON 对象，没有改动它")
 	}
 	if raw, ok := top["mcpServers"]; ok && len(raw) > 0 && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &servers); err != nil {
@@ -228,8 +355,10 @@ func sameJSON(a json.RawMessage, b any) bool {
 // always get back to it by hand.
 func backupOnce(path string) error {
 	bak := path + ".jieshangai-mcp.bak"
-	if _, err := os.Stat(bak); err == nil {
+	if _, err := os.Lstat(bak); err == nil {
 		return nil
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -238,7 +367,7 @@ func backupOnce(path string) error {
 	if err != nil {
 		return err
 	}
-	return writePrivateFile(bak, data)
+	return writeRuntimeFile(bak, data, 0o600)
 }
 
 func tomlString(s string) string {
@@ -301,42 +430,117 @@ func writeTOMLTable(b *strings.Builder, header string, values map[string]string)
 	}
 }
 
-var reCodexMCPTable = regexp.MustCompile(`^\s*\[\s*mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*\]`)
+const codexTOMLKey = `[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*'`
 
-// splitCodexMCP returns the config without our block, the names inside our
-// block, and the names of servers the user defined elsewhere.
-func splitCodexMCP(text string) (rest []string, ours, theirs map[string]bool) {
+var reCodexMCPTable = regexp.MustCompile(`^\[\s*(` + codexTOMLKey + `)\s*\.\s*(` + codexTOMLKey + `)(?:\s*\.\s*(?:` + codexTOMLKey + `))*\s*\]\s*(?:#.*)?$`)
+
+func codexMCPTableName(line string) string {
+	match := reCodexMCPTable.FindStringSubmatch(line)
+	if match == nil || unquoteTOMLKey(match[1]) != "mcp_servers" {
+		return ""
+	}
+	return unquoteTOMLKey(match[2])
+}
+
+func unquoteTOMLKey(key string) string {
+	switch key[0] {
+	case '\'':
+		return key[1 : len(key)-1]
+	case '"':
+		decoded, _ := strconv.Unquote(key)
+		return decoded
+	}
+	return key
+}
+
+// codexMultilineQuote tracks the TOML string context so a marker or table
+// header written as text inside a multiline value cannot be mistaken for one.
+func codexMultilineQuote(line string, multiline byte) byte {
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if multiline != 0 {
+			if multiline == '"' && ch == '\\' {
+				i++
+			} else if ch == multiline && i+2 < len(line) && line[i+1] == ch && line[i+2] == ch {
+				multiline = 0
+				i += 2
+				for i+1 < len(line) && line[i+1] == ch {
+					i++
+				}
+			}
+			continue
+		}
+		if ch == '#' {
+			break
+		}
+		if ch != '"' && ch != '\'' {
+			continue
+		}
+		if i+2 < len(line) && line[i+1] == ch && line[i+2] == ch {
+			multiline = ch
+			i += 2
+			continue
+		}
+		for i++; i < len(line) && line[i] != ch; i++ {
+			if ch == '"' && line[i] == '\\' {
+				i++
+			}
+		}
+	}
+	return multiline
+}
+
+var errCodexMCPBlock = errors.New("Codex 的 MCP 配置区块标记不完整或包含其他设置，没有改动原文件")
+
+// splitCodexMCP removes only a matched managed block. The remaining bytes,
+// including comments and line endings, belong to the user.
+func splitCodexMCP(config string) (rest string, ours, theirs map[string]bool, err error) {
 	ours, theirs = map[string]bool{}, map[string]bool{}
-	inside := false
-	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+	var remaining strings.Builder
+	var multiline byte
+	inside, found := false, false
+	for line := range strings.SplitAfterSeq(config, "\n") {
 		trimmed := strings.TrimSpace(line)
-		switch {
-		case trimmed == mcpBlockStart:
-			inside = true
-			continue
-		case trimmed == mcpBlockEnd:
-			inside = false
-			continue
-		}
 		name := ""
-		if m := reCodexMCPTable.FindStringSubmatch(line); m != nil {
-			name = m[1] + m[2]
+		if multiline == 0 {
+			switch trimmed {
+			case mcpBlockStart:
+				if inside || found {
+					return config, nil, nil, errCodexMCPBlock
+				}
+				inside, found = true, true
+				continue
+			case mcpBlockEnd:
+				if !inside {
+					return config, nil, nil, errCodexMCPBlock
+				}
+				inside = false
+				continue
+			}
+			name = codexMCPTableName(trimmed)
+			if inside && strings.HasPrefix(trimmed, "[") && name == "" {
+				return config, nil, nil, errCodexMCPBlock
+			}
 		}
+		multiline = codexMultilineQuote(line, multiline)
 		if inside {
 			if name != "" {
 				ours[name] = true
+			}
+			if strings.HasPrefix(trimmed, "#") && multiline == 0 {
+				remaining.WriteString(line)
 			}
 			continue
 		}
 		if name != "" {
 			theirs[name] = true
 		}
-		rest = append(rest, line)
+		remaining.WriteString(line)
 	}
-	for len(rest) > 0 && strings.TrimSpace(rest[len(rest)-1]) == "" {
-		rest = rest[:len(rest)-1]
+	if inside || multiline != 0 {
+		return config, nil, nil, errCodexMCPBlock
 	}
-	return rest, ours, theirs
+	return remaining.String(), ours, theirs, nil
 }
 
 func readCodexConfig() (string, error) {
@@ -347,29 +551,31 @@ func readCodexConfig() (string, error) {
 	return string(data), err
 }
 
-func writeCodexMCP(rest []string, enabled []MCPServer) error {
-	var b strings.Builder
-	if len(rest) > 0 {
-		b.WriteString(strings.Join(rest, "\n") + "\n")
-	}
+func writeCodexMCP(rest, config string, enabled []MCPServer) error {
+	var block strings.Builder
 	if len(enabled) > 0 {
 		sort.Slice(enabled, func(i, j int) bool { return enabled[i].Name < enabled[j].Name })
-		if b.Len() > 0 {
-			b.WriteString("\n")
+		lineEnding := "\n"
+		if i := strings.IndexByte(config, '\n'); i > 0 && config[i-1] == '\r' {
+			lineEnding = "\r\n"
 		}
-		b.WriteString(mcpBlockStart + "\n")
+		if rest != "" && !strings.HasSuffix(rest, "\n") {
+			rest += lineEnding
+		}
+		block.WriteString(mcpBlockStart + "\n")
 		for i, s := range enabled {
 			if i > 0 {
-				b.WriteString("\n")
+				block.WriteString("\n")
 			}
-			b.WriteString(codexTable(s))
+			block.WriteString(codexTable(s))
 		}
-		b.WriteString(mcpBlockEnd + "\n")
+		block.WriteString(mcpBlockEnd + "\n")
+		rest += strings.ReplaceAll(block.String(), "\n", lineEnding)
 	}
 	if err := backupOnce(codexConfigPath()); err != nil {
 		return err
 	}
-	return writeUserFile(codexConfigPath(), []byte(b.String()))
+	return writeUserFile(codexConfigPath(), []byte(rest))
 }
 
 // decorate fills Enabled/Conflict from the live file and appends read-only
@@ -401,7 +607,10 @@ func decorate(agent string, list []MCPServer) ([]MCPServer, error) {
 		if err != nil {
 			return nil, err
 		}
-		_, ours, theirs := splitCodexMCP(text)
+		_, ours, theirs, err := splitCodexMCP(text)
+		if err != nil {
+			return nil, err
+		}
 		for i := range list {
 			list[i].Conflict = theirs[list[i].Name]
 			list[i].Enabled = ours[list[i].Name] && !list[i].Conflict
@@ -461,7 +670,10 @@ func project(agent string, list []MCPServer, old, next *MCPServer) error {
 		if err != nil {
 			return err
 		}
-		rest, ours, theirs := splitCodexMCP(text)
+		rest, ours, theirs, err := splitCodexMCP(text)
+		if err != nil {
+			return err
+		}
 		if old != nil {
 			delete(ours, old.Name)
 		}
@@ -473,16 +685,36 @@ func project(agent string, list []MCPServer, old, next *MCPServer) error {
 		}
 		var enabled []MCPServer
 		for _, s := range list {
-			if ours[s.Name] && !s.External {
+			if ours[s.Name] && !theirs[s.Name] && !s.External {
 				enabled = append(enabled, s)
 			}
 		}
-		if err := writeCodexMCP(rest, enabled); err != nil {
+		if err := writeCodexMCP(rest, text, enabled); err != nil {
 			return errors.New("没能写入 Codex 的配置文件")
 		}
 		return nil
 	}
 	return errors.New("请选择 Claude Code 或 Codex")
+}
+
+// saveMCPChange keeps the live projection and registry consistent when a
+// registry write fails during an active edit or deletion.
+func saveMCPChange(agent string, list []MCPServer, old, next *MCPServer) error {
+	if old == nil || !old.Enabled {
+		return saveMCP(agent, list)
+	}
+	path := claudeJSONPath()
+	if agent == "codex" {
+		path = codexConfigPath()
+	}
+	previous, err := snapshotRuntimeFile(path)
+	if err != nil {
+		return err
+	}
+	if err := project(agent, list, old, next); err != nil {
+		return err
+	}
+	return previous.rollbackOnError(saveMCP(agent, list))
 }
 
 func findMCP(list []MCPServer, id string) int {
@@ -535,6 +767,7 @@ func SaveMCP(agent string, s MCPServer) ([]MCPServer, error) {
 		}
 	}
 	index := -1
+	var previous *MCPServer
 	if s.ID != "" {
 		if index = findMCP(list, s.ID); index < 0 {
 			return nil, errors.New("没有找到这个 MCP 服务")
@@ -548,6 +781,7 @@ func SaveMCP(agent string, s MCPServer) ([]MCPServer, error) {
 		stored = append(stored, s)
 	} else {
 		old := list[index]
+		previous = &old
 		// The UI never sees env values; a blank one means "keep what is stored".
 		for k, v := range s.Env {
 			if v == "" {
@@ -560,13 +794,8 @@ func SaveMCP(agent string, s MCPServer) ([]MCPServer, error) {
 			}
 		}
 		stored[index] = s
-		if old.Enabled {
-			if err := project(agent, stored, &old, &s); err != nil {
-				return nil, err
-			}
-		}
 	}
-	if err := saveMCP(agent, stored); err != nil {
+	if err := saveMCPChange(agent, stored, previous, &s); err != nil {
 		return nil, err
 	}
 	return decorate(agent, stored)
@@ -617,12 +846,7 @@ func DeleteMCP(agent, id string) ([]MCPServer, error) {
 	}
 	old := list[i]
 	stored = append(stored[:i:i], stored[i+1:]...)
-	if old.Enabled {
-		if err := project(agent, stored, &old, nil); err != nil {
-			return nil, err
-		}
-	}
-	if err := saveMCP(agent, stored); err != nil {
+	if err := saveMCPChange(agent, stored, &old, nil); err != nil {
 		return nil, err
 	}
 	return decorate(agent, stored)

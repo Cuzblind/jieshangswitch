@@ -2,9 +2,13 @@ package clientruntime
 
 import (
 	"archive/zip"
+	"bytes"
+	"errors"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -164,4 +168,151 @@ func TestDesktopSkillZipAction(t *testing.T) {
 	if s, _ := skillByDir(list, "shared"); !s.Managed {
 		t.Fatalf("skill-import-zip did not import: %+v", list)
 	}
+}
+
+func TestSkillZipRejectsConflictingPaths(t *testing.T) {
+	for name, paths := range map[string][]string{
+		"directory Skill file":      {"SKILL.md/"},
+		"nested Skill directory":    {"SKILL.md", "other/SKILL.md/a"},
+		"duplicate file":            {"SKILL.md", "refs/a", "refs/a"},
+		"duplicate directory":       {"SKILL.md", "refs/", "refs/"},
+		"case alias":                {"SKILL.md", "Notes.md", "notes.md"},
+		"case alias parent":         {"SKILL.md", "Docs/a", "docs/b"},
+		"Unicode equivalent":        {"SKILL.md", "café.txt", "cafe\u0301.txt"},
+		"Unicode Hangul equivalent": {"SKILL.md", "각.txt", "\u1100\u1161\u11a8.txt"},
+		"Unicode mark order":        {"SKILL.md", "x\u0327\u0301", "x\u0301\u0327"},
+		"full case fold":            {"SKILL.md", "Straße.md", "STRASSE.md"},
+		"file and directory":        {"SKILL.md", "docs/a", "docs"},
+		"noncanonical slash":        {"SKILL.md", "docs//a"},
+		"Windows trailing dot":      {"SKILL.md", "safe", "safe."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("RELAY_HOME", t.TempDir())
+			var buffer bytes.Buffer
+			z := zip.NewWriter(&buffer)
+			for _, path := range paths {
+				if _, err := z.Create(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			zipPath := filepath.Join(t.TempDir(), "sample.zip")
+			if err := os.WriteFile(zipPath, buffer.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ImportSkillZip("claude", zipPath); err == nil {
+				t.Fatalf("accepted %v", paths)
+			}
+			agentDir, _ := skillAgentDir("claude")
+			if _, err := os.Stat(agentDir); !os.IsNotExist(err) {
+				t.Fatalf("invalid archive reached disk: %v", err)
+			}
+		})
+	}
+}
+
+func TestSkillZipCountsDirectoryEntries(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	files := map[string]string{"SKILL.md": "body"}
+	for i := 0; i < maxSkillFiles; i++ {
+		files["dir"+strconv.Itoa(i)+"/"] = ""
+	}
+	zipPath := filepath.Join(t.TempDir(), "many-dirs.zip")
+	writeZip(t, zipPath, files)
+	if _, err := ImportSkillZip("claude", zipPath); !errors.Is(err, errSkillTooLarge) {
+		t.Fatalf("directory entries did not count toward the budget: %v", err)
+	}
+}
+
+func TestSkillZipEnforcesCRCAtEOF(t *testing.T) {
+	for _, crc := range []uint32{1, 0} {
+		t.Run(strconv.Itoa(int(crc)), func(t *testing.T) {
+			t.Setenv("RELAY_HOME", t.TempDir())
+			var buffer bytes.Buffer
+			z := zip.NewWriter(&buffer)
+			const data = "ordinary skill"
+			w, err := z.CreateRaw(&zip.FileHeader{
+				Name: "SKILL.md", Method: zip.Store, CRC32: crc,
+				CompressedSize64: uint64(len(data)), UncompressedSize64: uint64(len(data)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(w, data); err != nil {
+				t.Fatal(err)
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			zipPath := filepath.Join(t.TempDir(), "notes.zip")
+			if err := os.WriteFile(zipPath, buffer.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ImportSkillZip("codex", zipPath); !errors.Is(err, zip.ErrChecksum) {
+				t.Fatalf("corrupt CRC accepted: %v", err)
+			}
+			agentDir, _ := skillAgentDir("codex")
+			entries, err := os.ReadDir(agentDir)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("failed import left files behind: %v %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestSkillZipLayoutEnforcesDeclaredSizeBudget(t *testing.T) {
+	for _, sizes := range [][]uint64{{maxSkillBytes + 1}, {maxSkillBytes, 1}, {^uint64(0)}} {
+		files := []*zip.File{{FileHeader: zip.FileHeader{Name: "SKILL.md"}}}
+		for i, size := range sizes {
+			files = append(files, &zip.File{FileHeader: zip.FileHeader{
+				Name: "file" + strconv.Itoa(i), UncompressedSize64: size,
+			}})
+		}
+		if _, _, err := skillZipLayout(files, "demo.zip"); !errors.Is(err, errSkillTooLarge) {
+			t.Fatalf("accepted sizes %v: %v", sizes, err)
+		}
+	}
+}
+
+func TestSkillZipImportIsSerializedAndRestoreRemovesAppCopy(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "shared.zip")
+	writeZip(t, path, map[string]string{
+		"cafe\u0301/SKILL.md":    "skill",
+		"cafe\u0301/docs/":       "",
+		"cafe\u0301/docs/readme": "docs",
+	})
+	const concurrent = 8
+	results := make(chan error, concurrent)
+	for range concurrent {
+		go func() {
+			_, err := ImportSkillZip("claude", path)
+			results <- err
+		}()
+	}
+	successes := 0
+	for range concurrent {
+		if <-results == nil {
+			successes++
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("concurrent imports had %d successful installs", successes)
+	}
+	const dir = "cafe\u0301"
+	list, err := ListSkills("claude")
+	if s, _ := skillByDir(list, dir); err != nil || s.Source != skillSourceZip || !s.Enabled {
+		t.Fatalf("zip source or state not persisted: %+v %v", s, err)
+	}
+	agentDir, _ := skillAgentDir("claude")
+	assertRuntimeFile(t, filepath.Join(agentDir, dir, skillMarker), skillInstalled+"\n")
+	if err := clearSkills(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(agentDir, dir)); !os.IsNotExist(err) {
+		t.Fatalf("restore did not remove app-installed skill: %v", err)
+	}
+	assertRuntimeFile(t, filepath.Join(skillFiles(dir), "SKILL.md"), "skill")
 }
