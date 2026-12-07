@@ -8,11 +8,42 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
+
+type gatewayTestTransport func(*http.Request) (*http.Response, error)
+
+func (f gatewayTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGatewayRetriesWrappedConnectionResetWithinGETBudget(t *testing.T) {
+	errnos := []syscall.Errno{syscall.ECONNRESET}
+	const wsaConnReset = syscall.Errno(10054)
+	if runtime.GOOS == "windows" {
+		errnos = append(errnos, wsaConnReset)
+	} else if isConnResetErr(wsaConnReset) {
+		t.Fatal("accepted a Windows-only errno on a non-Windows platform")
+	}
+	for _, errno := range errnos {
+		var calls int
+		app := NewDesktop(Env{Origin: "https://example.invalid", HTTP: &http.Client{
+			Transport: gatewayTestTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected HTTP method: %s", r.Method)
+				}
+				return nil, &net.OpError{Op: "read", Net: "tcp", Err: errno}
+			}),
+		}}, "test")
+		if _, err := app.gatewayGetAttempts(context.Background(), "/reset", "", 128, 2); !errors.Is(err, errno) || calls != 2 {
+			t.Fatalf("errno %v got %d attempts and error %v", errno, calls, err)
+		}
+	}
+}
 
 func TestGatewayRetriesTransientGETAndRecordsTimings(t *testing.T) {
 	var requests atomic.Int32

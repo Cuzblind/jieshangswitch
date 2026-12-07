@@ -293,6 +293,72 @@ func TestCodexMCPRejectsMalformedBlockWithoutChangingConfig(t *testing.T) {
 	}
 }
 
+func TestCodexMCPRecognizesInlineAndDottedExternalServers(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	const agent = "codex"
+	list, err := SaveMCP(agent, MCPServer{Name: "foo", Type: "stdio", Command: "managed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := list[0].ID
+	for _, config := range []string{
+		"[mcp_servers]\nfoo = { command = \"external\" }\n",
+		"['mcp_servers'] # external\n\"\\u0066oo\".command = 'external'\n",
+		"mcp_servers . \"foo\" = { command = 'external' }\n",
+	} {
+		writeHardeningFixture(t, codexConfigPath(), config)
+		list, err := ListMCP(agent)
+		if err != nil || len(list) != 1 || !list[0].Conflict || list[0].Enabled {
+			t.Fatalf("inline/external conflict missing from list: %+v, %v", list, err)
+		}
+		if _, err := SetMCPEnabled(agent, id, true); !errors.Is(err, errMCPConflict) {
+			t.Fatalf("enable did not recognize inline/dotted conflict: %v", err)
+		}
+		assertRuntimeFile(t, codexConfigPath(), config)
+	}
+	const config = "[mcp_servers]\nother = { command = 'external' }\n"
+	writeHardeningFixture(t, codexConfigPath(), config)
+	list, err = SetMCPEnabled(agent, id, true)
+	if err != nil || len(list) != 2 || !list[0].Enabled || !list[1].External {
+		t.Fatalf("valid inline server did not coexist with managed table: %+v, %v", list, err)
+	}
+}
+
+func TestCodexMCPValidatesEntireCandidateBeforeReplacement(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	list, err := SaveMCP("codex", MCPServer{Name: "managed", Type: "stdio", Command: "example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		"model = 'a'\nmodel = 'b'\n",
+		"[profiles.work]\nsettings = { a = 1, a = 2 }\n",
+		"[profiles.work]\nnumber = 01\n",
+		"[profiles.work]\nvalue = \"\\q\"\n",
+		"mcp_servers = { external = { command = 'example' } }\n",
+	} {
+		writeHardeningFixture(t, codexConfigPath(), bad)
+		if _, err := SetMCPEnabled("codex", list[0].ID, true); !errors.Is(err, errInvalidCodexTOML) {
+			t.Fatalf("unsafe candidate was accepted: %q, %v", bad, err)
+		}
+		assertRuntimeFile(t, codexConfigPath(), bad)
+		if _, err := os.Stat(codexConfigPath() + ".jieshangai-mcp.bak"); !os.IsNotExist(err) {
+			t.Fatalf("invalid candidate unexpectedly touched the backup: %v", err)
+		}
+	}
+}
+
+func TestClearMCPWithEmptyRegistryLeavesEmptyUserFiles(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	writeHardeningFixture(t, claudeJSONPath(), "")
+	writeHardeningFixture(t, codexConfigPath(), "")
+	if err := clearMCP(); err != nil {
+		t.Fatal(err)
+	}
+	assertRuntimeFile(t, claudeJSONPath(), "")
+	assertRuntimeFile(t, codexConfigPath(), "")
+}
+
 func TestCodexMCPPreservesCRLFAndRecognizesQuotedTables(t *testing.T) {
 	t.Setenv("RELAY_HOME", t.TempDir())
 	path := codexConfigPath()

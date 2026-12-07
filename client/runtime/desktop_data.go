@@ -13,6 +13,37 @@ type desktopRead struct {
 	usage               bool
 }
 
+type desktopCatalogResult struct {
+	read    desktopRead
+	catalog *DesktopCatalogPayload
+}
+
+func (a *App) configuredDesktopSecret(agent string) string {
+	secret, ok := a.env.Configured(agent, a.origin)
+	if ok {
+		return secret
+	}
+	return ""
+}
+
+// Caller holds connectionMu and a.mu. Also fence requests that started before
+// an externally edited credential was observed, even if the key later returns.
+func (a *App) bindCatalogCredentialLocked(agent, secret string) {
+	previous, known := a.catalogSecrets[agent]
+	a.catalogSecrets[agent] = secret
+	if !known || previous == secret {
+		return
+	}
+	a.catalogEpoch[agent]++
+	delete(a.catalogObserved, agent)
+	delete(a.catalogs, agent)
+	for i := range a.statuses {
+		if st := &a.statuses[i]; st.Agent == agent {
+			st.Tier, st.Tiers, st.TierLocked, st.TierLockReason = "", nil, false, ""
+		}
+	}
+}
+
 // Reserve in admission order without waiting for configuration or network I/O.
 func (a *App) reserveDesktopRead(agent string, usage bool) desktopRead {
 	a.mu.Lock()
@@ -56,8 +87,6 @@ func (a *App) beginDesktopRead(r desktopRead, expectedSecret string) desktopRead
 	epoch := a.catalogEpoch[r.agent]
 	if r.usage {
 		epoch = a.walletEpoch
-	} else {
-		r.tier = a.desktopTierLocked(r.agent)
 	}
 	current := r.epoch == epoch
 	a.mu.Unlock()
@@ -72,8 +101,17 @@ func (a *App) beginDesktopRead(r desktopRead, expectedSecret string) desktopRead
 				break
 			}
 		}
-	} else if secret, ok := a.env.Configured(r.agent, a.origin); ok {
-		r.secret = secret
+	} else {
+		r.secret = a.configuredDesktopSecret(r.agent)
+	}
+	if !r.usage {
+		a.mu.Lock()
+		a.bindCatalogCredentialLocked(r.agent, r.secret)
+		r.epoch, r.tier = a.catalogEpoch[r.agent], a.desktopTierLocked(r.agent)
+		a.mu.Unlock()
+		if r.tier == "" && r.secret != "" {
+			r.tier = readCatalogCache(a.origin, r.agent, r.secret).Tier
+		}
 	}
 	if expectedSecret != "" && expectedSecret != r.secret {
 		r.secret = ""
@@ -83,8 +121,8 @@ func (a *App) beginDesktopRead(r desktopRead, expectedSecret string) desktopRead
 
 // Caller holds connectionMu, preventing a config write/restore between this
 // check and the cache/native-menu write. a.mu is never held over HTTP or I/O.
-func (a *App) applyDesktopRead(r desktopRead, native bool, apply func(latest bool)) bool {
-	secret, _ := a.env.Configured(r.agent, a.origin)
+func (a *App) applyDesktopRead(r desktopRead, allowOvertaken bool, apply func(latest bool)) bool {
+	secret := a.configuredDesktopSecret(r.agent)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	sequence, epoch := a.catalogRequests[r.agent], a.catalogEpoch[r.agent]
@@ -92,7 +130,7 @@ func (a *App) applyDesktopRead(r desktopRead, native bool, apply func(latest boo
 		sequence, epoch = a.usageRequest, a.walletEpoch
 	}
 	latest := r.sequence == sequence
-	if r.secret != secret || r.epoch != epoch || (!native && !latest) {
+	if r.secret != secret || r.epoch != epoch || (!allowOvertaken && !latest) {
 		return false
 	}
 	apply(latest)
@@ -111,7 +149,8 @@ func (a *App) invalidateConnectionData() {
 	}
 	clear(a.desktopChecks)
 	a.usage = nil
-	a.catalogs = nil
+	clear(a.catalogs)
+	clear(a.catalogObserved)
 	a.skillCatalog = nil
 	a.mu.Unlock()
 }
@@ -120,7 +159,14 @@ func (a *App) writeConnection(agent, secret string) error {
 	a.connectionMu.Lock()
 	defer a.connectionMu.Unlock()
 	a.invalidateConnectionData()
-	if err := a.env.Write(agent, a.origin, secret); err != nil {
+	err := a.env.Write(agent, a.origin, secret)
+	if a.desktop {
+		configured := a.configuredDesktopSecret(agent)
+		a.mu.Lock()
+		a.bindCatalogCredentialLocked(agent, configured)
+		a.mu.Unlock()
+	}
+	if err != nil {
 		return err
 	}
 	if agent == "claude" {
@@ -169,6 +215,7 @@ func (a *App) loadDesktopCatalogContext(ctx context.Context, r desktopRead, expe
 	// and clone before mutating so a previously published snapshot is never
 	// written in place while DesktopState() reads a.catalogs.
 	var writeCat *DesktopCatalogPayload
+	writeRead := r
 	latestRead := false
 	superseded := false
 	current := a.applyDesktopRead(r, native, func(latest bool) {
@@ -176,15 +223,13 @@ func (a *App) loadDesktopCatalogContext(ctx context.Context, r desktopRead, expe
 		if err != nil {
 			return
 		}
-		if !latest || !observed {
-			// A Models-page read may overtake this native-menu sync. It must
-			// not suppress menu setup; use a clone of its newer cached catalog if ready.
-			if observed {
-				writeCat = cloneDesktopCatalog(cat)
-			} else if newer := a.catalogs[agent]; newer != nil {
-				writeCat = cloneDesktopCatalog(newer)
+		if !observed {
+			if newer := a.catalogObserved[agent]; native && newer.read.secret == r.secret &&
+				newer.read.epoch == r.epoch && newer.read.sequence > r.sequence && newer.catalog != nil {
+				writeCat = cloneDesktopCatalog(newer.catalog)
+				writeRead = newer.read
 			} else {
-				superseded = r.secret != ""
+				superseded = true
 			}
 			return
 		}
@@ -197,7 +242,10 @@ func (a *App) loadDesktopCatalogContext(ctx context.Context, r desktopRead, expe
 		return "", nil // stale failures must not replace the current connection's UI
 	}
 	if superseded {
-		return "", errExpired
+		if native {
+			return "", errOther
+		}
+		return "", nil
 	}
 	if errors.Is(err, errNetwork) {
 		if a.hydrateCatalogLocked(r) && !native {
@@ -213,14 +261,7 @@ func (a *App) loadDesktopCatalogContext(ctx context.Context, r desktopRead, expe
 	}
 	if (err == nil || guiSyncIncomplete(err)) && (latestRead || (native && writeCat != nil)) {
 		a.mu.Lock()
-		if a.catalogs == nil {
-			a.catalogs = make(map[string]*DesktopCatalogPayload)
-		}
-		if writeCat == nil {
-			delete(a.catalogs, agent)
-		} else {
-			a.catalogs[agent] = writeCat
-		}
+		a.publishCatalogLocked(writeRead, writeCat)
 		a.mu.Unlock()
 	}
 	return fallbackMsg, err
@@ -242,19 +283,33 @@ func (a *App) recordCatalogResultLocked(r desktopRead, cat *DesktopCatalogPayloa
 	withdrawn := errors.Is(err, errExpired) || cat != nil && !cat.Enabled
 	admitted := false
 	a.applyDesktopRead(r, true, func(bool) {
-		if r.sequence < a.catalogObserved[r.agent] {
+		if r.sequence < a.catalogObserved[r.agent].read.sequence {
 			return
 		}
-		if tier := a.desktopTierLocked(r.agent); !withdrawn && tier != "" && tier != r.tier && cat.Tier != "" && cat.Tier != tier {
-			return
+		tier := a.desktopTierLocked(r.agent)
+		if !withdrawn && tier != "" && tier != r.tier && cat.Tier != tier && (cat.Tier != "" || r.tier != "") {
+			return // the balance confirmed a new tier while this request was in flight
 		}
-		a.catalogObserved[r.agent] = r.sequence
 		admitted = true
 		if withdrawn {
 			// Requests already in flight can carry a pre-withdrawal snapshot.
-			a.catalogObserved[r.agent] = a.catalogRequests[r.agent] + 1
+			r.sequence = a.catalogRequests[r.agent] + 1
 			delete(a.catalogs, r.agent)
+		} else {
+			// Tier-less responses from older gateways belong to the last
+			// confirmed tier, when one is known for this credential.
+			if cat.Tier == "" {
+				cat.Tier = tier
+				if cat.Tier == "" {
+					cat.Tier = r.tier
+				}
+			}
 		}
+		result := desktopCatalogResult{read: r}
+		if !withdrawn {
+			result.catalog = cloneDesktopCatalog(cat)
+		}
+		a.catalogObserved[r.agent] = result
 	})
 	if admitted {
 		entry := catalogCacheEntry{Withdrawn: withdrawn}
@@ -264,6 +319,23 @@ func (a *App) recordCatalogResultLocked(r desktopRead, cat *DesktopCatalogPayloa
 		writeCatalogCache(a.origin, r.agent, r.secret, entry)
 	}
 	return admitted
+}
+
+// The caller holds both mutexes and has checked the catalog's credential.
+func (a *App) publishCatalogLocked(r desktopRead, cat *DesktopCatalogPayload) {
+	if cat == nil {
+		delete(a.catalogs, r.agent)
+		return
+	}
+	a.catalogs[r.agent] = desktopCatalogResult{read: r, catalog: cat}
+}
+
+func (a *App) publishedCatalogLocked(agent string) *DesktopCatalogPayload {
+	entry := a.catalogs[agent]
+	if entry.read.secret != a.catalogSecrets[agent] || entry.read.epoch != a.catalogEpoch[agent] {
+		return nil
+	}
+	return entry.catalog
 }
 
 func (a *App) decorateCatalog(agent, secret string, cat *DesktopCatalogPayload) {
@@ -292,13 +364,12 @@ func (a *App) hydrateCatalogLocked(r desktopRead) bool {
 		if tier := a.desktopTierLocked(r.agent); tier != "" && tier != cached.Tier {
 			return
 		}
-		if a.catalogs == nil {
-			a.catalogs = make(map[string]*DesktopCatalogPayload)
+		published := a.publishedCatalogLocked(r.agent)
+		if published == nil {
+			a.publishCatalogLocked(r, cached)
+			published = cached
 		}
-		if a.catalogs[r.agent] == nil {
-			a.catalogs[r.agent] = cached
-		}
-		used = a.catalogs[r.agent] != nil && a.catalogs[r.agent].Enabled
+		used = published.Enabled
 	})
 	return used
 }
@@ -318,11 +389,13 @@ func (a *App) revokeDesktopCatalog(agent, secret string, epoch uint64) {
 	}
 	a.connectionMu.Lock()
 	defer a.connectionMu.Unlock()
-	current, _ := a.env.Configured(agent, a.origin)
+	current := a.configuredDesktopSecret(agent)
 	a.mu.Lock()
 	valid := current == secret && a.catalogEpoch[agent] == epoch
 	if valid {
-		a.catalogObserved[agent] = a.catalogRequests[agent] + 1
+		a.catalogObserved[agent] = desktopCatalogResult{read: desktopRead{
+			agent: agent, secret: secret, epoch: epoch, sequence: a.catalogRequests[agent] + 1,
+		}}
 		delete(a.catalogs, agent)
 	}
 	a.mu.Unlock()

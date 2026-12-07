@@ -144,16 +144,18 @@ func desktopReplyFrame(reply desktopReply) ([]byte, bool) {
 		if frame, ok := marshal(); ok {
 			return frame, true
 		}
-		// Drop whole optional collections when they cannot fit. A partial
-		// prompt or model entry could otherwise be used for a later write.
-		compact.SkillCatalog, compact.Usage = nil, nil
+		compact.SkillCatalog = nil
+		if compact.Usage != nil && compact.Usage.Heatmap != nil {
+			compact.Usage.Heatmap = compact.Usage.Heatmap[:0]
+		}
 		if frame, ok := marshal(); ok {
 			return frame, true
 		}
-		compact.Prompts = nil
+		compact.Usage = nil
 		if frame, ok := marshal(); ok {
 			return frame, true
 		}
+		// Keep the complete prompt library on every state reply.
 		compact.MCP, compact.Skills = nil, nil
 		if frame, ok := marshal(); ok {
 			return frame, true

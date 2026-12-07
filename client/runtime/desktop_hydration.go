@@ -26,8 +26,7 @@ func (a *App) hydrateOfflineCatalogs() {
 		if !configured || readCatalogCache(a.origin, agent, secret).Catalog == nil {
 			continue
 		}
-		r := a.reserveDesktopRead(agent, false)
-		r.secret = secret
+		r := a.beginDesktopRead(a.reserveDesktopRead(agent, false), secret)
 		a.connectionMu.Lock()
 		a.hydrateCatalogLocked(r)
 		a.connectionMu.Unlock()

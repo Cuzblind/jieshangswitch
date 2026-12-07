@@ -53,11 +53,11 @@ func readCatalogCache(origin, agent, secret string) catalogCacheEntry {
 	defer catalogFileMu.Unlock()
 	cache := readCatalogCacheFile(catalogCachePath(origin, agent, secret))
 	entry := catalogCacheEntry{Withdrawn: cache.Withdrawn}
-	if cache.Withdrawn || cache.ActiveTier == nil {
+	if cache.ActiveTier == nil {
 		return entry
 	}
 	entry.Tier = *cache.ActiveTier
-	if cat := cache.Tiers[entry.Tier]; cat != nil && cat.Enabled && cat.Models != nil && cat.Tier == entry.Tier {
+	if cat := cache.Tiers[entry.Tier]; !cache.Withdrawn && cat != nil && cat.Enabled && cat.Models != nil && cat.Tier == entry.Tier {
 		entry.Catalog = cat
 	}
 	return entry
@@ -71,11 +71,13 @@ func writeCatalogCache(origin, agent, secret string, entry catalogCacheEntry) {
 	defer catalogFileMu.Unlock()
 	path := catalogCachePath(origin, agent, secret)
 	_ = os.MkdirAll(filepath.Dir(path), 0700)
-	var cache catalogCacheFile
+	cache := readCatalogCacheFile(path)
 	if entry.Withdrawn {
-		cache.Withdrawn = true
+		cache = catalogCacheFile{Withdrawn: true, ActiveTier: cache.ActiveTier}
+		if entry.Tier != "" {
+			cache.ActiveTier = &entry.Tier
+		}
 	} else {
-		cache = readCatalogCacheFile(path)
 		cache.ActiveTier = nil // an ambiguous switch leaves no eligible offline tier
 		if entry.Catalog != nil {
 			cache.Withdrawn = false

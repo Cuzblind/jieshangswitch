@@ -21,6 +21,7 @@ import (
 const (
 	maxPromptName    = 80
 	maxPromptContent = 32 * 1024
+	maxPromptLibrary = 320 << 10
 )
 
 type Prompt struct {
@@ -31,7 +32,10 @@ type Prompt struct {
 	UpdatedAt string `json:"updatedAt"`
 }
 
-var promptMu sync.Mutex
+var (
+	promptMu             sync.Mutex
+	errPromptLibraryFull = errors.New("提示词库总大小已达到 320 KiB，请缩短或删除部分提示词后再保存")
+)
 
 func promptTarget(agent string) (string, error) {
 	switch agent {
@@ -77,6 +81,34 @@ func savePrompts(agent string, list []Prompt) error {
 		return err
 	}
 	return writeRuntimeFile(promptStore(agent), data, 0o600)
+}
+
+func checkPromptLibrarySize(agent string, list []Prompt) error {
+	other := "claude"
+	if agent == other {
+		other = "codex"
+	}
+	otherList, err := loadPrompts(other)
+	if err != nil {
+		return err
+	}
+	// Measure the same JSON encoding used by the desktop IPC reply. Escaped
+	// content and per-prompt metadata both count against the byte budget.
+	raw, err := json.Marshal(map[string][]Prompt{agent: list, other: otherList})
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxPromptLibrary {
+		return errPromptLibraryFull
+	}
+	return nil
+}
+
+func savePromptLibrary(agent string, list []Prompt) ([]Prompt, error) {
+	if err := checkPromptLibrarySize(agent, list); err != nil {
+		return nil, err
+	}
+	return list, savePrompts(agent, list)
 }
 
 func validatePrompt(name, content string) error {
@@ -157,13 +189,13 @@ func SavePrompt(agent, id, name, content string) ([]Prompt, error) {
 	}
 	if index < 0 {
 		list = append(list, Prompt{ID: newPromptID("p-"), Name: name, Content: content, UpdatedAt: now()})
-		return list, savePrompts(agent, list)
+		return savePromptLibrary(agent, list)
 	}
 	old := list[index]
 	updated := Prompt{ID: id, Name: name, Content: content, UpdatedAt: now(), Enabled: old.Enabled}
 	if !old.Enabled {
 		list[index] = updated
-		return list, savePrompts(agent, list)
+		return savePromptLibrary(agent, list)
 	}
 	previous, err := snapshotRuntimeFile(target)
 	if err != nil {
@@ -171,19 +203,27 @@ func SavePrompt(agent, id, name, content string) ([]Prompt, error) {
 	}
 	live := string(previous.data)
 	const backupName = "外部修改备份 "
-	if live != old.Content && strings.TrimSpace(live) != "" && !slices.ContainsFunc(list, func(p Prompt) bool {
+	backupNeeded := live != old.Content && strings.TrimSpace(live) != "" && !slices.ContainsFunc(list, func(p Prompt) bool {
 		return !p.Enabled && p.Content == live && strings.HasPrefix(p.Name, backupName)
-	}) {
+	})
+	if backupNeeded {
 		timestamp := now()
 		list = append(list, Prompt{
 			ID: newPromptID("backup-"), Name: backupName + timestamp,
 			Content: live, UpdatedAt: timestamp,
 		})
-		if err := savePrompts(agent, list); err != nil {
-			return nil, err
-		}
 	}
 	list[index] = updated
+	if err := checkPromptLibrarySize(agent, list); err != nil {
+		return nil, err
+	}
+	if backupNeeded {
+		list[index] = old
+		if _, err := savePromptLibrary(agent, list); err != nil {
+			return nil, err
+		}
+		list[index] = updated
+	}
 	if err := commitLivePrompt(agent, previous, []byte(content), list); err != nil {
 		return nil, err
 	}
@@ -218,6 +258,10 @@ func EnablePrompt(agent, id string) ([]Prompt, error) {
 	// Save whatever is in the live file first, so nothing is silently lost.
 	list, changed := syncLive(string(previous.data), list)
 	if changed {
+		// This also covers automatic imports of a hand-written prompt file.
+		if err := checkPromptLibrarySize(agent, list); err != nil {
+			return nil, err
+		}
 		if err := savePrompts(agent, list); err != nil {
 			return nil, err
 		}

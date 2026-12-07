@@ -3,6 +3,7 @@ package clientruntime
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -245,6 +246,136 @@ func TestDesktopNativeCatalogUsesOvertakingPanelResult(t *testing.T) {
 	raw, err := os.ReadFile(paths().CodexCatalog())
 	if err != nil || !strings.Contains(string(raw), "new-model") || strings.Contains(string(raw), "old-model") {
 		t.Fatalf("native menu lost or overwritten by overtaken sync: %s (%v)", raw, err)
+	}
+}
+
+func TestDesktopNativeCatalogUsesOvertakingEmptyAuthorization(t *testing.T) {
+	for _, action := range []string{"test-chat", "refresh"} {
+		t.Run(action, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			var reads atomic.Int32
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/install/catalog":
+					switch reads.Add(1) {
+					case 1:
+						_, _ = io.WriteString(w, cacheCatalog)
+					case 2:
+						close(started)
+						<-release
+						_, _ = io.WriteString(w, cacheCatalog)
+					default:
+						_, _ = io.WriteString(w, `{"success":true,"data":{"enabled":true,"tier":"balanced","models":[]}}`)
+					}
+				case "/api/install/balance":
+					_, _ = io.WriteString(w, `{"success":true,"data":{"tier":"balanced","balance_cny":"12"}}`)
+				case "/v1/models":
+					_, _ = io.WriteString(w, `{"data":[{"id":"test-model"}]}`)
+				case "/v1/responses":
+					t.Error("empty authorization allowed an inference request")
+					w.WriteHeader(http.StatusForbidden)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer gw.Close()
+			defer unblock()
+			app, _ := testDesktopApp(t, gw)
+			if err := app.env.Write("codex", gw.URL, fakeKey); err != nil {
+				t.Fatal(err)
+			}
+			if err := app.loadDesktopCatalog("codex", fakeKey, true); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- app.loadDesktopCatalog("codex", fakeKey, true) }()
+			waitDesktopRead(t, started)
+			err := app.DesktopAction(DesktopRequest{Action: action, Agent: "codex"})
+			if action == "test-chat" && (err == nil || !strings.Contains(err.Error(), "暂无授权模型")) ||
+				action == "refresh" && err != nil {
+				t.Fatalf("%s with empty authorization: %v", action, err)
+			}
+			unblock()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			cat := app.DesktopState().Catalogs["codex"]
+			if cat == nil || !cat.Enabled || cat.Models == nil || len(cat.Models) != 0 {
+				t.Fatalf("empty authorization replaced by stale payload: %+v", cat)
+			}
+			entry := readCatalogCache(gw.URL, "codex", fakeKey)
+			if entry.Catalog == nil || len(entry.Catalog.Models) != 0 {
+				t.Fatalf("empty authorization lost from disk: %+v", entry)
+			}
+			config, err := os.ReadFile(paths().CodexConfig())
+			if err != nil || strings.Contains(string(config), "model_catalog_json") {
+				t.Fatalf("Codex still points at the removed models: %s (%v)", config, err)
+			}
+		})
+	}
+}
+
+func TestDesktopRefreshEvictsCatalogWhenConfiguredCredentialChanges(t *testing.T) {
+	const otherKey = "sk-other-account"
+	var secret atomic.Value
+	secret.Store(fakeKey)
+	var oldReads atomic.Int32
+	var otherAuthorized atomic.Bool
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/install/catalog":
+			if r.Header.Get("Authorization") == "Bearer "+fakeKey {
+				if oldReads.Add(1) == 2 {
+					close(started)
+					<-release
+				}
+				_, _ = io.WriteString(w, cacheCatalog)
+			} else if otherAuthorized.Load() {
+				_, _ = io.WriteString(w, `{"success":true,"data":{"enabled":true,"tier":"stable","models":[{"id":"gpt-other"}]}}`)
+			} else {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		case "/api/install/balance":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"test-model"}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+	defer unblock()
+	app, _ := testDesktopApp(t, gw)
+	app.env.Configured = func(agent, _ string) (string, bool) {
+		return secret.Load().(string), agent == "codex"
+	}
+	if err := app.loadDesktopCatalog("codex", "", false); err != nil {
+		t.Fatal(err)
+	}
+	late := make(chan struct{})
+	go func() { _ = app.loadDesktopCatalog("codex", "", false); close(late) }()
+	waitDesktopRead(t, started)
+	secret.Store(otherKey)
+	if err := app.DesktopAction(DesktopRequest{Action: "refresh"}); err != nil {
+		t.Fatal(err)
+	}
+	if cat := app.DesktopState().Catalogs["codex"]; cat != nil {
+		t.Fatalf("refresh left previous credential's catalog in state: %+v", cat)
+	}
+	otherAuthorized.Store(true)
+	if err := app.loadDesktopCatalog("codex", "", false); err != nil {
+		t.Fatal(err)
+	}
+	unblock()
+	waitDesktopRead(t, late)
+	cat := app.DesktopState().Catalogs["codex"]
+	if cat == nil || len(cat.Models) != 1 || cat.Models[0].ID != "gpt-other" {
+		t.Fatalf("late response changed the replacement credential's catalog: %+v", cat)
 	}
 }
 

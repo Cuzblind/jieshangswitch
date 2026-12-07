@@ -41,6 +41,7 @@ type Env struct {
 	ToolSnapshot        func() []ToolStatus
 	InspectTools        func()
 	InspectToolsContext func(context.Context)
+	inspectGUIContext   func(context.Context, string)
 	InvalidateTools     func(string)
 	WorkspaceCheck      func(context.Context, bool, bool) error
 	CheckToolUpdates    func(context.Context) error
@@ -447,11 +448,6 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 		}
 		return fallbackMsg, a.syncClaudeGUI(secret, cat, &guiCat, prefs, persistFallback)
 	case "codex":
-		if codexNeedsReplacement(cat, *prefs) {
-			cat.ActiveModel = prefs.CodexModel
-			cat.NeedsReplacement = true
-			return "当前线路的 GLM 暂不支持 Codex，请在可用模型中选择替代模型。", nil
-		}
 		if !cat.Enabled || len(cat.Models) == 0 {
 			if err := paths().WriteCodex(core.CodexOpts{
 				Origin:       a.origin,
@@ -463,6 +459,11 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 				return "", err
 			}
 			return "", nil
+		}
+		if codexNeedsReplacement(cat, *prefs) {
+			cat.ActiveModel = prefs.CodexModel
+			cat.NeedsReplacement = true
+			return "当前线路的 GLM 暂不支持 Codex，请在可用模型中选择替代模型。", nil
 		}
 		targetModel := cat.DefaultModel
 		forceModel := false
@@ -656,6 +657,20 @@ func (a *App) testChat(agent string) (string, time.Duration, error) {
 	a.connectionMu.Lock()
 	current := a.applyDesktopRead(r, true, func(bool) {})
 	recorded := a.recordCatalogResultLocked(r, cat, err)
+	if recorded && cat != nil && cat.Enabled {
+		snapshot := cloneDesktopCatalog(cat)
+		a.decorateCatalog(agent, secret, snapshot)
+		a.mu.Lock()
+		a.publishCatalogLocked(r, snapshot)
+		a.mu.Unlock()
+	} else if current && !recorded {
+		a.mu.Lock()
+		newer := a.catalogObserved[agent]
+		a.mu.Unlock()
+		if newer.read.secret == secret && newer.read.epoch == r.epoch && newer.read.sequence > r.sequence {
+			cat, recorded = cloneDesktopCatalog(newer.catalog), true
+		}
+	}
 	a.connectionMu.Unlock()
 	if !current {
 		return "", 0, errors.New("线路或账号已变化，请刷新后再测试")
@@ -663,11 +678,14 @@ func (a *App) testChat(agent string) (string, time.Duration, error) {
 	if errors.Is(err, errExpired) {
 		return "", 0, errors.New("连接凭证已失效，请点「一键修复」或重新接上")
 	}
+	if recorded && cat == nil {
+		return "", 0, errors.New("当前线路的模型授权已变化，请刷新后再测试")
+	}
 	if recorded && cat != nil && cat.Enabled {
 		if len(cat.Models) == 0 {
 			return "", 0, errors.New("当前线路暂无授权模型，请切换线路或联系管理员")
 		}
-		decorateCatalogWithPrefs(agent, cat, loadModelPrefs())
+		decorateCatalogWithPrefs(agent, cat, loadConnectionModelPrefs(agent, a.origin, secret))
 		if cat.ActiveModel != "" {
 			model = cat.ActiveModel
 		} else if cat.DefaultModel != "" {
@@ -1106,21 +1124,27 @@ func (a *App) requestDesktopTier(secret, group string) (tierMeta, error) {
 	return tierMeta{tier: out.Data.Tier, tiers: out.Data.Tiers, locked: out.Data.TierLocked, lockReason: out.Data.TierLockReason}, nil
 }
 
-func (a *App) applyDesktopTier(agent string, tm tierMeta) string {
+func (a *App) applyDesktopTier(agent, secret string, tm tierMeta) (string, error) {
 	a.connectionMu.Lock()
 	defer a.connectionMu.Unlock()
-	return a.applyDesktopTierLocked(agent, tm)
+	if a.configuredDesktopSecret(agent) != secret {
+		return "", errors.New("接入账号已变更，请重新检查当前线路")
+	}
+	return a.applyDesktopTierLocked(agent, tm), nil
 }
 
 func (a *App) applyDesktopTierLocked(agent string, tm tierMeta) string {
 	// Reject reads started on the previous tier, but retain the other
 	// assistant's published catalog and the current wallet's balance.
+	secret := a.configuredDesktopSecret(agent)
 	a.mu.Lock()
+	a.bindCatalogCredentialLocked(agent, secret)
 	a.walletEpoch++
 	a.catalogEpoch[agent]++
 	a.usage = nil
 	a.skillCatalog = nil
 	delete(a.catalogs, agent)
+	delete(a.catalogObserved, agent)
 	for i := range a.statuses {
 		if a.statuses[i].Agent == agent {
 			if strings.TrimSpace(tm.tier) != "" {
@@ -1135,7 +1159,7 @@ func (a *App) applyDesktopTierLocked(agent string, tm tierMeta) string {
 		}
 	}
 	a.mu.Unlock()
-	if secret, ok := a.env.Configured(agent, a.origin); ok {
+	if secret != "" {
 		cached := readCatalogCache(a.origin, agent, secret)
 		writeCatalogCache(a.origin, agent, secret, catalogCacheEntry{Tier: tm.tier, Withdrawn: cached.Withdrawn})
 	}
@@ -1179,7 +1203,6 @@ func (a *App) restoreConnections() (bool, error) {
 	a.connectionMu.Lock()
 	defer a.connectionMu.Unlock()
 	a.invalidateConnectionData()
-	clearModelPrefs()
 	used, err := a.env.Restore(true)
 	if err != nil {
 		return used, err
@@ -1189,6 +1212,7 @@ func (a *App) restoreConnections() (bool, error) {
 			return used, errors.New(agent + " connection remains after restore")
 		}
 	}
+	clearModelPrefs()
 	return used, nil
 }
 
@@ -1632,16 +1656,34 @@ func (a *App) refreshStatus(withBalance bool) {
 }
 
 func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration bool) {
-	a.mu.Lock()
 	if ctx.Err() != nil {
-		a.mu.Unlock()
 		return
+	}
+	agents := [2]string{"claude", "codex"}
+	var secrets [2]string
+	var configuredAgents [2]bool
+	if a.desktop {
+		a.connectionMu.Lock()
+		for i, agent := range agents {
+			secrets[i], configuredAgents[i] = a.env.Configured(agent, a.origin)
+			if !configuredAgents[i] {
+				secrets[i] = ""
+			}
+		}
+	}
+	a.mu.Lock()
+	if a.desktop {
+		for i, agent := range agents {
+			a.bindCatalogCredentialLocked(agent, secrets[i])
+		}
 	}
 	a.statusRequest++
 	request := a.statusRequest
-	agents := [2]string{"claude", "codex"}
 	epochs := [2]uint64{a.catalogEpoch[agents[0]], a.catalogEpoch[agents[1]]}
 	a.mu.Unlock()
+	if a.desktop {
+		a.connectionMu.Unlock()
+	}
 	type card struct {
 		status          AgentStatus
 		balance         *Balance
@@ -1660,7 +1702,10 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 		c := &cards[i]
 		n := agentName(agent)
 		st := AgentStatus{Agent: agent, Name: n}
-		secret, configured := a.env.Configured(agent, a.origin)
+		secret, configured := secrets[i], configuredAgents[i]
+		if !a.desktop {
+			secret, configured = a.env.Configured(agent, a.origin)
+		}
 		c.secret = secret
 		if hydration && configured {
 			// CLI detection and the connectivity check can overlap.
@@ -1750,18 +1795,29 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 	if a.desktop {
 		a.connectionMu.Lock()
 		defer a.connectionMu.Unlock()
+		for i, agent := range agents {
+			current := a.configuredDesktopSecret(agent)
+			if current != secrets[i] {
+				a.mu.Lock()
+				a.bindCatalogCredentialLocked(agent, current)
+				a.mu.Unlock()
+				return // the balance and card facts refer to the old credentials
+			}
+		}
 	}
 	a.mu.Lock()
 	if ctx.Err() != nil || request != a.statusRequest {
 		a.mu.Unlock()
 		return
 	}
+	var confirmed [2]bool
 	for i, st := range out {
 		if !st.Configured {
 			delete(a.catalogs, st.Agent)
 		}
 		// An unavailable balance endpoint doesn't invalidate the known tier.
-		if st.Configured && (st.Tier == "" || epochs[i] != a.catalogEpoch[st.Agent]) {
+		confirmed[i] = st.Tier != "" && epochs[i] == a.catalogEpoch[st.Agent]
+		if st.Configured && !confirmed[i] {
 			for _, previous := range a.statuses {
 				if previous.Agent == st.Agent {
 					out[i].Tier, out[i].Tiers = previous.Tier, previous.Tiers
@@ -1769,8 +1825,15 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 				}
 			}
 		}
-		if cat := a.catalogs[st.Agent]; out[i].Tier != "" && cat != nil && cat.Tier != "" && cat.Tier != out[i].Tier {
+		if cat := a.publishedCatalogLocked(st.Agent); out[i].Tier != "" && cat != nil && cat.Tier != "" && cat.Tier != out[i].Tier {
 			delete(a.catalogs, st.Agent)
+		}
+		if observed := a.catalogObserved[st.Agent].catalog; confirmed[i] && observed != nil &&
+			observed.Tier != "" && observed.Tier != st.Tier {
+			// Retain the sequence fence while discarding the old tier's payload.
+			result := a.catalogObserved[st.Agent]
+			result.catalog = nil
+			a.catalogObserved[st.Agent] = result
 		}
 	}
 	a.statuses = out
@@ -1796,10 +1859,10 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 	a.mu.Unlock()
 	if a.desktop {
 		for i, st := range out {
-			if cards[i].status.Tier == st.Tier && st.Tier != "" && cards[i].secret != "" {
+			if confirmed[i] && cards[i].secret != "" {
 				cached := readCatalogCache(a.origin, st.Agent, cards[i].secret)
-				if cached.Catalog != nil && cached.Tier != st.Tier {
-					writeCatalogCache(a.origin, st.Agent, cards[i].secret, catalogCacheEntry{Tier: st.Tier})
+				if cached.Tier != st.Tier {
+					writeCatalogCache(a.origin, st.Agent, cards[i].secret, catalogCacheEntry{Tier: st.Tier, Withdrawn: cached.Withdrawn})
 				}
 			}
 		}

@@ -1,6 +1,7 @@
 package clientruntime
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -77,6 +78,71 @@ func TestPromptRejectsBadInput(t *testing.T) {
 	if _, err := SavePrompt("claude", "", "x", strings.Repeat("a", maxPromptContent+1)); err == nil {
 		t.Fatal("accepted oversized content")
 	}
+}
+
+func TestPromptLibraryBudgetCountsEscapedBytesAcrossAssistants(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	if _, err := SavePrompt("claude", "", "已有提示词", strings.Repeat("<", 30<<10)); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, agent := range []string{"claude", "codex"} {
+		go func() {
+			<-start
+			_, err := SavePrompt(agent, "", "新增提示词", strings.Repeat("<", 15<<10))
+			results <- err
+		}()
+	}
+	close(start)
+	var rejected int
+	for range 2 {
+		err := <-results
+		if errors.Is(err, errPromptLibraryFull) {
+			rejected++
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	claude, err := ListPrompts("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	codex, err := ListPrompts("codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rejected != 1 || len(claude)+len(codex) != 2 {
+		t.Fatalf("cross-assistant writes bypassed the aggregate limit: %d rejected, %d stored", rejected, len(claude)+len(codex))
+	}
+}
+
+func TestPromptLibraryRejectsOversizedExternalBackupBeforeWriting(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	const agent = "claude"
+	list, err := SavePrompt(agent, "", "原有提示词", "original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := list[0].ID
+	if _, err := EnablePrompt(agent, id); err != nil {
+		t.Fatal(err)
+	}
+	target, _ := promptTarget(agent)
+	handwritten := strings.Repeat("<", 60<<10)
+	writeHardeningFixture(t, target, handwritten)
+	before, err := os.ReadFile(promptStore(agent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SavePrompt(agent, id, "变更", "replacement"); !errors.Is(err, errPromptLibraryFull) {
+		t.Fatalf("save of an oversized backup returned %v", err)
+	}
+	if _, err := EnablePrompt(agent, ""); !errors.Is(err, errPromptLibraryFull) {
+		t.Fatalf("disable with oversized live edits returned %v", err)
+	}
+	assertRuntimeFile(t, target, handwritten)
+	assertRuntimeFile(t, promptStore(agent), string(before))
 }
 
 func TestPromptActionsThroughDesktop(t *testing.T) {

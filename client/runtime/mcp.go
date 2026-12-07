@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"jieshangai/client/core"
 )
 
 // MCP management is local only. Servers are kept in ~/.jieshangai/mcp and an
@@ -433,6 +435,8 @@ func writeTOMLTable(b *strings.Builder, header string, values map[string]string)
 const codexTOMLKey = `[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*'`
 
 var reCodexMCPTable = regexp.MustCompile(`^\[\s*(` + codexTOMLKey + `)\s*\.\s*(` + codexTOMLKey + `)(?:\s*\.\s*(?:` + codexTOMLKey + `))*\s*\]\s*(?:#.*)?$`)
+var reCodexRootTable = regexp.MustCompile(`^\[\s*(` + codexTOMLKey + `)\s*\]\s*(?:#.*)?$`)
+var reCodexAssignmentKey = regexp.MustCompile(`^(` + codexTOMLKey + `)\s*([.=])\s*`)
 
 func codexMCPTableName(line string) string {
 	match := reCodexMCPTable.FindStringSubmatch(line)
@@ -453,9 +457,9 @@ func unquoteTOMLKey(key string) string {
 	return key
 }
 
-// codexMultilineQuote tracks the TOML string context so a marker or table
-// header written as text inside a multiline value cannot be mistaken for one.
-func codexMultilineQuote(line string, multiline byte) byte {
+// Track multiline values so their strings and comments do not become
+// declarations or managed-block markers.
+func codexTOMLContinuation(line string, multiline byte, depth int) (byte, int) {
 	for i := 0; i < len(line); i++ {
 		ch := line[i]
 		if multiline != 0 {
@@ -473,6 +477,12 @@ func codexMultilineQuote(line string, multiline byte) byte {
 		if ch == '#' {
 			break
 		}
+		switch ch {
+		case '[', '{':
+			depth++
+		case ']', '}':
+			depth--
+		}
 		if ch != '"' && ch != '\'' {
 			continue
 		}
@@ -487,7 +497,7 @@ func codexMultilineQuote(line string, multiline byte) byte {
 			}
 		}
 	}
-	return multiline
+	return multiline, depth
 }
 
 var errCodexMCPBlock = errors.New("Codex 的 MCP 配置区块标记不完整或包含其他设置，没有改动原文件")
@@ -498,11 +508,14 @@ func splitCodexMCP(config string) (rest string, ours, theirs map[string]bool, er
 	ours, theirs = map[string]bool{}, map[string]bool{}
 	var remaining strings.Builder
 	var multiline byte
+	var depth int
 	inside, found := false, false
+	root, mcpTable := true, false
 	for line := range strings.SplitAfterSeq(config, "\n") {
 		trimmed := strings.TrimSpace(line)
 		name := ""
-		if multiline == 0 {
+		topLevel := multiline == 0 && depth == 0
+		if topLevel {
 			switch trimmed {
 			case mcpBlockStart:
 				if inside || found {
@@ -522,18 +535,35 @@ func splitCodexMCP(config string) (rest string, ours, theirs map[string]bool, er
 				return config, nil, nil, errCodexMCPBlock
 			}
 		}
-		multiline = codexMultilineQuote(line, multiline)
+		multiline, depth = codexTOMLContinuation(line, multiline, depth)
 		if inside {
 			if name != "" {
 				ours[name] = true
 			}
-			if strings.HasPrefix(trimmed, "#") && multiline == 0 {
+			if topLevel && strings.HasPrefix(trimmed, "#") {
 				remaining.WriteString(line)
 			}
 			continue
 		}
 		if name != "" {
 			theirs[name] = true
+		}
+		if topLevel {
+			if strings.HasPrefix(trimmed, "[") {
+				root = false
+				table := reCodexRootTable.FindStringSubmatch(trimmed)
+				mcpTable = table != nil && unquoteTOMLKey(table[1]) == "mcp_servers"
+			} else if mcpTable || root {
+				key := reCodexAssignmentKey.FindStringSubmatch(trimmed)
+				if root && key != nil && unquoteTOMLKey(key[1]) == "mcp_servers" && key[2] == "." {
+					key = reCodexAssignmentKey.FindStringSubmatch(trimmed[len(key[0]):])
+				} else if root {
+					key = nil
+				}
+				if key != nil {
+					theirs[unquoteTOMLKey(key[1])] = true
+				}
+			}
 		}
 		remaining.WriteString(line)
 	}
@@ -549,6 +579,32 @@ func readCodexConfig() (string, error) {
 		return "", nil
 	}
 	return string(data), err
+}
+
+var errInvalidCodexTOML = errors.New("Codex 配置含无效 TOML 或重复键，原文件未改动")
+
+func validateCodexMCPConfig(config string) error {
+	// Core exposes its complete Codex TOML parser through config inspection.
+	// Stage the candidate in a private temporary home, away from live files.
+	home, err := os.MkdirTemp("", "jieshangai-codex-mcp-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(home)
+	path := (core.Paths{Root: home}).CodexConfig()
+	if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		return err
+	}
+	const rel = ".codex/config.toml"
+	for _, file := range core.InspectConfigHealth(home, "").Files {
+		if file.Path == rel && file.Config == core.ConfigValid {
+			return nil
+		}
+	}
+	return errInvalidCodexTOML
 }
 
 func writeCodexMCP(rest, config string, enabled []MCPServer) error {
@@ -571,6 +627,9 @@ func writeCodexMCP(rest, config string, enabled []MCPServer) error {
 		}
 		block.WriteString(mcpBlockEnd + "\n")
 		rest += strings.ReplaceAll(block.String(), "\n", lineEnding)
+	}
+	if err := validateCodexMCPConfig(rest); err != nil {
+		return err
 	}
 	if err := backupOnce(codexConfigPath()); err != nil {
 		return err
@@ -690,6 +749,9 @@ func project(agent string, list []MCPServer, old, next *MCPServer) error {
 			}
 		}
 		if err := writeCodexMCP(rest, text, enabled); err != nil {
+			if errors.Is(err, errInvalidCodexTOML) {
+				return err
+			}
 			return errors.New("没能写入 Codex 的配置文件")
 		}
 		return nil
@@ -857,25 +919,32 @@ func DeleteMCP(agent, id string) ([]MCPServer, error) {
 func clearMCP() error {
 	mcpMu.Lock()
 	defer mcpMu.Unlock()
+	var failures []error
 	for _, agent := range []string{"claude", "codex"} {
 		stored, err := loadMCP(agent)
 		if err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("%s：%w", agentName(agent), err))
+			continue
+		}
+		if len(stored) == 0 {
+			continue
 		}
 		list, err := decorate(agent, append([]MCPServer(nil), stored...))
 		if err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("%s：%w", agentName(agent), err))
+			continue
 		}
 		for _, s := range list {
 			if s.Enabled && !s.External {
 				s := s
 				if err := project(agent, stored, &s, nil); err != nil {
-					return err
+					failures = append(failures, fmt.Errorf("%s：%w", agentName(agent), err))
+					break
 				}
 			}
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 var (

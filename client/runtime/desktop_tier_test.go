@@ -95,7 +95,7 @@ func TestDesktopSwitchTierUpdatesStateAndNotice(t *testing.T) {
 
 	balanceBefore := balanceReads.Load()
 	app.env.InspectTools = func() { t.Fatal("switching a tier inspected installed tools") }
-	app.catalogs = map[string]*DesktopCatalogPayload{"codex": {Version: 12}}
+	app.catalogs["codex"] = desktopCatalogResult{catalog: &DesktopCatalogPayload{Version: 12}}
 	if err := app.DesktopAction(DesktopRequest{Action: "switch-tier", Agent: "claude", Tier: "economy"}); err != nil {
 		t.Fatalf("switch-tier failed: %v", err)
 	}

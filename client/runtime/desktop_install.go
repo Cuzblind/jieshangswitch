@@ -138,12 +138,26 @@ func (a *App) shouldAutoInstallGUI(agent string) bool {
 		return false
 	}
 	a.installMu.Unlock()
-	for _, t := range a.env.ToolSnapshot() {
-		if t.Agent == agent {
-			return t.GUIAvailable && t.GUIInspected && !t.GUIInstalled
+	snapshot := func() ToolStatus {
+		for _, t := range a.env.ToolSnapshot() {
+			if t.Agent == agent {
+				return t
+			}
 		}
+		return ToolStatus{}
 	}
-	return false
+	st := snapshot()
+	if st.GUIAvailable && !st.GUIInspected {
+		ctx, cancel := context.WithTimeout(context.Background(), guiProbeTimeout)
+		defer cancel()
+		if a.env.inspectGUIContext != nil {
+			a.env.inspectGUIContext(ctx, agent)
+		} else if a.env.InspectToolsContext != nil {
+			a.env.InspectToolsContext(ctx)
+		}
+		st = snapshot()
+	}
+	return st.GUIAvailable && st.GUIInspected && !st.GUIInstalled
 }
 func (a *App) startDesktopInstall(agent, component string) error {
 	ctx, op, err := a.beginInstall(agent)

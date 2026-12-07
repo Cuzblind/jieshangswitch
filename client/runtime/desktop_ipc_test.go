@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,6 +130,31 @@ func TestDesktopRequestFramesDrainAndRecover(t *testing.T) {
 	}
 }
 
+func TestDesktopDecodeErrorsSettleTheOriginalRequest(t *testing.T) {
+	gw := httptest.NewServer((&fakeGW{models: 200}).handler())
+	defer gw.Close()
+	app, _ := testDesktopApp(t, gw)
+	p := startRuntimePipe(t, app)
+	for _, tc := range []struct{ id, line string }{
+		{"broken", `{"id":"broken","action":`},
+		{"unknown", `{"action":"state","typo":true,"id":"unknown"}`},
+		{"trailing", `{"id":"trailing","action":"state"}{}`},
+		{"wrong-type", `{"id":"wrong-type","action":["state"]}`},
+	} {
+		p.send(t, tc.line)
+		if reply := p.receive(t, tc.id); reply.Error != "请求格式无效" || reply.State != nil {
+			t.Fatalf("wrong validation reply: %+v", reply)
+		}
+	}
+	if id := desktopRequestID([]byte(`{"id":"` + strings.Repeat("x", 65) + `","action":`)); id != "" {
+		t.Fatal("recovered an unbounded ID")
+	}
+	p.send(t, `{"id":"valid","action":"state"}`)
+	if reply := p.receive(t, "valid"); reply.Error != "" || reply.State == nil {
+		t.Fatalf("invalid request blocked the next reply: %+v", reply)
+	}
+}
+
 func TestDesktopReplyFrameCompactsWithoutMutatingState(t *testing.T) {
 	logs := make([]UsageLogRow, 5000)
 	for i := range logs {
@@ -152,6 +179,71 @@ func TestDesktopReplyFrameCompactsWithoutMutatingState(t *testing.T) {
 	if ok || len(frame) >= desktopReplyLimit || json.Unmarshal(frame, &reply) != nil || reply.ID != "unfit" || reply.Error == "" {
 		t.Fatal("an unfit required frame did not receive a bounded error")
 	}
+}
+
+func TestDesktopReplyFramePreservesPromptLibraries(t *testing.T) {
+	prompts := map[string][]Prompt{
+		"claude": {{ID: "claude", Content: strings.Repeat("<", 27<<10)}},
+		"codex":  {{ID: "codex", Content: strings.Repeat("字", 30<<10)}},
+	}
+	state := DesktopState{
+		Prompts: prompts,
+		Usage:   &UsageSnapshot{Requests: 3, Logs: []UsageLogRow{{Model: strings.Repeat("x", desktopReplyLimit)}}},
+		Report:  strings.Repeat("字", desktopReplyLimit),
+	}
+	frame, ok := desktopReplyFrame(desktopReply{ID: "full-library", State: &state})
+	var reply desktopReply
+	if !ok || len(frame) > desktopReplyLimit || json.Unmarshal(frame, &reply) != nil ||
+		reply.Error != "" || reply.State == nil || !reflect.DeepEqual(reply.State.Prompts, prompts) || reply.State.Usage.Requests != 3 {
+		t.Fatalf("compaction lost the prompt library or usage totals: %d bytes, %q", len(frame), reply.Error)
+	}
+	state.Prompts["codex"][0].Content = strings.Repeat("字", desktopReplyLimit)
+	frame, ok = desktopReplyFrame(desktopReply{ID: "cannot-fit", State: &state})
+	reply = desktopReply{}
+	if ok || len(frame) > desktopReplyLimit || json.Unmarshal(frame, &reply) != nil ||
+		reply.State != nil || reply.ID != "cannot-fit" || reply.Error == "" {
+		t.Fatal("oversized prompt library was reported as a successful state")
+	}
+}
+
+func TestDesktopPublishesBackgroundWorkDirectoryChanges(t *testing.T) {
+	gw := httptest.NewServer((&fakeGW{models: 200}).handler())
+	defer gw.Close()
+	app, home := testDesktopApp(t, gw)
+	first, second := t.TempDir(), t.TempDir()
+	if _, _, err := setWorkDir(first); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	p := desktopPublisher{app: app, output: &output, ctx: context.Background()}
+	p.emitState("initial", "", false)
+	checkUpdate := func(active string, recent []string) {
+		t.Helper()
+		output.Reset()
+		if err := saveWorkDirStore(filepath.Join(home, ".jieshangai", "workspace-dirs.json"), workDirStore{
+			WorkDir: active, RecentDirs: recent,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Expire the in-memory copy so a publisher poll schedules a real
+		// background refresh from disk.
+		workDirMu.Lock()
+		old := *workDirCache.Load()
+		old.expires = time.Time{}
+		workDirCache.Store(&old)
+		workDirMu.Unlock()
+		p.emitState("", "", true)
+		workDirMu.Lock()
+		workDirMu.Unlock()
+		p.emitState("", "", true)
+		var reply desktopReply
+		if err := json.Unmarshal(output.Bytes(), &reply); err != nil || reply.State == nil ||
+			reply.State.WorkDir != active || !reflect.DeepEqual(reply.State.RecentDirs, recent) {
+			t.Fatalf("background directory update did not reach IPC: %v", err)
+		}
+	}
+	checkUpdate(first, []string{first, second})  // recent dirs only
+	checkUpdate(second, []string{first, second}) // active directory only
 }
 
 func TestDesktopPublisherKeepsCaptureAndWireOrder(t *testing.T) {

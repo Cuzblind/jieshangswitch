@@ -194,7 +194,7 @@ func gatewayRetryable(err *gatewayError) bool {
 		return true
 	}
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+		isConnResetErr(err) || errors.Is(err, syscall.EPIPE)
 }
 
 func gatewayRetryDelay(attempt int, header string, now time.Time) time.Duration {

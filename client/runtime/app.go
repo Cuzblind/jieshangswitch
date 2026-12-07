@@ -160,7 +160,8 @@ type App struct {
 	connectionEpoch  uint64
 	usageRequest     uint64
 	catalogRequests  map[string]uint64
-	catalogObserved  map[string]uint64
+	catalogObserved  map[string]desktopCatalogResult
+	catalogSecrets   map[string]string
 	catalogEpoch     map[string]uint64
 	statusRequest    uint64
 	skillCatalogReq  uint64
@@ -168,7 +169,7 @@ type App struct {
 	workspace        *WorkspaceInfo
 	today            *TodayUsageSummary
 	usage            *UsageSnapshot
-	catalogs         map[string]*DesktopCatalogPayload
+	catalogs         map[string]desktopCatalogResult
 	skillCatalog     *RemoteSkillsCatalog
 	last             struct{ check, reason string }
 	retries          map[string]int
@@ -189,7 +190,8 @@ func newApp(env Env) *App {
 	return &App{
 		appVersion: version, view: View{Screen: "home"}, secret: randHex(16), origin: env.Origin, env: env,
 		desktopChecks: make(map[string]desktopConnectionCheck), seenTickets: make(map[string]bool), retries: make(map[string]int),
-		catalogObserved: make(map[string]uint64), catalogEpoch: make(map[string]uint64),
+		catalogs: make(map[string]desktopCatalogResult), catalogObserved: make(map[string]desktopCatalogResult),
+		catalogSecrets: make(map[string]string), catalogEpoch: make(map[string]uint64),
 	}
 }
 

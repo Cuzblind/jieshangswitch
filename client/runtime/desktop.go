@@ -111,6 +111,7 @@ func DesktopEnv() (Env, error) {
 	tools.origin = origin
 	e.FindCLI, e.FindCLIContext = tools.cliReady, tools.cliReadyContext
 	e.InspectToolsContext, e.InvalidateTools = tools.inspectContext, tools.invalidateProbes
+	e.inspectGUIContext = tools.refreshGUI
 	e.InstallDesktop = tools.install
 	e.InstallCLI = func(agent string) error { return tools.installCLI(context.Background(), agent, false, func(string) {}) }
 	e.ToolSnapshot, e.InspectTools, e.CheckToolUpdates = tools.snapshot, tools.inspect, tools.checkUpdates
@@ -123,9 +124,10 @@ func DesktopEnv() (Env, error) {
 			return false, err
 		}
 		used, err := engineRestore(confirm)
-		if err == nil {
-			err = removePersistentToolPath()
+		if err != nil {
+			return used, err
 		}
+		err = removePersistentToolPath()
 		if err := restoreDesktopGUI(); err != nil {
 			return false, err
 		}
@@ -165,10 +167,18 @@ func (a *App) restoreAll() error {
 	if _, err := a.restoreConnections(); err != nil {
 		return err
 	}
-	if err := clearMCP(); err != nil {
-		return err
+	return clearDesktopAddons()
+}
+
+func clearDesktopAddons() error {
+	mcpErr, skillErr := clearMCP(), clearSkills()
+	if mcpErr != nil {
+		mcpErr = fmt.Errorf("没能移除接上AI添加的 MCP 服务：%w", mcpErr)
 	}
-	return clearSkills()
+	if skillErr != nil {
+		skillErr = fmt.Errorf("没能停用接上AI添加的 Skills：%w", skillErr)
+	}
+	return errors.Join(mcpErr, skillErr)
 }
 
 func NewDesktop(env Env, appVersion string) *App {
@@ -183,8 +193,8 @@ func NewDesktop(env Env, appVersion string) *App {
 	return a
 }
 
-// desktopProgress captures only in-memory fields that may change without a
-// direct action reply. Polling it does not read files or build a full state.
+// desktopProgress captures the fields that may change without a direct action
+// reply. The work-directory snapshot schedules a refresh when its cache expires.
 type desktopProgress struct {
 	view                                         View
 	statuses                                     []AgentStatus
@@ -200,6 +210,8 @@ type desktopProgress struct {
 	tasks                                        []InstallTask
 	updates                                      UpdateCheckState
 	email                                        string
+	workDir                                      string
+	recentDirs                                   []string
 }
 
 func (a *App) desktopProgress() desktopProgress {
@@ -207,7 +219,7 @@ func (a *App) desktopProgress() desktopProgress {
 	p := desktopProgress{
 		view: a.view, statuses: append([]AgentStatus(nil), a.statuses...), balance: a.balance,
 		accountLabel: a.accountLabel, workspace: a.workspace, today: a.today, usage: a.usage,
-		catalogs:     [2]*DesktopCatalogPayload{a.catalogs["claude"], a.catalogs["codex"]},
+		catalogs:     [2]*DesktopCatalogPayload{a.publishedCatalogLocked("claude"), a.publishedCatalogLocked("codex")},
 		skillCatalog: a.skillCatalog, walletEpoch: a.walletEpoch, connectionEpoch: a.connectionEpoch,
 		healthRevision: a.gatewayHealthRevision,
 	}
@@ -216,6 +228,7 @@ func (a *App) desktopProgress() desktopProgress {
 		p.tools = a.env.ToolSnapshot()
 	}
 	p.tasks, p.updates, p.email = a.installTaskSnapshot(), a.updateSnapshot(), supportEmail()
+	p.workDir, p.recentDirs = workDirSnapshot()
 	return p
 }
 
@@ -233,10 +246,9 @@ func (a *App) desktopState(p desktopProgress) DesktopState {
 			}
 		}
 	}
-	workDir, recentDirs := workDirSnapshot()
 	return DesktopState{
 		View: p.view, Statuses: p.statuses, Balance: p.balance,
-		AccountLabel: p.accountLabel, Workspace: p.workspace, WorkDir: workDir, RecentDirs: recentDirs, Today: p.today,
+		AccountLabel: p.accountLabel, Workspace: p.workspace, WorkDir: p.workDir, RecentDirs: p.recentDirs, Today: p.today,
 		Usage: p.usage, WalletEpoch: p.walletEpoch, ConnectionEpoch: p.connectionEpoch, Catalogs: catalogs,
 		Version: a.appVersion, OS: a.env.OSLabel, Authorized: a.hasClientAuth(), Support: hasSupport(),
 		QQ: supportQQ(), Email: p.email, Report: a.supportReport(), Tools: p.tools, InstallTasks: p.tasks,
@@ -251,17 +263,6 @@ func (a *App) desktopOpusConfirmation(tier, scope string) string {
 		return a.view.Note
 	}
 	return ""
-}
-
-func (a *App) saveDesktopOpusApproval(secret, tier, model string) error {
-	a.connectionMu.Lock()
-	defer a.connectionMu.Unlock()
-	if current, ok := a.env.Configured("claude", a.origin); !ok || current != secret {
-		return errors.New("接入账号已变更，请重新确认桌面模型")
-	}
-	prefs := loadConnectionModelPrefs("claude", a.origin, secret)
-	prefs.approveDesktopOpus(tier, model)
-	return saveModelPrefs(prefs)
 }
 
 func (a *App) refreshDesktopBalance() error {
@@ -365,7 +366,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 				return errors.New("暂时无法核对 GLM 的线路兼容性，请刷新后重试")
 			}
 			a.mu.Lock()
-			cat := a.catalogs["codex"]
+			cat := a.publishedCatalogLocked("codex")
 			a.mu.Unlock()
 			if cat == nil || cat.NeedsReplacement {
 				return errors.New("当前线路的 GLM 暂不支持 Codex，请在可用模型中选择替代模型")
@@ -613,18 +614,36 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		if r.Agent == "claude" {
 			err := a.loadDesktopCatalog(r.Agent, secret, true)
+			a.connectionMu.Lock()
+			defer a.connectionMu.Unlock()
+			if a.configuredDesktopSecret(r.Agent) != secret {
+				return errors.New("接入账号已变更，请重新确认桌面模型")
+			}
 			// Opening an existing, synchronized setup still works offline.
 			prefs := loadConnectionModelPrefs(r.Agent, a.origin, secret)
 			if err != nil && !(errors.Is(err, errNetwork) && !prefs.ClaudeGUIPending && !prefs.ClaudeTierUnconfirmed) {
 				return fmt.Errorf("桌面模型同步失败：%w", err)
 			}
 			a.mu.Lock()
-			catalog := a.catalogs["claude"]
+			catalog := a.publishedCatalogLocked("claude")
+			currentTier := a.desktopTierLocked(r.Agent)
 			a.mu.Unlock()
 			if err != nil {
+				entry := readCatalogCache(a.origin, r.Agent, secret)
+				confirmedTier := entry.Tier
+				if confirmedTier == "" && currentTier != "" {
+					confirmedTier = currentTier
+				} else if confirmedTier == "" && prefs.scopeChanged {
+					// Older profiles recorded the tier with the synchronized menu.
+					confirmedTier = prefs.ClaudeSyncedTier
+				}
 				cached := offlineClaudeDesktopModel(a.origin, secret)
-				if cached == "" || prefs.ClaudeSyncedTier == "" || readCatalogCache(a.origin, r.Agent, secret).Withdrawn {
+				if cached == "" || confirmedTier == "" || prefs.ClaudeSyncedTier != confirmedTier || entry.Withdrawn {
 					return errors.New("无法确认桌面模型，请联网刷新后再打开")
+				}
+				if entry.Catalog != nil && entry.Tier == confirmedTier {
+					catalog = entry.Catalog
+					a.decorateCatalog(r.Agent, secret, catalog)
 				}
 				if catalog != nil {
 					gui := claudeDesktopCatalog(catalog, prefs.ClaudeDesktopByTier[catalog.Tier])
@@ -634,6 +653,8 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 				} else if strings.Contains(strings.ToLower(cached), "opus") && !prefs.desktopOpusApproved(prefs.ClaudeSyncedTier, cached) {
 					return errors.New("无法确认桌面模型价格，请联网刷新后再打开")
 				}
+			} else if catalog == nil {
+				return errors.New("当前线路的桌面清单待同步，请联网刷新后再打开")
 			}
 			if catalog != nil {
 				model := catalog.DesktopModel
@@ -654,7 +675,8 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 						a.setView(View{Screen: "confirm", Agent: "claude", Line: "桌面版将使用 " + model + price, Note: model, Data: map[string]string{"tier": catalog.Tier, "scope": prefs.ClaudeScope}, Button: "使用此模型打开", Action: "launch-gui", Second: "取消", Second2: "home"})
 						return nil
 					}
-					if err := a.saveDesktopOpusApproval(secret, catalog.Tier, model); err != nil {
+					prefs.approveDesktopOpus(catalog.Tier, model)
+					if err := saveModelPrefs(prefs); err != nil {
 						return err
 					}
 				}
@@ -717,7 +739,11 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			if cs != connOK || meta == nil || tm.tier == "" {
 				return errors.New("仍未确认当前线路，请稍后重新检查。")
 			}
-			notice = "已确认当前线路为「" + a.applyDesktopTier(r.Agent, tm) + "」。"
+			label, err := a.applyDesktopTier(r.Agent, secret, tm)
+			if err != nil {
+				return err
+			}
+			notice = "已确认当前线路为「" + label + "」。"
 		}
 		status := "done"
 		// The tier controls report partial success promptly. The separate sync
@@ -825,15 +851,12 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		prefErr := saveModelPrefs(prefs)
 		a.mu.Lock()
-		if a.catalogs == nil {
-			a.catalogs = make(map[string]*DesktopCatalogPayload)
-		}
 		// A catalog page opened during this switch may still have an older
 		// response in flight. It must not replace the confirmed selection.
 		if a.catalogRequests != nil {
 			a.catalogRequests[r.Agent]++
 		}
-		a.catalogs[r.Agent] = snapshot
+		a.publishCatalogLocked(read, snapshot)
 		a.mu.Unlock()
 		if prefErr != nil {
 			return errors.New("本地配置已写入，但偏好未保存，请重试。")
@@ -896,12 +919,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if _, err := a.restoreConnections(); err != nil {
 			return errors.New("没能完整恢复，请联系客服")
 		}
-		if err := clearMCP(); err != nil {
-			return errors.New("接入设置已恢复，但没能移除接上AI添加的 MCP 服务：" + err.Error())
-		}
-		if err := clearSkills(); err != nil {
-			return errors.New("接入设置已恢复，但没能停用接上AI添加的 Skills：" + err.Error())
-		}
+		cleanupErr := clearDesktopAddons()
 		for _, agent := range []string{"claude", "codex"} {
 			if list, err := ListMCP(agent); err == nil {
 				cacheMCP(agent, list)
@@ -920,12 +938,16 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		a.workspace = nil
 		a.today = nil
 		a.usage = nil
-		a.catalogs = nil
+		clear(a.catalogs)
 		a.skillCatalog = nil
 		a.desktopChecks = make(map[string]desktopConnectionCheck)
 		a.mu.Unlock()
-		a.setView(View{Screen: "home", Notice: "两个助手的接上AI设置已经恢复。"})
+		a.setView(View{Screen: "home"})
 		a.desktopRefresh()
+		if cleanupErr != nil {
+			return fmt.Errorf("接入设置已恢复，但清理未完成：%w", cleanupErr)
+		}
+		a.setView(View{Screen: "home", Notice: "两个助手的接上AI设置已经恢复。"})
 	default:
 		return errors.New("这个操作不可用")
 	}
@@ -1057,12 +1079,12 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 		d := json.NewDecoder(bytes.NewReader(line))
 		d.DisallowUnknownFields()
 		if err := d.Decode(&r); err != nil {
-			publisher.writeReply(desktopReply{Error: "请求格式无效"})
+			publisher.writeReply(desktopReply{ID: desktopRequestID(line), Error: "请求格式无效"})
 			continue
 		}
 		var extra any
 		if err := d.Decode(&extra); err != io.EOF || len(r.ID) == 0 || len(r.ID) > 64 {
-			publisher.writeReply(desktopReply{Error: "请求格式无效"})
+			publisher.writeReply(desktopReply{ID: desktopRequestID(line), Error: "请求格式无效"})
 			continue
 		}
 		if r.Action == "state" {
