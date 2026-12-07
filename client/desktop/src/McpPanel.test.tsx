@@ -1,8 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { McpPanel } from "./components/McpPanel";
-import type { McpServer } from "./lib/desktop";
+import type { McpInput, McpServer } from "./lib/desktop";
 
 const servers: McpServer[] = [
   { id: "m-1", name: "filesystem", type: "stdio", command: "npx", args: ["-y", "fs"], env: { TOKEN: "" }, enabled: true },
@@ -68,5 +68,209 @@ describe("McpPanel", () => {
     expect(run).toHaveBeenCalledWith("mcp-save", {
       mcp: { id: "", name: "fetch", type: "stdio", command: "uvx", args: ["mcp-server-fetch"], env: {} },
     });
+  });
+
+  it("reviews mixed JSON and saves only selected valid rows in sequence, with retry after partial success", async () => {
+    const user = userEvent.setup();
+    let finishFirst!: (success: boolean) => void;
+    const firstSave = new Promise<boolean>((resolve) => { finishFirst = resolve; });
+    const run = vi.fn()
+      .mockReturnValueOnce(firstSave)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    const args = ["  --flag  ", "", "line one\nline two", "文件"];
+
+    render(<McpPanel agent="claude" servers={servers} busy={false} run={run} />);
+    await user.click(screen.getByRole("button", { name: "从 JSON 导入" }));
+    await user.click(screen.getByLabelText("粘贴标准 MCP JSON"));
+    await user.paste(JSON.stringify({
+      mcpServers: {
+        local: { command: "node", args, env: { CONFIG: " first\nsecond " }, enabled: true },
+        events: { type: "sse", serverUrl: "https://mcp.example.com/sse", headers: { Authorization: "Bearer test" } },
+        broken: { command: "node", args: [{ nested: true }] },
+        filesystem: { command: "node" },
+        skipped: { command: "uvx" },
+      },
+    }));
+    await user.click(screen.getByRole("button", { name: "预览导入" }));
+
+    const preview = within(screen.getByRole("group", { name: "导入预览" }));
+    expect(preview.getByText("已忽略字段 enabled。")).toBeInTheDocument();
+    expect(preview.getByText(/args 的第 1 项必须是有效字符串/)).toBeInTheDocument();
+    expect(preview.getByText("已有同名服务。")).toBeInTheDocument();
+    expect(preview.getByRole("checkbox", { name: "选择导入 · broken" })).toBeDisabled();
+    expect(preview.getByRole("checkbox", { name: "选择导入 · filesystem" })).toBeDisabled();
+    expect(run).not.toHaveBeenCalled();
+    await user.click(preview.getByRole("checkbox", { name: "选择导入 · skipped" }));
+    await user.click(preview.getByRole("button", { name: "导入所选（2）" }));
+
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith("mcp-save", {
+      mcp: { id: "", name: "local", type: "stdio", command: "node", args, env: { CONFIG: " first\nsecond " } },
+    });
+    expect(preview.getByRole("button", { name: "导入所选（2）" })).toBeDisabled();
+    await act(async () => finishFirst(true));
+    const remote: McpInput = {
+      id: "", name: "events", type: "sse", url: "https://mcp.example.com/sse", headers: { Authorization: "Bearer test" },
+    };
+    expect(run).toHaveBeenNthCalledWith(2, "mcp-save", { mcp: remote });
+    expect(preview.getByRole("status")).toHaveTextContent("导入成功 1 项，失败 1 项。");
+    expect(preview.getByRole("checkbox", { name: "选择导入 · local" })).toBeDisabled();
+
+    await user.click(preview.getByRole("button", { name: "导入所选（1）" }));
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(run).toHaveBeenNthCalledWith(3, "mcp-save", { mcp: remote });
+    expect(preview.getByRole("status")).toHaveTextContent("导入成功 2 项，失败 0 项。");
+  });
+
+  it("combines case-insensitive name, command and URL search with transport and status filters", async () => {
+    const user = userEvent.setup();
+    render(
+      <McpPanel
+        agent="claude"
+        servers={[
+          ...servers,
+          { id: "events", name: "events", type: "sse", url: "https://stream.example/sse", enabled: false, conflict: true },
+        ]}
+        busy={false}
+        run={vi.fn()}
+      />,
+    );
+
+    const search = screen.getByRole("searchbox", { name: "搜索 MCP 服务" });
+    await user.type(search, "NPX");
+    expect(screen.getByText("filesystem")).toBeInTheDocument();
+    expect(screen.queryByText("mine")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "远程 HTTP/SSE" }));
+    expect(screen.getByText("没有符合搜索条件的服务")).toBeInTheDocument();
+    await user.clear(search);
+    expect(screen.getByText("mine")).toBeInTheDocument();
+    expect(screen.getByText("events")).toBeInTheDocument();
+    expect(screen.queryByText("filesystem")).not.toBeInTheDocument();
+    await user.type(search, "STREAM.EXAMPLE");
+    expect(screen.getByText("events")).toBeInTheDocument();
+    expect(screen.queryByText("mine")).not.toBeInTheDocument();
+    await user.clear(search);
+    await user.click(screen.getByRole("button", { name: "冲突" }));
+    expect(screen.getByText("events")).toBeInTheDocument();
+    expect(screen.queryByText("mine")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "已启用" }));
+    expect(screen.getByText("mine")).toBeInTheDocument();
+    expect(screen.queryByText("events")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "本地 stdio" }));
+    expect(screen.getByText("filesystem")).toBeInTheDocument();
+    expect(screen.queryByText("mine")).not.toBeInTheDocument();
+    await user.type(search, "filesystem");
+    expect(screen.getByText("filesystem")).toBeInTheDocument();
+  });
+
+  it("prefills a preset and waits for Save before creating the draft", async () => {
+    const user = userEvent.setup();
+    const run = vi.fn().mockResolvedValue(true);
+    render(<McpPanel agent="codex" servers={[]} busy={false} run={run} />);
+
+    const presets = screen.getByRole("button", { name: "精选模板" });
+    expect(presets).toHaveAttribute("aria-expanded", "false");
+    await user.click(presets);
+    expect(presets).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("模板使用受限模式。请使用仅能读取所需表的数据库账号。")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^PostgreSQL/ }));
+    expect(screen.getByLabelText("名称")).toHaveValue("postgres");
+    expect(screen.getByLabelText("命令")).toHaveValue("uvx");
+    expect(screen.getByLabelText("参数（每行一个）")).toHaveValue("postgres-mcp\n--access-mode=restricted");
+    const env = screen.getByLabelText("环境变量（每行一个 名称=值）");
+    expect(env).toHaveValue("DATABASE_URI=");
+    expect(run).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith("mcp-save", {
+      mcp: {
+        id: "", name: "postgres", type: "stdio", command: "uvx",
+        args: ["postgres-mcp", "--access-mode=restricted"], env: { DATABASE_URI: "" },
+      },
+    });
+  });
+
+  it("clones a stdio server into a fresh draft with exact arguments and blank environment values", async () => {
+    const user = userEvent.setup();
+    const run = vi.fn().mockResolvedValue(true);
+    const args = ["  spaced  ", "", "first\nsecond"];
+    const source = { ...servers[0], args, env: { TOKEN: "original-token" }, cwd: "/tmp/project" };
+    render(<McpPanel agent="claude" servers={[source]} busy={false} run={run} />);
+
+    await user.click(screen.getByRole("button", { name: "复制一份 · filesystem" }));
+    expect(screen.getByLabelText("名称")).toHaveValue("filesystem-copy");
+    expect(screen.getByLabelText("参数（JSON 数组）")).toHaveValue(JSON.stringify(args, null, 2));
+    expect(screen.getByLabelText("环境变量（每行一个 名称=值）")).toHaveValue("TOKEN=");
+    expect(run).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith("mcp-save", {
+      mcp: {
+        id: "", name: "filesystem-copy", type: "stdio", command: "npx",
+        args, env: { TOKEN: "" }, cwd: "/tmp/project",
+      },
+    });
+  });
+
+  it("copies redacted snippets in both formats for all configured servers", async () => {
+    const user = userEvent.setup();
+    const run = vi.fn();
+    const fixtures: McpServer[] = [
+      { ...servers[0], env: { TOKEN: "private-env-value" } },
+      {
+        id: "remote", name: "remote", type: "http", url: "https://mcp.example.com/mcp",
+        headers: { Authorization: "private-header-value" }, enabled: false,
+      },
+      { id: "ext:opaque", name: "opaque", type: "http", enabled: true, external: true },
+    ];
+    render(<McpPanel agent="codex" servers={fixtures} busy={false} run={run} />);
+    await user.click(screen.getByRole("button", { name: "本地 stdio" }));
+    await user.click(screen.getByRole("button", { name: "复制 Claude JSON" }));
+
+    const json = await navigator.clipboard.readText();
+    expect(JSON.parse(json)).toEqual({
+      mcpServers: {
+        filesystem: { type: "stdio", command: "npx", args: ["-y", "fs"], env: { TOKEN: "<REDACTED_ENV_TOKEN>" } },
+        remote: {
+          type: "http", url: "https://mcp.example.com/mcp",
+          headers: { Authorization: "<REDACTED_HEADER_AUTHORIZATION>" },
+        },
+      },
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("已复制脱敏 Claude JSON");
+
+    await user.click(screen.getByRole("button", { name: "复制 Codex TOML" }));
+    const toml = await navigator.clipboard.readText();
+    expect(toml).toContain('[mcp_servers.filesystem]\ncommand = "npx"\nargs = ["-y", "fs"]');
+    expect(toml).toContain('[mcp_servers.filesystem.env]\nTOKEN = "<REDACTED_ENV_TOKEN>"');
+    expect(toml).toContain('[mcp_servers.remote]\nurl = "https://mcp.example.com/mcp"');
+    expect(toml).toContain('[mcp_servers.remote.http_headers]\nAuthorization = "<REDACTED_HEADER_AUTHORIZATION>"');
+    expect(toml).not.toMatch(/private-env-value|private-header-value|opaque/);
+    expect(screen.getByRole("status")).toHaveTextContent("已复制脱敏 Codex TOML");
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("offers a redacted snippet for manual copying when the clipboard is unavailable", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("permission denied"));
+    try {
+      render(
+        <McpPanel
+          agent="claude"
+          servers={[{ ...servers[0], env: { TOKEN: "private-env-value" } }]}
+          busy={false}
+          run={vi.fn()}
+        />,
+      );
+      await user.click(screen.getByRole("button", { name: "复制 Claude JSON" }));
+      expect(screen.getByRole("status")).toHaveTextContent("无法访问剪贴板");
+      const snippet = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "脱敏配置片段" });
+      expect(snippet).toHaveAttribute("readonly");
+      expect(snippet.value).toContain("<REDACTED_ENV_TOKEN>");
+      expect(snippet.value).not.toContain("private-env-value");
+    } finally {
+      writeText.mockRestore();
+    }
   });
 });

@@ -1,8 +1,9 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ChevronDown, Coins, Hash, RefreshCw } from "lucide-react";
+import { Fragment, memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Activity, ArrowDown, ArrowDownUp, ArrowUp, ChevronDown, Coins, Download, Hash, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import {
   Table,
   TableBody,
@@ -20,7 +21,12 @@ import { fontWeights } from "@/lib/font-weight";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
-import type { UsageHeatmapDay, UsageRange, UsageSnapshot } from "@/lib/desktop";
+import type { UsageHeatmapDay, UsageLogRow, UsageRange, UsageSnapshot } from "@/lib/desktop";
+import {
+  analyzeUsage, DEFAULT_USAGE_LOG_SORT, selectUsageLogs, usageModelId,
+  type UsageAnalytics, type UsageLogSort, type UsageLogSortKey,
+} from "@/lib/usage-analytics";
+import { exportUsage, type UsageExportFormat } from "@/lib/usage-export";
 
 const RANGES: { value: UsageRange; label: string }[] = [
   { value: "24h", label: "24小时" },
@@ -43,10 +49,10 @@ function formatLogTime(unixSeconds: number): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function formatLatency(ms: number): string {
-  if (!ms || ms <= 0) return "-";
+function formatLatency(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms) || ms <= 0) return "—";
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${ms}ms`;
+  return `${Math.round(ms)}ms`;
 }
 
 function localDateKey(d: Date): string {
@@ -303,33 +309,9 @@ export function UsagePage({
   onRefresh: () => void;
   onGoHome: () => void;
 }) {
-  const [modelFilter, setModelFilter] = useState("all");
-  const [expandedLogId, setExpandedLogId] = useState<number | null>(null);
   const rangeLabel = RANGES.find((r) => r.value === range)?.label ?? "24小时";
-  const matched = !!usage && usage.range === range;
-  const logs = useMemo(() => (matched ? (usage?.logs ?? []) : []), [matched, usage?.logs]);
-
-  const modelBreakdown = useMemo(() => {
-    const map = new Map<string, { model: string; cost: number; requests: number; tokens: number }>();
-    for (const row of logs) {
-      const key = row.model || "未知模型";
-      const cur = map.get(key) ?? { model: key, cost: 0, requests: 0, tokens: 0 };
-      const parsed = Number.parseFloat(row.costCny);
-      if (Number.isFinite(parsed)) cur.cost += parsed;
-      cur.requests += 1;
-      cur.tokens += row.promptTokens + row.completionTokens;
-      if (row.billing?.usage_semantic === "anthropic") cur.tokens += row.billing.cache_tokens + row.billing.cache_write_tokens;
-      map.set(key, cur);
-    }
-    return Array.from(map.values()).sort((a, b) => b.cost - a.cost || b.requests - a.requests);
-  }, [logs]);
-
-  const activeModelFilter = modelFilter !== "all" && modelBreakdown.some((m) => m.model === modelFilter) ? modelFilter : "all";
-  const filteredLogs = useMemo(
-    () => (activeModelFilter === "all" ? logs : logs.filter((r) => (r.model || "未知模型") === activeModelFilter)),
-    [logs, activeModelFilter],
-  );
-  const maxModelCost = modelBreakdown[0]?.cost || 0;
+  const currentUsage = usage?.range === range ? usage : undefined;
+  const matched = !!currentUsage;
 
   if (!anyConnected) {
     return (
@@ -349,11 +331,11 @@ export function UsagePage({
     );
   }
 
-  const totalRequests = matched ? (usage?.requests ?? 0) : 0;
-  const totalTokens = matched ? (usage?.tokens ?? 0) : 0;
-  const promptTokens = matched ? (usage?.promptTokens ?? 0) : 0;
-  const completionTokens = matched ? (usage?.completionTokens ?? 0) : 0;
-  const costCny = matched ? (usage?.costCny ?? "0.00") : "—";
+  const totalRequests = currentUsage?.requests ?? 0;
+  const totalTokens = currentUsage?.tokens ?? 0;
+  const promptTokens = currentUsage?.promptTokens ?? 0;
+  const completionTokens = currentUsage?.completionTokens ?? 0;
+  const costCny = currentUsage?.costCny ?? "—";
 
   return (
     <div className="flex flex-col gap-5">
@@ -441,203 +423,365 @@ export function UsagePage({
 
       <ActivityHeatmap days={usage?.heatmap} />
 
-      {modelBreakdown.length > 1 && (
+      {currentUsage ? (
+        <UsageSample key={range} usage={currentUsage} />
+      ) : (
         <Elevated offset={2} shadowLevel={1} className="rounded-xl">
-          <Card className="flex flex-col gap-2.5 rounded-xl p-4" aria-label="按模型花费分布" role="region">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-                  近期模型花费分布
-                </span>
-                <span className={cn(typeClass("micro"), "text-muted-foreground")}>
-                  {totalRequests > logs.length
-                    ? `仅统计下方最近 ${logs.length} 条记录（周期共 ${totalRequests.toLocaleString("zh-CN")} 条）`
-                    : `基于下方最近 ${logs.length} 条记录统计`}
-                </span>
-              </div>
-              <span className={cn(typeClass("micro"), "text-muted-foreground")}>
-                点击模型可筛选下方日志
-              </span>
-            </div>
-            <div className="flex flex-col gap-2">
-              {modelBreakdown.slice(0, 5).map((item) => {
-                const ratio = maxModelCost > 0 ? Math.max(6, Math.round((item.cost / maxModelCost) * 100)) : 100;
-                const selected = activeModelFilter === item.model;
-                return (
-                  <button
-                    key={item.model}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => setModelFilter(selected ? "all" : item.model)}
-                    className={cn(
-                      "flex flex-col gap-1 rounded-lg px-2.5 py-1.5 text-left transition-colors",
-                      selected ? "bg-surface-2 ring-1 ring-border" : "hover:bg-hover",
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className={cn(typeClass("caption"), "truncate font-mono text-foreground")}>
-                        {item.model}
-                      </span>
-                      <span className={cn(typeClass("micro"), "shrink-0 tabular-nums text-muted-foreground")}>
-                        ¥{item.cost.toFixed(2)} · {item.requests} 次 · {formatCompactTokens(item.tokens)}
-                      </span>
-                    </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
-                      <div
-                        className={cn("h-full rounded-full", selected ? "bg-fluid-accent" : "bg-primary/70")}
-                        style={{ width: `${ratio}%` }}
-                      />
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+          <Card className="flex flex-col gap-2 rounded-xl p-4" role="region" aria-label="最近请求日志">
+            <h2 className={cn(typeClass("caption"), "m-0 font-semibold text-foreground")}>最近请求日志</h2>
+            <p className={cn(typeClass("body"), "m-0 text-muted-foreground")} role="status">
+              {loading ? "正在读取请求日志……" : "当前周期的日志数据不可用，请刷新重试。"}
+            </p>
           </Card>
         </Elevated>
       )}
+    </div>
+  );
+}
 
-      {/* Recent Request Logs Table */}
+const numberFormat = new Intl.NumberFormat("zh-CN");
+const percentFormat = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 });
+const componentCostFormat = new Intl.NumberFormat("zh-CN", {
+  minimumFractionDigits: 4, maximumFractionDigits: 8, useGrouping: false,
+});
+
+function modelLabel(id: string) {
+  return id || "未知模型";
+}
+
+function SampleInsights({
+  analytics,
+  coverageLabel,
+  modelFilter,
+  onModelChange,
+}: {
+  analytics: UsageAnalytics;
+  coverageLabel: string;
+  modelFilter: string | null;
+  onModelChange: (model: string | null) => void;
+}) {
+  const { cache, latency, modelBreakdown, sampleCostCny, coverage } = analytics;
+  return (
+    <Elevated offset={2} shadowLevel={1} className="rounded-xl">
+      <Card className="flex flex-col gap-4 rounded-xl p-4" role="region" aria-label="模型成本分布与性能洞察">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className={cn(typeClass("subtitle"), "m-0 font-semibold text-foreground")}>模型成本分布与性能洞察</h2>
+          <Badge variant="solid" color="gray" size="compact">{coverageLabel}</Badge>
+        </div>
+        {coverage.recentRows === 0 ? (
+          <p className={cn(typeClass("body"), "m-0 text-muted-foreground")}>暂无可分析的请求样本。</p>
+        ) : (
+          <>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="flex min-w-0 flex-col gap-1.5 rounded-lg bg-surface-2 p-3">
+                <h3 className={cn(typeClass("caption"), "m-0 font-semibold text-foreground")}>输入 Token 缓存读取率</h3>
+                <span className={cn(typeClass("subtitle"), "tabular-nums text-foreground")}>
+                  {cache.readRatio !== null ? percentFormat.format(cache.readRatio) : "—"}
+                </span>
+                <span className={cn(typeClass("micro"), "text-muted-foreground")}>
+                  {cache.readRatio !== null
+                    ? `覆盖 ${cache.coveredRows} / ${coverage.recentRows} 条 · ${numberFormat.format(cache.readTokens)} / ${numberFormat.format(cache.eligibleInputTokens)} 输入 Token`
+                    : `覆盖 0 / ${coverage.recentRows} 条 · 缺少可计算的缓存用量`}
+                </span>
+              </div>
+              <div className="flex min-w-0 flex-col gap-1.5 rounded-lg bg-surface-2 p-3">
+                <h3 className={cn(typeClass("caption"), "m-0 font-semibold text-foreground")}>请求耗时</h3>
+                <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                  <Badge color="accent" size="compact">P50 {formatLatency(latency.p50)}</Badge>
+                  <Badge color="accent" size="compact">P95 {formatLatency(latency.p95)}</Badge>
+                </div>
+                <span className={cn(typeClass("micro"), "text-muted-foreground")}>
+                  {latency.sampleCount > 0
+                    ? `有效耗时 ${latency.sampleCount} / ${coverage.recentRows} 条 · 平均 ${formatLatency(latency.avg)} · 最长 ${formatLatency(latency.max)}`
+                    : `有效耗时 0 / ${coverage.recentRows} 条`}
+                </span>
+              </div>
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-baseline justify-between gap-1.5 px-0.5">
+                <h3 className={cn(typeClass("caption"), "m-0 font-semibold text-foreground")}>模型费用占比</h3>
+                <span className={cn(typeClass("micro"), "tabular-nums text-muted-foreground")}>样本合计 ¥{sampleCostCny}</span>
+              </div>
+              <div className="mt-1.5 flex max-h-64 flex-col gap-1 overflow-y-auto p-0.5">
+                {modelBreakdown.map((item) => {
+                  const selected = modelFilter === item.model;
+                  const share = item.costSharePercent;
+                  return (
+                    <button
+                      key={item.model}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => onModelChange(selected ? null : item.model)}
+                      className={cn(
+                        "flex flex-col gap-1.5 rounded-lg px-2.5 py-2 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
+                        selected ? "bg-surface-2 ring-1 ring-inset ring-border" : "hover:bg-hover",
+                      )}
+                    >
+                      <span className="sr-only">筛选模型</span>
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
+                        <span className={cn(typeClass("caption"), "min-w-0 truncate font-mono text-foreground")}>
+                          {`${modelLabel(item.model)} · ${numberFormat.format(item.requests)} 次`}
+                        </span>
+                        <span className={cn(typeClass("micro"), "tabular-nums text-muted-foreground")}>
+                          ¥{item.costCny} · {share !== null ? percentFormat.format(share / 100) : "—"}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3" aria-hidden="true">
+                        <div
+                          className={cn("h-full rounded-full", selected ? "bg-fluid-accent" : "bg-primary/70")}
+                          style={{ width: `${Math.min(100, Math.max(0, share ?? 0))}%` }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        )}
+      </Card>
+    </Elevated>
+  );
+}
+
+const SORT_COLUMNS: { key: UsageLogSortKey; label: string }[] = [
+  { key: "time", label: "时间" },
+  { key: "model", label: "模型" },
+  { key: "tokens", label: "输入 / 输出" },
+  { key: "latency", label: "耗时" },
+  { key: "cost", label: "费用" },
+];
+
+function RequestDetails({ row, id }: { row: UsageLogRow; id: string }) {
+  const billing = row.billing;
+  const components = [
+    { label: "输入 Token", tokens: row.promptTokens, cost: billing?.display_cny_input },
+    { label: "输出 Token", tokens: row.completionTokens, cost: billing?.display_cny_output },
+    ...(billing ? [
+      { label: "缓存读取", tokens: billing.cache_tokens, cost: billing.display_cny_cache_read },
+      { label: "缓存写入", tokens: billing.cache_write_tokens, cost: billing.display_cny_cache_write },
+    ] : []),
+  ];
+  const hasWriteSplit = !!billing && (billing.cache_creation_tokens_5m > 0 || billing.cache_creation_tokens_1h > 0);
+
+  return (
+    <tr className="border-b border-border/60 bg-surface-2/70">
+      <td colSpan={SORT_COLUMNS.length} className="px-3 py-3">
+        <div id={id} role="group" aria-label={`请求 ${row.id} 的费用明细`} className="flex flex-col gap-2.5">
+          <div className={cn(typeClass("caption"), "flex flex-wrap justify-between gap-2 text-foreground")}>
+            <span>请求 #{row.id}</span>
+            <span className="font-semibold tabular-nums">实扣 ¥{row.costCny}</span>
+          </div>
+          <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {components.map(({ label, tokens, cost }) => (
+              <div key={label} className="rounded-md bg-background px-2.5 py-1.5 ring-1 ring-border/60">
+                <dt className={cn(typeClass("micro"), "text-muted-foreground")}>{label}</dt>
+                <dd className={cn(typeClass("caption"), "m-0 mt-0.5 flex flex-wrap items-baseline gap-x-1 tabular-nums text-foreground")}>
+                  <span>{numberFormat.format(tokens)}</span>
+                  <span className="text-muted-foreground">{cost != null ? `¥${componentCostFormat.format(cost)}` : "—"}</span>
+                </dd>
+              </div>
+            ))}
+          </dl>
+          {billing ? (
+            <div className={cn(typeClass("micro"), "flex flex-col gap-1 text-muted-foreground tabular-nums")}>
+              <div className="flex flex-wrap gap-x-2">
+                <span>缓存写入时长</span>
+                <span>5 分钟 {billing.cache_creation_tokens_5m}</span>
+                <span>1 小时 {billing.cache_creation_tokens_1h}</span>
+              </div>
+              {hasWriteSplit && (
+                <span>费用以缓存写入合计显示。预先缓存长上下文会在首次写入时计费，后续对话可复用。</span>
+              )}
+              {billing.usage_semantic !== "anthropic" && billing.cache_tokens > 0 && (
+                <span>输入 Token 已包含缓存读取量。</span>
+              )}
+              {components.some(({ cost }) => cost == null) && <span>— 表示该项费用未记录。</span>}
+            </div>
+          ) : (
+            <span className={cn(typeClass("micro"), "text-muted-foreground")}>此请求未记录缓存用量及分项费用。</span>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+function UsageSample({ usage }: { usage: UsageSnapshot }) {
+  const analytics = useMemo(() => analyzeUsage(usage), [usage]);
+  const { coverage, modelBreakdown } = analytics;
+  const coverageLabel = `基于最近 ${numberFormat.format(coverage.recentRows)} 条 / 周期共 ${numberFormat.format(coverage.periodRequests)} 条`;
+  const [query, setQuery] = useState("");
+  const [modelFilter, setModelFilter] = useState<string | null>(null);
+  const [cacheHitOnly, setCacheHitOnly] = useState(false);
+  const [nonZeroCostOnly, setNonZeroCostOnly] = useState(false);
+  const [sort, setSort] = useState<UsageLogSort>(DEFAULT_USAGE_LOG_SORT);
+  const [expandedLogId, setExpandedLogId] = useState<number | null>(null);
+  const [exportStatus, setExportStatus] = useState<{
+    format: UsageExportFormat;
+    result: "pending" | "copied" | "downloading" | "failed";
+  } | null>(null);
+  const detailsPrefix = useId();
+  const activeModel = modelBreakdown.some(({ model }) => model === modelFilter) ? modelFilter : null;
+  const filteredLogs = useMemo(() => selectUsageLogs(usage.logs, {
+    query, model: activeModel, cacheHitOnly, nonZeroCostOnly, sort,
+  }), [usage.logs, query, activeModel, cacheHitOnly, nonZeroCostOnly, sort]);
+  const filtersActive = Boolean(query.trim() || activeModel !== null || cacheHitOnly || nonZeroCostOnly);
+  const hasLogs = coverage.recentRows > 0;
+
+  async function handleExport(format: UsageExportFormat) {
+    setExportStatus({ format, result: "pending" });
+    try {
+      setExportStatus({ format, result: await exportUsage(usage, format) });
+    } catch {
+      setExportStatus({ format, result: "failed" });
+    }
+  }
+
+  const exportFormatLabel = exportStatus?.format.toUpperCase();
+  const exportMessage = exportStatus && {
+    pending: `正在导出 ${exportFormatLabel}……`,
+    copied: `已复制 ${exportFormatLabel} 到剪贴板`,
+    downloading: `已开始下载 ${exportFormatLabel}`,
+    failed: `${exportFormatLabel} 导出失败，请重试。`,
+  }[exportStatus.result];
+
+  return (
+    <>
+      <SampleInsights
+        analytics={analytics}
+        coverageLabel={coverageLabel}
+        modelFilter={activeModel}
+        onModelChange={setModelFilter}
+      />
       <Elevated offset={2} shadowLevel={1} className="rounded-xl">
         <Card className="flex flex-col gap-3 rounded-xl p-4" aria-label="最近请求日志" role="region">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-                最近请求日志
-              </span>
-              {activeModelFilter !== "all" && (
-                <button
-                  type="button"
-                  onClick={() => setModelFilter("all")}
-                  className={cn(typeClass("micro"), "rounded-md bg-surface-2 px-2 py-0.5 font-mono text-foreground ring-1 ring-border hover:bg-hover")}
-                >
-                  {activeModelFilter} ×
-                </button>
-              )}
+              <h2 className={cn(typeClass("subtitle"), "m-0 font-semibold text-foreground")}>最近请求日志</h2>
+              <Badge variant="solid" color="gray" size="compact">{coverageLabel}</Badge>
             </div>
-            <Badge variant="solid" color="gray" size="compact">
-              {filteredLogs.length > 0 ? `最新 ${filteredLogs.length} 条` : "暂无记录"}
-            </Badge>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button variant="secondary" size="compact" leadingIcon={Download} disabled={!hasLogs || exportStatus?.result === "pending"} onClick={() => void handleExport("csv")}>
+                导出 CSV
+              </Button>
+              <Button variant="secondary" size="compact" leadingIcon={Download} disabled={exportStatus?.result === "pending"} onClick={() => void handleExport("json")}>
+                导出 JSON
+              </Button>
+            </div>
           </div>
+          <div className="flex flex-wrap items-end gap-2" role="group" aria-label="筛选请求日志">
+            <label className={cn(typeClass("micro"), "flex min-w-40 flex-1 flex-col gap-1 text-muted-foreground")}>
+              搜索请求
+              <Input type="search" size="compact" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="模型 ID 或请求 ID" disabled={!hasLogs} />
+            </label>
+            <label className={cn(typeClass("micro"), "flex min-w-36 max-w-full flex-col gap-1 text-muted-foreground")}>
+              模型筛选
+              <select
+                className={cn(typeClass("caption"), "h-7 min-w-0 max-w-64 rounded-md border border-border bg-background px-2 text-foreground focus-visible:outline-ring disabled:opacity-50")}
+                value={activeModel === null ? "" : `model:${activeModel}`}
+                onChange={(event) => setModelFilter(event.target.value ? event.target.value.slice("model:".length) : null)}
+                disabled={!hasLogs}
+              >
+                <option value="">所有模型</option>
+                {modelBreakdown.map(({ model, requests }) => (
+                  <option key={model} value={`model:${model}`}>{modelLabel(model)}（{numberFormat.format(requests)} 次）</option>
+                ))}
+              </select>
+            </label>
+            <div className={cn(typeClass("caption"), "flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 text-foreground")}>
+              <label className="inline-flex items-center gap-1.5 has-disabled:opacity-50">
+                <input type="checkbox" checked={cacheHitOnly} onChange={(event) => setCacheHitOnly(event.target.checked)} disabled={!hasLogs} className="accent-primary" />
+                仅缓存命中
+              </label>
+              <label className="inline-flex items-center gap-1.5 has-disabled:opacity-50">
+                <input type="checkbox" checked={nonZeroCostOnly} onChange={(event) => setNonZeroCostOnly(event.target.checked)} disabled={!hasLogs} className="accent-primary" />
+                仅非零费用
+              </label>
+            </div>
+          </div>
+          {filtersActive && (
+            <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
+              显示 {filteredLogs.length} 条 · 导出包含最近 {coverage.recentRows} 条
+            </p>
+          )}
+          {exportMessage && (
+            <p className={cn(typeClass("caption"), "m-0", exportStatus.result === "failed" ? "text-destructive" : "text-muted-foreground")} role={exportStatus.result === "failed" ? "alert" : "status"}>
+              {exportMessage}
+            </p>
+          )}
 
           <Table size="compact">
             <TableHeader>
               <TableRow>
-                <TableHead>时间</TableHead>
-                <TableHead>模型</TableHead>
-                <TableHead className="text-right">输入 / 输出</TableHead>
-                <TableHead className="text-right">耗时</TableHead>
-                <TableHead className="text-right">费用</TableHead>
+                {SORT_COLUMNS.map(({ key, label }) => {
+                  const direction = sort.key === key ? sort.direction : undefined;
+                  const Icon = direction === "ascending" ? ArrowUp : direction === "descending" ? ArrowDown : ArrowDownUp;
+                  return (
+                    <TableHead key={key} scope="col" aria-sort={direction} className={cn(key !== "time" && key !== "model" && "text-right")}>
+                      <button
+                        type="button"
+                        title={key === "tokens" ? "按总 Token 排序，包含缓存用量" : undefined}
+                        disabled={!hasLogs}
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded px-0.5 font-medium focus-visible:outline-2 focus-visible:outline-ring enabled:hover:text-[color:var(--action-ink)]"
+                        onClick={() => setSort((previous) => ({
+                          key,
+                          direction: previous.key === key
+                            ? (previous.direction === "ascending" ? "descending" : "ascending")
+                            : (key === "model" ? "ascending" : "descending"),
+                        }))}
+                      >
+                        {label}
+                        <Icon size={12} aria-hidden="true" className={cn(!direction && "text-muted-foreground")} />
+                      </button>
+                    </TableHead>
+                  );
+                })}
               </TableRow>
             </TableHeader>
             <TableBody>
               {filteredLogs.length === 0 ? (
                 <TableEmpty
-                  columns={5}
-                  title="该时间段暂无请求记录"
-                  description="在 Claude Code 或 Codex 中发出对话后，这里会自动展示模型、Token 与费用明细。"
+                  columns={SORT_COLUMNS.length}
+                  title={hasLogs ? "没有符合筛选条件的请求" : "该时间段暂无请求记录"}
+                  description={hasLogs ? "可调整搜索词或筛选条件。" : "发出对话后，这里会展示模型、Token 与费用明细。"}
                 />
               ) : (
                 filteredLogs.map((row, index) => {
-                  const billing = row.billing;
-                  const expanded = !!billing && expandedLogId === row.id;
-                  const triggerText = billing
-                    ? billing.display_cny_cache_write != null
-                      ? `缓存写入 ¥${billing.display_cny_cache_write.toFixed(2)}`
-                      : "费用明细"
-                    : "";
+                  const expanded = expandedLogId === row.id;
+                  const detailsId = `${detailsPrefix}-${row.id}`;
+                  const writeCost = row.billing?.display_cny_cache_write;
                   return (
                     <Fragment key={row.id}>
                       <TableRow index={index}>
-                        <TableCell className="whitespace-nowrap tabular-nums">
-                          {formatLogTime(row.createdAt)}
-                        </TableCell>
-                        <TableCell className="max-w-[240px] truncate font-mono text-foreground">
-                          {row.model || "-"}
+                        <TableCell className="whitespace-nowrap tabular-nums">{formatLogTime(row.createdAt)}</TableCell>
+                        <TableCell className="max-w-[240px] truncate font-mono text-foreground" title={modelLabel(usageModelId(row))}>
+                          {modelLabel(usageModelId(row))}
                         </TableCell>
                         <TableCell className="text-right whitespace-nowrap tabular-nums">
                           {formatCompactTokens(row.promptTokens)} / {formatCompactTokens(row.completionTokens)}
                         </TableCell>
-                        <TableCell className="text-right whitespace-nowrap tabular-nums">
-                          {formatLatency(row.useTimeMs)}
-                        </TableCell>
+                        <TableCell className="text-right whitespace-nowrap tabular-nums">{formatLatency(row.useTimeMs)}</TableCell>
                         <TableCell className="text-right whitespace-nowrap tabular-nums text-foreground">
                           <div className="inline-flex flex-col items-end gap-0.5">
                             <span>¥{row.costCny}</span>
-                            {billing && (
-                              <button
-                                type="button"
-                                aria-expanded={expanded}
-                                onClick={() => setExpandedLogId(expanded ? null : row.id)}
-                                className={cn(
-                                  typeClass("micro"),
-                                  "inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[color:var(--action-ink)] hover:bg-hover",
-                                )}
-                              >
-                                <span>{triggerText}</span>
-                                <ChevronDown
-                                  size={11}
-                                  aria-hidden="true"
-                                  className={cn("transition-transform duration-150", expanded && "rotate-180")}
-                                />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              aria-expanded={expanded}
+                              aria-controls={expanded ? detailsId : undefined}
+                              onClick={() => setExpandedLogId(expanded ? null : row.id)}
+                              className={cn(
+                                typeClass("micro"),
+                                "inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[color:var(--action-ink)] hover:bg-hover focus-visible:outline-2 focus-visible:outline-ring",
+                              )}
+                            >
+                              <span>{writeCost != null ? `缓存写入 ¥${writeCost.toFixed(2)}` : "费用明细"}</span>
+                              <ChevronDown size={11} aria-hidden="true" className={cn("transition-transform duration-150", expanded && "rotate-180")} />
+                            </button>
                           </div>
                         </TableCell>
                       </TableRow>
-                      {expanded && billing && (
-                        <tr className="border-b border-border/60 bg-surface-2/70">
-                          <td colSpan={5} className="px-3 py-2.5">
-                            <div className="flex flex-col gap-2">
-                              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                                <div className="rounded-md bg-background px-2.5 py-1.5 ring-1 ring-border/60">
-                                  <div className={cn(typeClass("micro"), "text-muted-foreground")}>输入 Token</div>
-                                  <div className={cn(typeClass("caption"), "mt-0.5 tabular-nums text-foreground")}>
-                                    {row.promptTokens.toLocaleString("zh-CN")}
-                                    {billing.display_cny_input != null && (
-                                      <span className="ml-1 text-muted-foreground">· ¥{billing.display_cny_input.toFixed(4)}</span>
-                                    )}
-                                  </div>
-                                </div>
-                                <div className="rounded-md bg-background px-2.5 py-1.5 ring-1 ring-border/60">
-                                  <div className={cn(typeClass("micro"), "text-muted-foreground")}>输出 Token</div>
-                                  <div className={cn(typeClass("caption"), "mt-0.5 tabular-nums text-foreground")}>
-                                    {row.completionTokens.toLocaleString("zh-CN")}
-                                    {billing.display_cny_output != null && (
-                                      <span className="ml-1 text-muted-foreground">· ¥{billing.display_cny_output.toFixed(4)}</span>
-                                    )}
-                                  </div>
-                                </div>
-                                <div className="rounded-md bg-background px-2.5 py-1.5 ring-1 ring-border/60">
-                                  <div className={cn(typeClass("micro"), "text-muted-foreground")}>缓存读取</div>
-                                  <div className={cn(typeClass("caption"), "mt-0.5 tabular-nums text-foreground")}>
-                                    {billing.cache_tokens.toLocaleString("zh-CN")}
-                                    {billing.display_cny_cache_read != null && (
-                                      <span className="ml-1 text-muted-foreground">· ¥{billing.display_cny_cache_read.toFixed(4)}</span>
-                                    )}
-                                  </div>
-                                </div>
-                                <div className="rounded-md bg-background px-2.5 py-1.5 ring-1 ring-border/60">
-                                  <div className={cn(typeClass("micro"), "text-muted-foreground")}>缓存写入</div>
-                                  <div className={cn(typeClass("caption"), "mt-0.5 tabular-nums text-foreground")}>
-                                    {billing.cache_write_tokens.toLocaleString("zh-CN")}
-                                    {billing.display_cny_cache_write != null && (
-                                      <span className="ml-1 text-muted-foreground">· ¥{billing.display_cny_cache_write.toFixed(2)}</span>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-                              {(billing.cache_creation_tokens_1h > 0 || billing.cache_creation_tokens_5m > 0) && (
-                                <div className={cn(typeClass("micro"), "flex flex-wrap items-center justify-between gap-2 text-muted-foreground tabular-nums")}>
-                                  <span>
-                                    缓存写入细分：5 分钟 {billing.cache_creation_tokens_5m} · 1 小时 {billing.cache_creation_tokens_1h}
-                                  </span>
-                                  <span>预先缓存长上下文会在首次写入时计费，后续多轮对话复用可大幅省钱</span>
-                                </div>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      )}
+                      {expanded && <RequestDetails row={row} id={detailsId} />}
                     </Fragment>
                   );
                 })
@@ -646,6 +790,6 @@ export function UsagePage({
           </Table>
         </Card>
       </Elevated>
-    </div>
+    </>
   );
 }

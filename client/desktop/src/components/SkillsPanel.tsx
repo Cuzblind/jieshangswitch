@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { BookOpen, Check, Copy, Download, FileArchive, Flame, Lock, RefreshCw, Search, Sparkles, Terminal } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Elevated } from "@/lib/elevated";
 import { fontWeights } from "@/lib/font-weight";
 import { typeClass } from "@/lib/size-context";
@@ -15,8 +16,72 @@ type Run = (
 ) => Promise<boolean>;
 
 type CatalogSort = "recommended" | "popular" | "latest";
+type BatchAction = "skill-enable" | "skill-disable";
+type BatchResult = { dir: string; name: string; status: "success" | "failed" | "skipped"; error?: string };
+type SkillBatch = {
+  action: BatchAction;
+  phase: "running" | "stopping" | "stopped" | "complete";
+  total: number;
+  current?: string;
+  results: BatchResult[];
+};
+
+const localStatuses = [
+  { value: "all", label: "全部" },
+  { value: "enabled", label: "已启用" },
+  { value: "disabled", label: "未启用" },
+  { value: "conflict", label: "冲突" },
+  { value: "external", label: "外部未托管" },
+] as const;
+const batchLabels = { "skill-enable": "启用", "skill-disable": "停用" };
+const batchResultLabels = { success: "成功", failed: "失败", skipped: "未执行" };
 
 const other = (agent: Agent) => (agent === "claude" ? "Codex" : "Claude Code");
+
+function getLocalStatus(skill: Skill) {
+  if (!skill.managed) return "external";
+  if (skill.conflict) return "conflict";
+  return skill.enabled ? "enabled" : "disabled";
+}
+
+function getSkillProvenance(skill: Skill) {
+  if (!skill.managed) return "外部未托管";
+  const source = "source" in skill ? skill.source : undefined;
+  if (source === "remote") return "官方广场 · 接上AI 托管";
+  if (source === "zip") return "ZIP 导入 · 接上AI 托管";
+  if (skill.origin) return `从 ${formatSupportedAgents([skill.origin])} 导入 · 接上AI 托管`;
+  return "接上AI 托管（来源未记录）";
+}
+
+function SkillDetails({ skill, target }: { skill: Skill; target: string }) {
+  const livePath = `${target}/${skill.dir}`;
+  return (
+    <div role="region" aria-label={`${skill.name} 详情`} className="basis-full space-y-2 rounded-lg border border-border bg-surface-2 p-3 text-sm">
+      <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+        <dt className="text-muted-foreground">来源</dt>
+        <dd className="m-0">{getSkillProvenance(skill)}</dd>
+        <dt className="text-muted-foreground">助手目录</dt>
+        <dd className="m-0 break-all"><code>{livePath}</code></dd>
+        {skill.managed && (
+          <>
+            <dt className="text-muted-foreground">托管目录</dt>
+            <dd className="m-0 break-all"><code>~/.jieshangai/skills/files/{skill.dir}</code></dd>
+          </>
+        )}
+        <dt className="text-muted-foreground">描述</dt>
+        <dd className="m-0 whitespace-pre-wrap break-words">{skill.description || "暂无描述"}</dd>
+      </dl>
+      {skill.conflict && (
+        <div className="rounded-md bg-amber-500/10 p-2">
+          <p className="m-0 font-medium">同名路径已被占用</p>
+          <p className="mb-0 mt-1 break-words">
+            接上AI 无法写入 <code className="break-all">{livePath}</code>。先将现有文件或文件夹移到助手的 Skills 目录之外并保留备份，再重新打开 Skills 页面，找到这项并点击「启用」。
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function formatSupportedAgents(agents: string[]): string {
   if (!agents || agents.length === 0) return "Claude Code / Codex";
@@ -68,8 +133,29 @@ export function SkillsPanel({
   const [copiedSlug, setCopiedSlug] = useState("");
   const [copyHint, setCopyHint] = useState("");
   const [confirmDeleteDir, setConfirmDeleteDir] = useState("");
+  const [localStatus, setLocalStatus] = useState<(typeof localStatuses)[number]["value"]>("all");
+  const [detailDir, setDetailDir] = useState("");
+  const [detailSlug, setDetailSlug] = useState("");
+  const [selectedDirs, setSelectedDirs] = useState(() => new Set<string>());
+  const [batch, setBatch] = useState<SkillBatch | null>(null);
+  const batchController = useRef<AbortController | null>(null);
+  const statusName = useId();
+
+  useEffect(() => () => batchController.current?.abort(), [agent]);
 
   const installedDirs = useMemo(() => new Set(skills.map((s) => s.dir)), [skills]);
+  const query = searchQuery.trim().toLowerCase();
+  const visibleSkills = skills.filter((skill) =>
+    (localStatus === "all" || localStatus === getLocalStatus(skill))
+    && [skill.name, skill.dir, skill.description].some((value) => value?.toLowerCase().includes(query)),
+  );
+  const selectedSkills = skills.filter((skill) => selectedDirs.has(skill.dir) && skill.managed && !skill.conflict);
+  const canEnable = selectedSkills.some((skill) => !skill.enabled);
+  const canDisable = selectedSkills.some((skill) => skill.enabled);
+  const batchRunning = batch?.phase === "running" || batch?.phase === "stopping";
+  const locked = busy || batchRunning;
+  const batchSuccesses = batch?.results.filter(({ status }) => status === "success").length ?? 0;
+  const batchFailures = batch?.results.filter(({ status }) => status === "failed").length ?? 0;
 
   const showCatalogSection =
     catalog !== undefined ||
@@ -79,11 +165,11 @@ export function SkillsPanel({
     connected === false;
 
   const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const labels = new Map(catalog?.categories.map(({ id, label }) => [id, label]));
     const matched = (catalog?.items ?? []).filter((item) => {
       if (selectedCategory !== "all" && item.category !== selectedCategory) return false;
-      if (!q) return true;
-      return `${item.title} ${item.summary} ${item.slug}`.toLowerCase().includes(q);
+      return [item.title, item.summary, item.slug, item.category, labels.get(item.category)]
+        .some((value) => value?.toLowerCase().includes(query));
     });
     const sorted = [...matched];
     if (sortBy === "popular") {
@@ -94,7 +180,62 @@ export function SkillsPanel({
       sorted.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
     }
     return sorted;
-  }, [catalog?.items, selectedCategory, searchQuery, sortBy]);
+  }, [catalog?.items, catalog?.categories, selectedCategory, query, sortBy]);
+
+  function toggleSelected(dir: string) {
+    setSelectedDirs((previous) => {
+      const next = new Set(previous);
+      if (next.has(dir)) next.delete(dir);
+      else next.add(dir);
+      return next;
+    });
+  }
+
+  async function runBatch(action: BatchAction) {
+    if (locked || batchController.current) return;
+    const queued = selectedSkills.filter((skill) => skill.enabled === (action === "skill-disable"));
+    if (queued.length === 0) return;
+    const controller = new AbortController();
+    batchController.current = controller;
+    setConfirmDeleteDir("");
+    const total = queued.length;
+    const results: BatchResult[] = [];
+    try {
+      for (const { dir, name } of queued) {
+        if (controller.signal.aborted) break;
+        setBatch({ action, phase: "running", total, current: name, results: [...results] });
+        let succeeded = false;
+        let error: string | undefined;
+        try {
+          succeeded = await run(action, dir);
+        } catch (reason) {
+          if (reason instanceof Error) error = reason.message;
+        }
+        results.push({ dir, name, status: succeeded ? "success" : "failed", error });
+        if (succeeded) {
+          setSelectedDirs((previous) => {
+            const next = new Set(previous);
+            next.delete(dir);
+            return next;
+          });
+        }
+        setBatch((previous) => previous && { ...previous, current: undefined, results: [...results] });
+        // Give the Stop button an event turn even when a callback resolves immediately.
+        if (results.length < total && !controller.signal.aborted) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        }
+      }
+      const skipped = queued.slice(results.length).map(({ dir, name }): BatchResult => ({ dir, name, status: "skipped" }));
+      setBatch({ action, phase: skipped.length ? "stopped" : "complete", total, results: [...results, ...skipped] });
+    } finally {
+      batchController.current = null;
+    }
+  }
+
+  function stopBatch() {
+    batchController.current?.abort();
+    setBatch((previous) => previous?.phase === "running" ? { ...previous, phase: "stopping" } : previous);
+  }
 
   async function handleRemoteInstall(item: RemoteSkillItem) {
     setInstallingSlug(item.slug);
@@ -139,8 +280,8 @@ export function SkillsPanel({
 
   return (
     <section aria-label="Skills" className="flex flex-col gap-5">
-      {showCatalogSection && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {showCatalogSection && (
           <div className="inline-flex items-center gap-0.5 rounded-lg bg-surface-2 p-0.5 ring-1 ring-border" role="group" aria-label="Skills 视图切换">
             {(
               [
@@ -163,37 +304,88 @@ export function SkillsPanel({
               </button>
             ))}
           </div>
+        )}
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <details className={cn(typeClass("caption"), "rounded-lg border border-border bg-surface-1")}>
+            <summary className="cursor-pointer rounded-lg px-2.5 py-1.5 font-medium text-foreground focus-visible:outline-2 focus-visible:outline-primary">
+              ZIP 导入检查清单
+            </summary>
+            <ul className="mb-2 mt-1 max-w-sm list-disc space-y-1 pl-7 pr-3 text-muted-foreground">
+              <li>将普通文件 <code>SKILL.md</code> 放在 ZIP 根目录，或唯一顶层文件夹的根目录。</li>
+              <li>每个 ZIP 只打包一个 Skill，相关脚本和资料放在同一个 Skill 文件夹内。</li>
+              <li>检查助手目录中是否已有同名路径，再选择 ZIP 文件。</li>
+            </ul>
+          </details>
           <Button
             variant="tertiary"
             size="compact"
             leadingIcon={FileArchive}
-            disabled={busy}
+            disabled={locked}
             onClick={() => void run("skill-import-zip", "")}
           >
             从 zip 导入
           </Button>
         </div>
+      </div>
+
+      <div className="relative">
+        <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+        <Input type="search" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)}
+          aria-label="搜索 Skills" placeholder="搜索本地与官方 Skill" className="pl-9" />
+      </div>
+
+      {batch && (
+        <section aria-label="Skill 批量操作结果" className="space-y-2 rounded-lg border border-border bg-surface-2 p-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="m-0" role="status">
+              批量{batchLabels[batch.action]}
+              {batch.phase === "stopping" && ` · 正在停止${batch.current ? `，等待「${batch.current}」完成` : ""}`}
+              {batch.phase === "running" && ` · 已处理 ${batch.results.length}/${batch.total}${batch.current ? ` · 正在处理「${batch.current}」` : ""}`}
+              {batch.phase === "complete" && `完成 · 成功 ${batchSuccesses} 项 · 失败 ${batchFailures} 项`}
+              {batch.phase === "stopped" && `已停止 · 成功 ${batchSuccesses} 项 · 失败 ${batchFailures} 项 · 未执行 ${batch.total - batchSuccesses - batchFailures} 项`}
+            </p>
+            {batchRunning && <Button variant="tertiary" size="compact" disabled={batch.phase === "stopping"} onClick={stopBatch}>停止</Button>}
+          </div>
+          {batchRunning && <progress aria-label="批量操作进度" max={batch.total} value={batch.results.length} className="block h-1.5 w-full accent-primary" />}
+          {batch.results.length > 0 && (
+            <ul className="m-0 max-h-36 list-disc space-y-0.5 overflow-auto pl-5 text-muted-foreground">
+              {batch.results.map((result) => (
+                <li key={result.dir}>{result.name} · {batchResultLabels[result.status]}{result.error && ` · ${result.error}`}</li>
+              ))}
+            </ul>
+          )}
+        </section>
       )}
 
       {showLocal && (
       <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
-            启用后复制到 {target}，新开的会话会自动加载。纳入管理后，可以在 {other(agent)} 里一键启用同一个 Skill。
-          </p>
-          {!showCatalogSection && (
-            /* The path is chosen in the system picker; the page never sends one. */
-            <Button
-              variant="tertiary"
-              size="compact"
-              leadingIcon={FileArchive}
-              disabled={busy}
-              onClick={() => void run("skill-import-zip", "")}
-            >
-              从 zip 导入
-            </Button>
-          )}
-        </div>
+        <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
+          启用后复制到 {target}，新开的会话会自动加载。纳入管理后，可以在 {other(agent)} 里一键启用同一个 Skill。
+        </p>
+        {skills.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="本地 Skill 状态筛选">
+              {localStatuses.map(({ value, label }) => (
+                <label key={value} className={cn("relative cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium focus-within:outline-2 focus-within:outline-primary",
+                  localStatus === value ? "choice-active border-transparent" : "choice-idle border-border")}>
+                  <input type="radio" name={statusName} checked={localStatus === value} className="sr-only"
+                    onChange={() => { setLocalStatus(value); setConfirmDeleteDir(""); }} />
+                  {label}
+                </label>
+              ))}
+            </div>
+            {skills.some((skill) => skill.managed && !skill.conflict) && (
+              <div className="flex flex-wrap items-center gap-1" role="group" aria-label="批量管理 Skills">
+                <span className={cn(typeClass("caption"), "mr-1 text-muted-foreground")}>已选 {selectedSkills.length} 项</span>
+                {selectedSkills.length > 0 && (
+                  <Button variant="ghost" size="compact" disabled={locked} onClick={() => setSelectedDirs(new Set())}>取消选择</Button>
+                )}
+                <Button variant="tertiary" size="compact" disabled={locked || !canEnable} onClick={() => void runBatch("skill-enable")}>批量启用</Button>
+                <Button variant="tertiary" size="compact" disabled={locked || !canDisable} onClick={() => void runBatch("skill-disable")}>批量停用</Button>
+              </div>
+            )}
+          </div>
+        )}
 
         {skills.length === 0 && (
           <Elevated offset={2} shadowLevel={1} className="rounded-xl">
@@ -208,13 +400,22 @@ export function SkillsPanel({
           </Elevated>
         )}
 
-        {skills.length > 0 && (
+        {skills.length > 0 && visibleSkills.length === 0 && (
+          <p className={cn(typeClass("caption"), "m-0 rounded-lg border border-border px-4 py-5 text-center text-muted-foreground")}>
+            没有匹配的本地 Skill
+          </p>
+        )}
+        {visibleSkills.length > 0 && (
           <Elevated offset={2} shadowLevel={2} className="rounded-xl">
             <Card className="rounded-xl px-4 py-1">
               <ul className="m-0 flex flex-col divide-y divide-border/70 p-0 list-none">
-                {skills.map((s) => (
+                {visibleSkills.map((s) => (
                   <li key={s.dir} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
                     <div className="flex min-w-0 flex-1 items-center gap-3">
+                      {s.managed && !s.conflict && (
+                        <input type="checkbox" aria-label={`选择 ${s.name}`} checked={selectedDirs.has(s.dir)}
+                          disabled={locked} onChange={() => toggleSelected(s.dir)} className="size-4 shrink-0 accent-primary" />
+                      )}
                       <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-surface-2 text-muted-foreground ring-1 ring-border">
                         <BookOpen size={15} aria-hidden="true" />
                       </div>
@@ -239,18 +440,22 @@ export function SkillsPanel({
                             </Badge>
                           )}
                         </div>
-                        <span className={cn(typeClass("caption"), "block truncate text-muted-foreground")}>
-                          {s.description || s.dir}
-                        </span>
+                        {detailDir !== s.dir && (
+                          <span className={cn(typeClass("caption"), "block truncate text-muted-foreground")}>{s.description || s.dir}</span>
+                        )}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <Button variant="ghost" size="compact" aria-expanded={detailDir === s.dir}
+                        onClick={() => setDetailDir(detailDir === s.dir ? "" : s.dir)}>
+                        详情<span className="sr-only"> · {s.name}</span>
+                      </Button>
                       {s.managed ? (
                         <>
                           <Button
                             variant="tertiary"
                             size="compact"
-                            disabled={busy || s.conflict}
+                            disabled={locked || s.conflict}
                             onClick={() => {
                               setConfirmDeleteDir("");
                               void run(s.enabled ? "skill-disable" : "skill-enable", s.dir);
@@ -265,7 +470,7 @@ export function SkillsPanel({
                                 <Button
                                   variant="destructive"
                                   size="compact"
-                                  disabled={busy}
+                                    disabled={locked}
                                   onClick={() => {
                                     setConfirmDeleteDir("");
                                     void run("skill-delete", s.dir);
@@ -273,7 +478,7 @@ export function SkillsPanel({
                                 >
                                   确认删除
                                 </Button>
-                                <Button variant="ghost" size="compact" disabled={busy} onClick={() => setConfirmDeleteDir("")}>
+                                <Button variant="ghost" size="compact" disabled={locked} onClick={() => setConfirmDeleteDir("")}>
                                   取消
                                 </Button>
                               </div>
@@ -281,7 +486,7 @@ export function SkillsPanel({
                               <Button
                                 variant="ghost"
                                 size="compact"
-                                disabled={busy}
+                                disabled={locked}
                                 onClick={() => setConfirmDeleteDir(s.dir)}
                               >
                                 删除<span className="sr-only"> · {s.name}</span>
@@ -295,13 +500,14 @@ export function SkillsPanel({
                         <Button
                           variant="tertiary"
                           size="compact"
-                          disabled={busy}
+                          disabled={locked}
                           onClick={() => void run("skill-import", s.dir)}
                         >
                           纳入管理<span className="sr-only"> · {s.name}</span>
                         </Button>
                       )}
                     </div>
+                    {detailDir === s.dir && <SkillDetails skill={s} target={target} />}
                   </li>
                 ))}
               </ul>
@@ -327,7 +533,6 @@ export function SkillsPanel({
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               {connected !== false && catalog && (
-                <>
                   <div className="inline-flex items-center gap-0.5 rounded-lg bg-surface-2 p-0.5 ring-1 ring-border" role="group" aria-label="排序方式">
                     {(
                       [
@@ -350,18 +555,6 @@ export function SkillsPanel({
                       </button>
                     ))}
                   </div>
-                  <label className="relative flex items-center">
-                    <Search size={12} className="pointer-events-none absolute left-2 text-muted-foreground" aria-hidden="true" />
-                    <input
-                      type="search"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      aria-label="搜索官方 Skill"
-                      placeholder="搜索 Skill…"
-                      className="h-7 w-36 rounded-md border border-border bg-surface-1 pl-6 pr-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
-                    />
-                  </label>
-                </>
               )}
               {onRefreshCatalog && connected !== false && (
                 <Button
@@ -369,7 +562,7 @@ export function SkillsPanel({
                   size="compact"
                   leadingIcon={RefreshCw}
                   loading={catalogLoading}
-                  disabled={busy || catalogLoading}
+                  disabled={locked || catalogLoading}
                   onClick={onRefreshCatalog}
                 >
                   刷新广场
@@ -390,7 +583,7 @@ export function SkillsPanel({
                   </p>
                 </div>
                 {onGoHome && (
-                  <Button variant="primary" size="compact" onClick={onGoHome}>
+                  <Button variant="primary" size="compact" disabled={locked} onClick={onGoHome}>
                     前往首页接上
                   </Button>
                 )}
@@ -401,7 +594,7 @@ export function SkillsPanel({
               <Card className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3.5">
                 <span className={cn(typeClass("caption"), "text-muted-foreground")}>{catalogError}</span>
                 {onRefreshCatalog && (
-                  <Button variant="tertiary" size="compact" disabled={busy || catalogLoading} onClick={onRefreshCatalog}>
+                  <Button variant="tertiary" size="compact" disabled={locked || catalogLoading} onClick={onRefreshCatalog}>
                     重试
                   </Button>
                 )}
@@ -432,7 +625,7 @@ export function SkillsPanel({
                       </div>
                     </div>
                     {onRecharge && (
-                      <Button variant="tertiary" size="compact" leadingIcon={Lock} disabled={busy} onClick={onRecharge}>
+                      <Button variant="tertiary" size="compact" leadingIcon={Lock} disabled={locked} onClick={onRecharge}>
                         去网页充值解锁
                       </Button>
                     )}
@@ -527,7 +720,7 @@ export function SkillsPanel({
                                   </span>
                                 )}
                               </div>
-                              {item.summary && (
+                              {item.summary && detailSlug !== item.slug && (
                                 <p className={cn(typeClass("caption"), "mt-0.5 mb-0 line-clamp-2 text-muted-foreground")}>
                                   {item.summary}
                                 </p>
@@ -541,12 +734,16 @@ export function SkillsPanel({
                             </div>
 
                             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                              <Button variant="ghost" size="compact" aria-expanded={detailSlug === item.slug}
+                                onClick={() => setDetailSlug(detailSlug === item.slug ? "" : item.slug)}>
+                                详情<span className="sr-only"> · {item.title}</span>
+                              </Button>
                               {!item.unlocked ? (
                                 <Button
                                   variant="tertiary"
                                   size="compact"
                                   leadingIcon={Lock}
-                                  disabled={busy || !onRecharge}
+                                  disabled={locked || !onRecharge}
                                   onClick={() => onRecharge?.()}
                                 >
                                   去充值解锁
@@ -560,7 +757,7 @@ export function SkillsPanel({
                                       size="compact"
                                       leadingIcon={Download}
                                       loading={isInstalling}
-                                      disabled={busy || isInstalling}
+                                      disabled={locked || isInstalling}
                                       onClick={() => void handleRemoteInstall(item)}
                                     >
                                       一键安装
@@ -572,7 +769,7 @@ export function SkillsPanel({
                                       variant="tertiary"
                                       size="compact"
                                       leadingIcon={isCopied ? Check : Copy}
-                                      disabled={busy}
+                                      disabled={locked}
                                       onClick={() => void handleCopyCommand(item)}
                                     >
                                       {isCopied ? "已复制" : "复制命令"}
@@ -582,6 +779,20 @@ export function SkillsPanel({
                                 </>
                               )}
                             </div>
+                            {detailSlug === item.slug && (
+                              <div role="region" aria-label={`${item.title} 详情`} className="basis-full rounded-lg border border-border bg-surface-2 p-3 text-sm">
+                                <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+                                  <dt className="text-muted-foreground">来源</dt>
+                                  <dd className="m-0">官方广场</dd>
+                                  <dt className="text-muted-foreground">目录</dt>
+                                  <dd className="m-0 break-all"><code>{item.has_zip ? `${target}/${item.slug}` : item.slug}</code></dd>
+                                  <dt className="text-muted-foreground">分类</dt>
+                                  <dd className="m-0">{catalog?.categories.find(({ id }) => id === item.category)?.label ?? item.category}</dd>
+                                  <dt className="text-muted-foreground">描述</dt>
+                                  <dd className="m-0 whitespace-pre-wrap break-words">{item.summary || "暂无描述"}</dd>
+                                </dl>
+                              </div>
+                            )}
                           </li>
                         );
                       })}

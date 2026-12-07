@@ -1,7 +1,7 @@
 import { SwitchMessage, SwitchLabel } from "./SwitchFeedback";
 import { type SwitchFeedback, switchPending } from "@/hooks/use-assistant-switches";
-import { useMemo, useState } from "react";
-import { Check, Copy, ExternalLink, Monitor, RefreshCw, Search, Sparkles } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type Ref } from "react";
+import { Check, Copy, ExternalLink, GitCompareArrows, Monitor, RefreshCw, Search, Sparkles, Star, Terminal, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Banner, BannerAction, BannerActions, BannerDescription, BannerTitle } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
@@ -10,13 +10,26 @@ import { Elevated } from "@/lib/elevated";
 import { fontWeights } from "@/lib/font-weight";
 import {
   formatContextWindow,
+  formatModelPrice,
   getDesktopCompatibleModels,
+  getModelTokenRates,
   groupModelsByVendor,
   isDesktopCompatibleModel,
+  normalizeVendor,
+  VENDOR_LABEL,
 } from "@/lib/model-catalog";
+import {
+  buildModelCliCommand,
+  estimateModelCost,
+  loadPinnedModels,
+  savePinnedModels,
+  sortModels,
+  togglePinnedModel,
+  type ModelSort,
+} from "@/lib/model-preferences";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
-import type { Agent, Assistant, CatalogSnapshot } from "@/lib/desktop";
+import type { Agent, Assistant, CatalogModel, CatalogSnapshot } from "@/lib/desktop";
 
 const TIER_LABEL: Record<string, string> = {
   economy: "省钱线路",
@@ -42,25 +55,29 @@ function formatTierShortLabel(tier?: string, tierLabel?: string): string {
   return formatTierBadge(tier, tierLabel).replace(/线路$/, "");
 }
 
-export function ModelsPage({
-  agent,
-  catalog,
-  connected,
-  loading,
-  busy = false,
-  feedback,
-  onRetry,
-  activeTier,
-  tiers,
-  tierLocked = false,
-  tierLockReason,
-  onRefresh,
-  onGoHome,
-  onOpenPricing,
-  onSwitchTier,
-  onSelectModel,
-  onSelectDesktopModel,
-}: {
+const SORT_OPTIONS: Record<ModelSort, string> = {
+  recommended: "推荐排序",
+  "input-asc": "输入价从低到高",
+  "output-asc": "输出价从低到高",
+  "context-desc": "上下文从大到小",
+  "name-asc": "名称排序",
+};
+
+const COMPARE_LIMIT = 3;
+const TOKEN_PRESETS = [
+  { label: "短对话", input: "4", output: "1" },
+  { label: "长文档", input: "50", output: "4" },
+  { label: "深度编码", input: "128", output: "16" },
+];
+const amountFormat = new Intl.NumberFormat("zh-CN", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 6,
+});
+
+type CopyKind = "id" | "cli";
+type CopyResult = { id: string; kind: CopyKind; ok: boolean };
+
+type ModelsPageProps = {
   agent: Agent;
   catalog?: CatalogSnapshot;
   connected: boolean;
@@ -78,32 +95,112 @@ export function ModelsPage({
   onSwitchTier?: (tier: string) => void;
   onSelectModel?: (model: string, mode?: "native" | "cn") => void;
   onSelectDesktopModel?: (model: string, tier?: string) => void;
-}) {
-  const switching = switchPending(feedback);
+};
+
+export function ModelsPage(props: ModelsPageProps) {
+  const { agent, connected, feedback } = props;
+  let { catalog } = props;
   const recovering =
     feedback?.phase !== "done" && (feedback?.operation === "check-tier" || feedback?.operation === "sync-catalog");
+  if (recovering && feedback?.choice.kind === "tier") catalog = undefined;
+  else if (switchPending(feedback)) catalog ??= feedback?.previousCatalog;
+
+  const [pins, setPins] = useState(loadPinnedModels);
+  function toggleFavorite(modelId: string) {
+    const next = togglePinnedModel(pins[agent], modelId);
+    setPins({ ...pins, [agent]: next });
+    savePinnedModels(agent, next);
+  }
+
+  const catalogKey = JSON.stringify([
+    agent,
+    connected,
+    catalog?.enabled,
+    catalog?.source,
+    catalog?.version,
+    catalog?.tier,
+    catalog?.models?.map((model) => [model.id, !!model.is_cn_alternative] as const).sort(),
+  ]);
+  return (
+    <ModelsCatalogPage
+      key={catalogKey}
+      {...props}
+      catalog={catalog}
+      recovering={recovering}
+      pinnedIds={pins[agent]}
+      onToggleFavorite={toggleFavorite}
+    />
+  );
+}
+
+function ModelsCatalogPage({
+  agent,
+  catalog,
+  connected,
+  loading,
+  busy = false,
+  feedback,
+  onRetry,
+  activeTier,
+  tiers,
+  tierLocked = false,
+  tierLockReason,
+  onRefresh,
+  onGoHome,
+  onOpenPricing,
+  onSwitchTier,
+  onSelectModel,
+  onSelectDesktopModel,
+  recovering,
+  pinnedIds,
+  onToggleFavorite,
+}: ModelsPageProps & {
+  recovering: boolean;
+  pinnedIds: readonly string[];
+  onToggleFavorite: (id: string) => void;
+}) {
+  const switching = switchPending(feedback);
   const target = feedback?.choice.kind === "model" ? feedback.choice : undefined;
   const targetTier = feedback?.choice.kind === "tier" ? feedback.choice.tier : undefined;
-  if (recovering && feedback?.choice.kind === "tier") catalog = undefined;
-  else if (switching) catalog ??= feedback?.previousCatalog;
   const agentTitle = agent === "codex" ? "Codex" : "Claude Code";
   const [query, setQuery] = useState("");
   const [filterMode, setFilterMode] = useState<"all" | "native" | "cn">("all");
-  const [copiedId, setCopiedId] = useState("");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [sort, setSort] = useState<ModelSort>("recommended");
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [copyResult, setCopyResult] = useState<CopyResult>();
+  const copyAttempt = useRef(0);
+  const comparePanel = useRef<HTMLElement>(null);
 
   const hasCnModels = useMemo(() => (catalog?.models ?? []).some((m) => m.is_cn_alternative), [catalog?.models]);
   const effectiveFilterMode: "all" | "native" | "cn" = agent === "claude" && hasCnModels ? filterMode : "all";
 
-  const groups = useMemo(() => {
+  const visibleModels = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = (catalog?.models ?? []).filter((m) => {
       if (effectiveFilterMode === "cn" && !m.is_cn_alternative) return false;
       if (effectiveFilterMode === "native" && m.is_cn_alternative) return false;
+      if (favoritesOnly && !pinnedIds.includes(m.id)) return false;
       if (!q) return true;
       return `${m.id} ${m.display_name ?? ""} ${m.vendor ?? ""} ${m.role_label ?? ""}`.toLowerCase().includes(q);
     });
-    return groupModelsByVendor(list);
-  }, [catalog?.models, query, effectiveFilterMode]);
+    return sortModels(list, sort);
+  }, [catalog?.models, query, effectiveFilterMode, favoritesOnly, pinnedIds, sort]);
+  const groups = sort === "recommended"
+    ? groupModelsByVendor(visibleModels)
+    : [{ vendor: "", label: "", models: visibleModels }];
+
+  const compareModels = compareIds.flatMap((id) => {
+    const model = catalog?.models?.find((candidate) => candidate.id === id);
+    return model ? [model] : [];
+  });
+
+  function toggleComparison(id: string) {
+    setCompareIds((ids) => {
+      if (ids.includes(id)) return ids.filter((selected) => selected !== id);
+      return ids.length < COMPARE_LIMIT ? [...ids, id] : ids;
+    });
+  }
 
   const desktopModels = useMemo(
     () => (agent === "claude" ? getDesktopCompatibleModels(catalog) : []),
@@ -114,14 +211,23 @@ export function ModelsPage({
       ? desktopModels.find((m) => m.id === catalog.desktop_model)?.display_name || catalog.desktop_model
       : "";
 
-  async function copyModelId(id: string) {
+  useEffect(() => {
+    if (!copyResult) return;
+    const timeout = window.setTimeout(() => setCopyResult(undefined), 2000);
+    return () => window.clearTimeout(timeout);
+  }, [copyResult]);
+
+  async function copyModelText(id: string, kind: CopyKind) {
+    const attempt = ++copyAttempt.current;
+    let ok = false;
     try {
-      await navigator.clipboard?.writeText(id);
-      setCopiedId(id);
-      window.setTimeout(() => setCopiedId((cur) => (cur === id ? "" : cur)), 2000);
+      const shell = /Windows/i.test(navigator.userAgent) ? "powershell" : "posix";
+      await navigator.clipboard.writeText(kind === "id" ? id : buildModelCliCommand(agent, id, shell));
+      ok = true;
     } catch {
-      /* Clipboard may be blocked in tests or restricted environments */
+      // Clipboard access can be denied by the webview.
     }
+    if (attempt === copyAttempt.current) setCopyResult({ id, kind, ok });
   }
 
   if (!connected) {
@@ -142,7 +248,7 @@ export function ModelsPage({
     );
   }
 
-  const targetInList = !!target?.model && groups.some((group) => group.models.some((m) => m.id === target.model));
+  const targetInList = !!target?.model && visibleModels.some((m) => m.id === target.model);
   const totalModels = catalog?.models?.length ?? 0;
   const activeModel = catalog?.active_model || catalog?.default_model || "";
   const currentTier = activeTier || catalog?.tier;
@@ -251,30 +357,58 @@ export function ModelsPage({
         </div>
       )}
 
-      {agent === "claude" && hasCnModels && totalModels > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="模型类别筛选">
-          {(
-            [
-              { id: "all", label: "全部模型" },
-              { id: "native", label: "原版主力" },
-              { id: "cn", label: "国产省钱平替" },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
+      {totalModels > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {agent === "claude" && hasCnModels && (
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="模型类别筛选">
+              {(
+                [
+                  { id: "all", label: "全部模型" },
+                  { id: "native", label: "原版主力" },
+                  { id: "cn", label: "国产省钱平替" },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  aria-pressed={effectiveFilterMode === tab.id}
+                  onClick={() => setFilterMode(tab.id)}
+                  className={cn(
+                    "rounded-md border px-2.5 py-1 text-xs font-medium transition-none",
+                    effectiveFilterMode === tab.id
+                      ? "choice-active"
+                      : "border-[var(--control-border)] choice-idle",
+                  )}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
               type="button"
-              aria-pressed={effectiveFilterMode === tab.id}
-              onClick={() => setFilterMode(tab.id)}
-              className={cn(
-                "rounded-md border px-2.5 py-1 text-xs font-medium transition-none",
-                effectiveFilterMode === tab.id
-                  ? "choice-active"
-                  : "border-[var(--control-border)] choice-idle",
-              )}
+              variant="tertiary"
+              size="compact"
+              leadingIcon={Star}
+              active={favoritesOnly}
+              aria-pressed={favoritesOnly}
+              className={cn(favoritesOnly && "text-[color:var(--action-ink)]")}
+              onClick={() => setFavoritesOnly((current) => !current)}
             >
-              {tab.label}
-            </button>
-          ))}
+              仅看收藏
+            </Button>
+            <select
+              aria-label="模型排序"
+              value={sort}
+              onChange={(event) => setSort(event.target.value as ModelSort)}
+              className="h-7 rounded-md border border-[var(--control-border)] bg-card px-2 text-xs font-medium text-foreground"
+            >
+              {Object.entries(SORT_OPTIONS).map(([value, label]) => (
+                <option key={value} value={value}>{label}</option>
+              ))}
+            </select>
+          </div>
         </div>
       )}
 
@@ -310,6 +444,15 @@ export function ModelsPage({
         </Banner>
       )}
 
+      {compareModels.length > 0 && (
+        <ModelComparison
+          models={compareModels}
+          panelRef={comparePanel}
+          onRemove={toggleComparison}
+          onClear={() => setCompareIds([])}
+        />
+      )}
+
       {recovering && totalModels === 0 ? null : totalModels === 0 ? (
         <Elevated offset={2} shadowLevel={1} className="rounded-xl">
           <Card className="flex flex-col items-start gap-2 rounded-xl p-6">
@@ -323,7 +466,7 @@ export function ModelsPage({
             </p>
           </Card>
         </Elevated>
-      ) : groups.length === 0 ? (
+      ) : visibleModels.length === 0 ? (
         <Elevated offset={2} shadowLevel={1} className="rounded-xl">
           <Card className="flex flex-col items-start gap-3 rounded-xl p-6">
             <h2 className={cn(typeClass("subtitle"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
@@ -338,6 +481,8 @@ export function ModelsPage({
               onClick={() => {
                 setQuery("");
                 setFilterMode("all");
+                setFavoritesOnly(false);
+                setSort("recommended");
               }}
             >
               清除筛选
@@ -347,15 +492,17 @@ export function ModelsPage({
       ) : (
         <div className="flex flex-col gap-5">
           {groups.map((group) => (
-            <section key={group.vendor} className="flex flex-col gap-2.5" aria-label={group.label}>
-              <div className="flex items-center gap-2">
-                <h2 className={cn(typeClass("caption"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-                  {group.label}
-                </h2>
-                <Badge variant="solid" color="gray" size="compact">
-                  {group.models.length}
-                </Badge>
-              </div>
+            <section key={group.vendor} className="flex flex-col gap-2.5" aria-label={group.label || "已排序模型"}>
+              {group.label && (
+                <div className="flex items-center gap-2">
+                  <h2 className={cn(typeClass("caption"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                    {group.label}
+                  </h2>
+                  <Badge variant="solid" color="gray" size="compact">
+                    {group.models.length}
+                  </Badge>
+                </div>
+              )}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {group.models.map((m) => {
                   const isDefault = !!activeModel && m.id === activeModel;
@@ -364,6 +511,13 @@ export function ModelsPage({
                   const isSettingCli = target?.model === m.id && target.mode !== "desktop";
                   const isSettingDesktop = target?.model === m.id && target.mode === "desktop";
                   const ctx = formatContextWindow(m.context_window);
+                  const price = m.price_label || formatModelPrice(m);
+                  const favorite = pinnedIds.includes(m.id);
+                  const comparing = compareIds.includes(m.id);
+                  const compareFull = !comparing && compareIds.length >= COMPARE_LIMIT;
+                  const modelCopy = copyResult?.id === m.id ? copyResult : undefined;
+                  const cliCopy = modelCopy?.kind === "cli" ? modelCopy : undefined;
+                  const vendor = normalizeVendor(m.vendor);
                   return (
                     <Elevated key={m.id} offset={2} shadowLevel={1} className="rounded-xl">
                       <Card className="flex h-full flex-col gap-2 rounded-xl p-3.5">
@@ -375,16 +529,12 @@ export function ModelsPage({
                             >
                               {m.display_name || m.id}
                             </span>
-                            {m.is_latest && (
-                              <Badge variant="solid" color="accent" size="compact">
-                                最新
-                              </Badge>
-                            )}
-                            {m.role_label && (
+                            {!group.label && (
                               <Badge variant="ghost" color="gray" size="compact">
-                                {m.role_label}
+                                {VENDOR_LABEL[vendor] ?? vendor}
                               </Badge>
                             )}
+                            <ModelBadges model={m} />
                           </div>
                           <div className="flex shrink-0 items-center gap-1.5">
                             {isDefault ? (
@@ -426,10 +576,10 @@ export function ModelsPage({
                             <button
                               type="button"
                               aria-label={`复制模型 ID ${m.id}`}
-                              onClick={() => void copyModelId(m.id)}
+                              onClick={() => void copyModelText(m.id, "id")}
                               className="inline-flex size-7 shrink-0 items-center justify-center rounded text-[color:var(--action-ink)] hover:bg-hover"
                             >
-                              {copiedId === m.id ? (
+                              {modelCopy?.kind === "id" && modelCopy.ok ? (
                                 <Check size={12} className="text-success" aria-hidden="true" />
                               ) : (
                                 <Copy size={12} aria-hidden="true" />
@@ -437,13 +587,59 @@ export function ModelsPage({
                             </button>
                           </div>
                           <div className="flex shrink-0 items-center gap-2 tabular-nums">
-                            {m.price_label && (
+                            {price && (
                               <span className={cn(typeClass("micro"), "font-medium text-foreground")}>
-                                {m.price_label}
+                                {price}
                               </span>
                             )}
                             {ctx && <span className={cn(typeClass("micro"), "text-muted-foreground")}>{ctx}</span>}
                           </div>
+                        </div>
+                        <div className="mt-auto flex flex-wrap items-center gap-1.5">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="compact"
+                            leadingIcon={Star}
+                            active={favorite}
+                            aria-pressed={favorite}
+                            aria-label={`收藏 ${m.id}`}
+                            className={cn(favorite && "text-[color:var(--action-ink)] [&_svg]:fill-current")}
+                            onClick={() => onToggleFavorite(m.id)}
+                          >
+                            {favorite ? "已收藏" : "收藏"}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="compact"
+                            leadingIcon={GitCompareArrows}
+                            active={comparing}
+                            aria-pressed={comparing}
+                            aria-label={`对比 ${m.id}`}
+                            className={cn(comparing && "text-[color:var(--action-ink)]")}
+                            disabled={compareFull}
+                            title={compareFull ? "最多对比 3 个模型" : undefined}
+                            onClick={() => toggleComparison(m.id)}
+                          >
+                            {comparing ? "已加入对比" : "对比"}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="compact"
+                            leadingIcon={cliCopy?.ok ? Check : Terminal}
+                            aria-label={`复制 CLI 命令 ${m.id}`}
+                            className="text-[color:var(--action-ink)]"
+                            onClick={() => void copyModelText(m.id, "cli")}
+                          >
+                            {cliCopy ? (cliCopy.ok ? "已复制 CLI 命令" : "复制失败，重试") : "复制 CLI 命令"}
+                          </Button>
+                          {modelCopy && (
+                            <span role="status" className={modelCopy.kind === "id" && !modelCopy.ok ? "text-xs text-muted-foreground" : "sr-only"}>
+                              {modelCopy.ok ? "已复制" : "复制失败，请重试"}
+                            </span>
+                          )}
                         </div>
                         {desktopCompatible && onSelectDesktopModel && (
                           <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/60 pt-2">
@@ -479,6 +675,184 @@ export function ModelsPage({
           ))}
         </div>
       )}
+      {compareModels.length > 0 && (
+        <div className="pointer-events-none sticky bottom-1 z-10 flex justify-end">
+          <Button
+            type="button"
+            variant="primary"
+            size="compact"
+            leadingIcon={GitCompareArrows}
+            className="pointer-events-auto shadow-md"
+            onClick={() => {
+              comparePanel.current?.scrollIntoView?.({ block: "start" });
+              comparePanel.current?.focus({ preventScroll: true });
+            }}
+          >
+            查看对比 · {compareModels.length}/{COMPARE_LIMIT}
+          </Button>
+        </div>
+      )}
     </div>
   );
+}
+
+function ModelBadges({ model }: { model: CatalogModel }) {
+  return (
+    <>
+      {model.is_latest && <Badge variant="solid" color="accent" size="compact">最新</Badge>}
+      {model.is_recommended && <Badge variant="solid" color="blue" size="compact">推荐</Badge>}
+      {model.role_label && <Badge variant="ghost" color="gray" size="compact">{model.role_label}</Badge>}
+    </>
+  );
+}
+
+function ModelComparison({
+  models,
+  panelRef,
+  onRemove,
+  onClear,
+}: {
+  models: readonly CatalogModel[];
+  panelRef: Ref<HTMLElement>;
+  onRemove: (id: string) => void;
+  onClear: () => void;
+}) {
+  const headingId = useId();
+  const [volumes, setVolumes] = useState({ input: TOKEN_PRESETS[0].input, output: TOKEN_PRESETS[0].output });
+  const columns = models.map((model) => ({
+    model,
+    rates: getModelTokenRates(model),
+    cost: estimateModelCost(model, Number(volumes.input) * 1000, Number(volumes.output) * 1000),
+  }));
+  const rows = [
+    { label: "上下文窗口", values: columns.map(({ model }) => formatContextWindow(model.context_window) || "未提供") },
+    { label: "输入单价 / 百万 token", values: columns.map(({ rates }) => formatTokenRate(rates.input)) },
+    { label: "输出单价 / 百万 token", values: columns.map(({ rates }) => formatTokenRate(rates.output)) },
+    { label: "预计费用（CNY）", values: columns.map(({ cost }) => formatEstimatedCost(cost)), isEstimate: true },
+  ];
+
+  return (
+    <section
+      ref={panelRef}
+      tabIndex={-1}
+      aria-labelledby={headingId}
+      className="scroll-mt-4 rounded-xl border border-border bg-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
+    >
+      <div className="flex flex-col gap-3 rounded-t-xl bg-surface-2 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <GitCompareArrows size={16} aria-hidden="true" className="text-[color:var(--action-ink)]" />
+            <h2 id={headingId} className={cn(typeClass("subtitle"), "m-0 font-semibold text-foreground")}>
+              模型对比与费用估算
+            </h2>
+            <Badge variant="solid" color="gray" size="compact">
+              {models.length}/{COMPARE_LIMIT}
+            </Badge>
+          </div>
+          <Button type="button" variant="ghost" size="compact" onClick={onClear}>
+            清空对比
+          </Button>
+        </div>
+        <div role="group" aria-label="Token 用量预设" className="flex flex-wrap items-center gap-2">
+          {TOKEN_PRESETS.map((preset) => {
+            const selected = volumes.input === preset.input && volumes.output === preset.output;
+            return (
+              <Button
+                key={preset.label}
+                type="button"
+                variant="tertiary"
+                size="compact"
+                active={selected}
+                aria-pressed={selected}
+                className={cn(selected && "text-[color:var(--action-ink)]")}
+                onClick={() => setVolumes({ input: preset.input, output: preset.output })}
+              >
+                {preset.label} · {preset.input}K/{preset.output}K
+              </Button>
+            );
+          })}
+        </div>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          {(["input", "output"] as const).map((field) => (
+            <label key={field} className="flex items-center gap-2 text-xs font-medium text-foreground">
+              {field === "input" ? "输入（K token）" : "输出（K token）"}
+              <input
+                type="number"
+                min={0}
+                step="any"
+                value={volumes[field]}
+                onChange={(event) => setVolumes({ ...volumes, [field]: event.target.value })}
+                className="h-7 w-24 rounded-md border border-[var(--control-border)] bg-card px-2 tabular-nums focus:border-primary focus:outline-none"
+              />
+            </label>
+          ))}
+          <p className="m-0 text-xs text-muted-foreground">按当前线路单价估算，缓存另计。</p>
+        </div>
+      </div>
+      <div className="overflow-x-auto">
+        <table aria-label="模型规格与费用对比" className="w-full border-collapse text-left text-xs">
+          <thead>
+            <tr className="border-y border-border">
+              <th scope="col" className="px-4 py-3 font-medium text-muted-foreground">规格与费用</th>
+              {models.map((model) => {
+                const name = model.display_name || model.id;
+                const vendor = normalizeVendor(model.vendor);
+                return (
+                  <th key={model.id} scope="col" className="min-w-36 border-l border-border px-3 py-2 align-top">
+                    <div className="flex items-start justify-between gap-1">
+                      <div className="min-w-0 break-words">
+                        <div className="font-semibold text-foreground">{name}</div>
+                        <div className="mt-1 font-normal text-muted-foreground">{VENDOR_LABEL[vendor] ?? vendor}</div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-compact"
+                        aria-label={`从对比移除 ${model.id}`}
+                        onClick={() => onRemove(model.id)}
+                      >
+                        <X size={14} aria-hidden="true" />
+                      </Button>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      <ModelBadges model={model} />
+                      {model.is_cn_alternative && <Badge variant="ghost" color="gray" size="compact">国产平替</Badge>}
+                    </div>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.label} className={cn("border-b border-border last:border-b-0", row.isEstimate && "bg-surface-2")}>
+                <th scope="row" className={cn("px-4 py-2.5", row.isEstimate ? "font-semibold text-foreground" : "font-medium text-muted-foreground")}>
+                  {row.label}
+                </th>
+                {row.values.map((value, index) => (
+                  <td key={models[index].id} className={cn(
+                    "border-l border-border px-3 py-2.5 tabular-nums",
+                    row.isEstimate && "font-semibold text-[color:var(--action-ink)]",
+                  )}>
+                    {value}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+function formatTokenRate(rate: number | null): string {
+  if (rate == null) return "未提供";
+  return rate === 0 ? "免费" : `¥${rate}`;
+}
+
+function formatEstimatedCost(cost: number | null): string {
+  if (cost == null) return "无法估算";
+  if (cost > 0 && cost < 0.000001) return "< ¥0.000001";
+  return `¥${amountFormat.format(cost)}`;
 }

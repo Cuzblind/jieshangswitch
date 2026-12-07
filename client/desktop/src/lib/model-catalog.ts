@@ -54,6 +54,16 @@ export function formatModelPrice(model: CatalogModel): string | undefined {
   return rates.length ? `${rates.join(" · ")} / 百万 token` : model.price_label;
 }
 
+export function getModelTokenRates(model: CatalogModel): {
+  input: number | null;
+  output: number | null;
+} {
+  if (model.price_label?.trim() === "免费") return { input: 0, output: 0 };
+  const validRate = (rate?: number) =>
+    typeof rate === "number" && Number.isFinite(rate) && rate >= 0 ? rate : null;
+  return { input: validRate(model.input_cny), output: validRate(model.output_cny) };
+}
+
 export function groupModelsByVendor(models: CatalogModel[]): Array<{
   vendor: string;
   label: string;

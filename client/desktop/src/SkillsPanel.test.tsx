@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { SkillsPanel } from "@/components/SkillsPanel";
@@ -172,5 +172,160 @@ describe("SkillsPanel", () => {
     await userEvent.click(screen.getByRole("button", { name: "热门" }));
     expect(screen.getByText("#1")).toBeInTheDocument();
     expect(screen.getByText("420 次")).toBeInTheDocument();
+  });
+
+  it("searches the local and official libraries with one query and filters local status independently", async () => {
+    const user = userEvent.setup();
+    const catalog: RemoteSkillsCatalog = {
+      categories: [{ id: "research", label: "学术" }],
+      items: [{
+        id: 1, slug: "research-notes", title: "研究笔记", category: "research", tier: "free",
+        summary: "按主题组织资料", supported_agents: ["claude"], has_zip: true, zip_size_bytes: 100,
+        zip_sha256: "digest", has_preset: false, unlocked: true, sort_order: 1, updated_at: 1,
+      }],
+      entitlement: { authenticated: true, paid_fen: 0, threshold_fen: 0, is_team_member: false, premium_unlocked: true },
+    };
+    render(<SkillsPanel agent="claude" skills={skills} busy={false} run={vi.fn()} catalog={catalog} />);
+    const search = screen.getByRole("searchbox", { name: "搜索 Skills" });
+    const status = within(screen.getByRole("radiogroup", { name: "本地 Skill 状态筛选" }));
+    await user.type(search, "学术");
+    expect(screen.getByText("论文写作")).toBeVisible();
+    expect(screen.getByText("研究笔记")).toBeVisible();
+    expect(screen.queryByText("表格")).toBeNull();
+
+    await user.click(status.getByRole("radio", { name: "未启用" }));
+    expect(screen.getByText("没有匹配的本地 Skill")).toBeVisible();
+    expect(screen.getByText("研究笔记")).toBeVisible();
+    await user.clear(search);
+    expect(screen.getByText("表格")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "启用 · 冲突" })).toBeNull();
+    await user.type(search, "SHEET");
+    expect(screen.getByText("表格")).toBeVisible();
+    expect(screen.queryByText("研究笔记")).toBeNull();
+    await user.clear(search);
+    await user.type(search, "research-notes");
+    const official = within(screen.getByRole("region", { name: "官方 Skill 广场" }));
+    await user.click(official.getByRole("button", { name: "详情 · 研究笔记" }));
+    const details = within(official.getByRole("region", { name: "研究笔记 详情" }));
+    expect(details.getByText("~/.claude/skills/research-notes")).toBeVisible();
+    expect(details.getByText("按主题组织资料")).toBeVisible();
+
+    await user.clear(search);
+    await user.click(status.getByRole("radio", { name: "冲突" }));
+    expect(screen.getByRole("button", { name: "启用 · 冲突" })).toBeDisabled();
+    expect(screen.queryByText("表格")).toBeNull();
+    await user.click(status.getByRole("radio", { name: "外部未托管" }));
+    expect(screen.getByText("自己的")).toBeVisible();
+    expect(screen.queryByText("论文写作")).toBeNull();
+    await user.click(status.getByRole("radio", { name: "已启用" }));
+    expect(screen.getByText("论文写作")).toBeVisible();
+    expect(screen.queryByText("自己的")).toBeNull();
+  });
+
+  it("shows provenance, full descriptions, exact conflict recovery and the ZIP checklist", async () => {
+    const user = userEvent.setup();
+    const hosted = { ...skills[0], source: "remote" };
+    const imported: Skill = { ...skills[1], origin: "claude", description: "整理列名。\n检查缺失值和重复项。" };
+    render(<SkillsPanel agent="codex" skills={[hosted, imported, ...skills.slice(2)]} busy={false} run={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "详情 · 论文写作" }));
+    expect(screen.getByRole("region", { name: "论文写作 详情" })).toHaveTextContent("官方广场 · 接上AI 托管");
+    await user.click(screen.getByRole("button", { name: "详情 · 表格" }));
+    const details = within(screen.getByRole("region", { name: "表格 详情" }));
+    expect(details.getByText("从 Claude Code 导入 · 接上AI 托管")).toBeVisible();
+    expect(details.getByText("~/.jieshangai/skills/files/sheet")).toBeVisible();
+    expect(details.getByText("整理列名。 检查缺失值和重复项。")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "详情 · 自己的" }));
+    expect(screen.getByRole("region", { name: "自己的 详情" })).toHaveTextContent("外部未托管");
+    await user.click(screen.getByRole("button", { name: "详情 · 冲突" }));
+    const conflict = within(screen.getByRole("region", { name: "冲突 详情" }));
+    expect(conflict.getAllByText("~/.codex/skills/clash")).toHaveLength(2);
+    expect(conflict.getByText(/先将现有文件或文件夹移到助手的 Skills 目录之外/)).toBeVisible();
+    expect(conflict.getByText(/重新打开 Skills 页面/)).toHaveTextContent("点击「启用」");
+
+    const checklist = screen.getByText("ZIP 导入检查清单");
+    await user.click(checklist);
+    expect(checklist.closest("details")).toHaveAttribute("open");
+    expect(within(checklist.closest("details")!).getByText("SKILL.md")).toBeVisible();
+    expect(within(checklist.closest("details")!).getByText(/放在 ZIP 根目录/)).toBeVisible();
+  });
+
+  it("enables selected managed skills sequentially and continues after an item fails", async () => {
+    const user = userEvent.setup();
+    const more: Skill[] = [
+      ...skills,
+      { dir: "charts", name: "绘图", enabled: false, managed: true },
+      { dir: "cite", name: "引用", enabled: false, managed: true },
+    ];
+    let finishFirst!: (success: boolean) => void;
+    const run = vi.fn()
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { finishFirst = resolve; }))
+      .mockResolvedValue(true);
+    render(<SkillsPanel agent="claude" skills={more} busy={false} run={run} />);
+    expect(screen.queryByRole("checkbox", { name: "选择 自己的" })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "选择 冲突" })).toBeNull();
+    for (const name of ["表格", "绘图", "引用", "论文写作"]) {
+      await user.click(screen.getByRole("checkbox", { name: `选择 ${name}` }));
+    }
+    await user.click(screen.getByRole("button", { name: "批量启用" }));
+    const progress = within(screen.getByRole("region", { name: "Skill 批量操作结果" }));
+    expect(progress.getByRole("status")).toHaveTextContent("已处理 0/3 · 正在处理「表格」");
+    expect(progress.getByRole("progressbar")).toHaveAttribute("max", "3");
+    expect(run.mock.calls).toEqual([["skill-enable", "sheet"]]);
+    expect(screen.getByRole("button", { name: "批量停用" })).toBeDisabled();
+    await act(async () => finishFirst(false));
+    await waitFor(() => expect(progress.getByRole("status")).toHaveTextContent("成功 2 项 · 失败 1 项"));
+    expect(run.mock.calls).toEqual([["skill-enable", "sheet"], ["skill-enable", "charts"], ["skill-enable", "cite"]]);
+    expect(progress.getByText("表格 · 失败")).toBeVisible();
+    expect(progress.getByText("绘图 · 成功")).toBeVisible();
+    expect(progress.getByText("引用 · 成功")).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "选择 表格" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "选择 绘图" })).not.toBeChecked();
+  });
+
+  it("disables only selected enabled skills and stops before starting the next item", async () => {
+    const user = userEvent.setup();
+    const more: Skill[] = [...skills, { dir: "charts", name: "绘图", enabled: true, managed: true }];
+    let finishFirst!: (success: boolean) => void;
+    const run = vi.fn()
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { finishFirst = resolve; }))
+      .mockResolvedValue(true);
+    const { rerender } = render(<SkillsPanel agent="claude" skills={more} busy={false} run={run} />);
+    for (const name of ["论文写作", "绘图", "表格"]) {
+      await user.click(screen.getByRole("checkbox", { name: `选择 ${name}` }));
+    }
+    await user.click(screen.getByRole("button", { name: "批量停用" }));
+    rerender(<SkillsPanel agent="claude" skills={more} busy run={run} />);
+    const progress = within(screen.getByRole("region", { name: "Skill 批量操作结果" }));
+    expect(run.mock.calls).toEqual([["skill-disable", "paper"]]);
+    await user.click(progress.getByRole("button", { name: "停止" }));
+    expect(progress.getByRole("status")).toHaveTextContent("正在停止，等待「论文写作」完成");
+    await act(async () => finishFirst(true));
+    expect(progress.getByRole("status")).toHaveTextContent("已停止 · 成功 1 项 · 失败 0 项 · 未执行 1 项");
+    expect(progress.getByText("论文写作 · 成功")).toBeVisible();
+    expect(progress.getByText("绘图 · 未执行")).toBeVisible();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("checkbox", { name: "选择 绘图" })).toBeChecked();
+
+    rerender(<SkillsPanel agent="claude" skills={more} busy={false} run={run} />);
+    await user.click(screen.getByRole("button", { name: "批量停用" }));
+    expect(run).toHaveBeenLastCalledWith("skill-disable", "charts");
+    expect(progress.getByRole("status")).toHaveTextContent("批量停用完成 · 成功 1 项 · 失败 0 项");
+  });
+
+  it("stops dispatching batch actions when the assistant panel unmounts", async () => {
+    const user = userEvent.setup();
+    const more: Skill[] = [...skills, { dir: "charts", name: "绘图", enabled: false, managed: true }];
+    let complete!: (success: boolean) => void;
+    const run = vi.fn()
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { complete = resolve; }))
+      .mockResolvedValue(true);
+    const { unmount } = render(<SkillsPanel agent="claude" skills={more} busy={false} run={run} />);
+    await user.click(screen.getByRole("checkbox", { name: "选择 表格" }));
+    await user.click(screen.getByRole("checkbox", { name: "选择 绘图" }));
+    await user.click(screen.getByRole("button", { name: "批量启用" }));
+    expect(run).toHaveBeenCalledTimes(1);
+    unmount();
+    await act(async () => complete(true));
+    expect(run).toHaveBeenCalledTimes(1);
   });
 });
