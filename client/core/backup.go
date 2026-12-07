@@ -16,12 +16,9 @@ package core
 // Restore (= /u):
 //   1. any tracked file whose current hash != our last write -> user edited
 //      after our write -> ErrNeedsConfirm unless Confirm; nothing changed.
-//   2. strip our entries everywhere (Clear).
-//   3. file with backup whose fingerprint matches -> copied back verbatim,
-//      .bak removed (UsedBackup). Otherwise only our entries are removed; a file
-//      that did not exist before and is now empty is deleted; a .bak whose
-//      fingerprint does not match is left untouched.
-//   4. manifest removed, ~/.jieshangai removed if empty.
+//   2. verify originals and restore them verbatim; only strip files without
+//      usable backups. A file we created is removed if it becomes empty.
+//   3. remove the manifest, consumed backups and any empty site directory.
 
 import (
 	"crypto/sha256"
@@ -59,14 +56,18 @@ type BackupEntry struct {
 }
 
 type manifest struct {
-	path  string
-	root  string
-	Files map[string]*BackupEntry // key: path relative to Root
+	path   string
+	root   string
+	exists bool
+	Files  map[string]*BackupEntry // key: path relative to Root
 }
 
 func (p Paths) manifestPath() string { return filepath.Join(p.Dir(), manifestName) }
 
 func (p Paths) loadManifest() (*manifest, error) {
+	if err := checkContainedFile(p.Root, ".jieshangai/"+manifestName); err != nil {
+		return nil, err
+	}
 	m := &manifest{path: p.manifestPath(), root: p.Root, Files: map[string]*BackupEntry{}}
 	raw, err := os.ReadFile(m.path)
 	if os.IsNotExist(err) {
@@ -75,23 +76,41 @@ func (p Paths) loadManifest() (*manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	m.exists = true
 	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		f := strings.Split(line, "\t")
-		if len(f) != 4 {
+		if len(f) != 4 || (f[1] != "0" && f[1] != "1") || !validFingerprint(f[2]) || !validFingerprint(f[3]) {
 			return nil, ErrConfigUnreadable
 		}
 		dash := func(s string) string {
 			if s == "-" {
 				return ""
 			}
-			return s
+			return strings.ToLower(s)
 		}
-		m.Files[f[0]] = &BackupEntry{HadOriginal: f[1] == "1", Original: dash(f[2]), Written: dash(f[3])}
+		path, err := resolveManagedPath(m.root, f[0])
+		if err != nil {
+			return nil, err
+		}
+		key := m.key(path)
+		if _, duplicate := m.Files[key]; duplicate {
+			return nil, ErrConfigUnreadable
+		}
+		m.Files[key] = &BackupEntry{HadOriginal: f[1] == "1", Original: dash(f[2]), Written: dash(f[3])}
 	}
 	return m, nil
+}
+
+func validFingerprint(value string) bool {
+	if value == "-" {
+		return true
+	}
+	raw, err := hex.DecodeString(value)
+	return err == nil && len(raw) == sha256.Size
 }
 
 func (m *manifest) keys() []string {
@@ -104,17 +123,13 @@ func (m *manifest) keys() []string {
 }
 
 func (m *manifest) key(path string) string {
-	rel, err := filepath.Rel(m.root, path)
-	if err != nil {
-		return path
-	}
+	root, _ := filepath.Abs(m.root)
+	full, _ := filepath.Abs(path)
+	rel, _ := filepath.Rel(root, full)
 	return filepath.ToSlash(rel)
 }
 
 func (m *manifest) abs(key string) string {
-	if filepath.IsAbs(key) {
-		return key
-	}
 	return filepath.Join(m.root, filepath.FromSlash(key))
 }
 
@@ -150,6 +165,12 @@ func (m *manifest) save() error {
 // backupOnce mirrors backup_once in install.sh.
 func (m *manifest) backupOnce(path string) error {
 	k := m.key(path)
+	if _, err := resolveManagedPath(m.root, k); err != nil {
+		return err
+	}
+	if err := checkContainedFile(m.root, k+BackupSuffix); err != nil {
+		return err
+	}
 	if _, ok := m.Files[k]; ok {
 		return nil
 	}
@@ -178,21 +199,18 @@ func (m *manifest) backupOnce(path string) error {
 }
 
 // recordWrite mirrors record_write in install.sh.
-func (m *manifest) recordWrite(path string) error {
+func (m *manifest) recordWrite(path string, data []byte) error {
 	e, ok := m.Files[m.key(path)]
 	if !ok {
-		return nil
+		return ErrConfigUnreadable
 	}
-	h, err := fileHash(path)
-	if err != nil {
-		return err
-	}
-	e.Written = h
+	e.Written = hashBytes(data)
 	return m.save()
 }
 
 type RestoreOpts struct {
-	Confirm bool // required when a tracked file was edited after our write
+	Confirm bool   // required when a tracked file was edited after our write
+	Origin  string // optional Relay origin for identifying legacy Claude installs
 }
 
 // FileResult is the per-file outcome of Restore.
@@ -219,6 +237,8 @@ func (r RestoreReport) Message() string {
 
 // EditedSinceWrite lists tracked files the user changed after our last write.
 func (p Paths) EditedSinceWrite() ([]string, error) {
+	configMu.Lock()
+	defer configMu.Unlock()
 	m, err := p.loadManifest()
 	if err != nil {
 		return nil, err
@@ -234,16 +254,27 @@ func (m *manifest) edited() []string {
 			continue
 		}
 		h, err := fileHash(m.abs(k))
-		if err != nil || h != e.Written {
+		if err != nil || (h != e.Written && (!e.HadOriginal || h != e.Original)) {
 			out = append(out, m.abs(k))
 		}
 	}
 	return out
 }
 
+func (m *manifest) matchesOriginal(key string) bool {
+	e := m.Files[key]
+	if e == nil || !e.HadOriginal || e.Original == "" {
+		return false
+	}
+	hash, err := fileHash(m.abs(key))
+	return err == nil && hash == e.Original
+}
+
 // Restore is the client's /u. Without Confirm it changes nothing when any
 // tracked file was edited after our write.
 func (p Paths) Restore(o RestoreOpts) (RestoreReport, error) {
+	configMu.Lock()
+	defer configMu.Unlock()
 	var r RestoreReport
 	m, err := p.loadManifest()
 	if err != nil {
@@ -253,43 +284,93 @@ func (p Paths) Restore(o RestoreOpts) (RestoreReport, error) {
 	if len(r.Edited) > 0 && !o.Confirm {
 		return r, ErrNeedsConfirm
 	}
-	if err := p.Clear(); err != nil {
+	if err := p.checkCleanupPaths(); err != nil {
 		return r, err
 	}
-	for _, k := range m.keys() {
-		e := m.Files[k]
-		path := m.abs(k)
-		bak := path + BackupSuffix
-		if h, err := fileHash(bak); e.HadOriginal && err == nil && h == e.Original {
-			st, err := os.Stat(bak)
-			if err != nil {
+	backups := make(map[string]originalBackup)
+	for _, key := range m.keys() {
+		backup, err := readOriginalBackup(m.abs(key), m.Files[key])
+		if err != nil {
+			return r, err
+		}
+		if backup != nil {
+			backups[key] = *backup
+		}
+	}
+	// Validate and clean fallback files before consuming any backups.
+	if err := p.clearFiles(m, backups, o.Origin); err != nil {
+		return r, err
+	}
+	for _, key := range m.keys() {
+		path := m.abs(key)
+		backup, ok := backups[key]
+		if ok {
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				return r, err
 			}
-			if err := copyFile(bak, path, st.Mode().Perm()); err != nil {
-				return r, err
-			}
-			if err := os.Remove(bak); err != nil {
+			if err := atomicWrite(path, backup.data, backup.mode); err != nil {
 				return r, err
 			}
 			r.Restored = append(r.Restored, path)
-			r.Files = append(r.Files, FileResult{Path: path, UsedBackup: true})
 			r.UsedBackup = true
 		} else {
-			if !e.HadOriginal {
+			if !m.Files[key].HadOriginal {
 				if err := removeIfLeftEmpty(path); err != nil {
 					return r, err
 				}
 			}
 			r.Cleaned = append(r.Cleaned, path)
-			r.Files = append(r.Files, FileResult{Path: path})
 		}
-		delete(m.Files, k)
+		r.Files = append(r.Files, FileResult{Path: path, UsedBackup: ok})
 	}
+	if err := p.clearSiteFiles(); err != nil {
+		return r, err
+	}
+	clear(m.Files)
 	if err := m.save(); err != nil {
 		return r, err
 	}
+	for _, path := range r.Restored {
+		if err := removeFile(path + BackupSuffix); err != nil {
+			return r, err
+		}
+	}
 	_ = os.Remove(p.Dir())
 	return r, nil
+}
+
+type originalBackup struct {
+	data []byte
+	mode os.FileMode
+}
+
+func readOriginalBackup(path string, entry *BackupEntry) (*originalBackup, error) {
+	if !entry.HadOriginal || entry.Original == "" {
+		return nil, nil
+	}
+	bak := path + BackupSuffix
+	mode, err := existingMode(bak, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(bak)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if hashBytes(data) != entry.Original {
+		return nil, nil
+	}
+	return &originalBackup{data: data, mode: mode}, nil
+}
+
+func removeFile(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // removeIfLeftEmpty deletes a file we created when nothing but our (now
@@ -303,7 +384,7 @@ func removeIfLeftEmpty(path string) error {
 		return err
 	}
 	switch string(b) {
-	case "", "\n", "{}\n":
+	case "", "\n", "\r\n", "{}\n":
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}

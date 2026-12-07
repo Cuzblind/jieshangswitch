@@ -35,34 +35,332 @@ conf_root() {
   fi
 }
 
-strip_marked_file() {
-  local path=$1 start=$2 end=$3 extra_sed=${4:-}
-  [ -f "$path" ] || return 0
-  # only rewrite files that carry our marks
-  if ! grep -qxF -- "$start" "$path"; then
-    if [ -z "$extra_sed" ] || ! grep -Eq '^model_provider[[:space:]]*=[[:space:]]*"jieshangai"[[:space:]]*$|^model[[:space:]]*=.*# jieshangai-model$|^model_catalog_json[[:space:]]*=.*# jieshangai-catalog$' "$path"; then
-      return 0
-    fi
+
+# Validate paths before reading a manifest or touching any managed file.
+check_contained_file() {
+  local path=$1 parent=${1%/*}
+  if [ "$parent" != "$CONF_ROOT" ]; then
+    [ ! -L "$parent" ] && { [ ! -e "$parent" ] || [ -d "$parent" ]; } || return 1
   fi
-  local dir tmp text mode
-  dir=$(dirname "$path")
-  text=$(awk -v start="$start" -v end="$end" '
+  [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; }
+}
+
+resolve_managed_path() {
+  local key=${1//\\/\/}
+  case "/$key/" in */../*) return 1 ;; esac
+  case "$key" in
+    [a-zA-Z]:/*|//*)
+      have_cmd cygpath || return 1
+      key=$(cygpath -au "$key") || return 1
+      ;;
+  esac
+  case "$key" in
+    /*)
+      case "$key" in
+        "$CONF_ROOT"/*) key=${key#"$CONF_ROOT"/} ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
+  case "$key" in
+    .claude/settings.json|.codex/config.toml|.bashrc|.zshrc)
+      check_contained_file "$CONF_ROOT/$key" || return 1
+      printf '%s\n' "$key" ;;
+    *) return 1 ;;
+  esac
+}
+
+manifest_lines() {
+  local path=$1 rows rel had orig written key seen=''
+  check_contained_file "$path" || return 1
+  [ -f "$path" ] || return 0
+  rows=$(LC_ALL=C awk -F '\t' '
+    { sub(/\r$/, "") }
+    /^#/ || /^$/ { next }
+    NF != 4 || $2 !~ /^[01]$/ { exit 1 }
+    { for (i = 3; i <= 4; i++) {
+        if ($i != "-" && (length($i) != 64 || $i !~ /^[0-9a-fA-F]+$/)) exit 1
+      }
+      print
+    }' "$path") || return 1
+  [ -n "$rows" ] || return 0
+  while IFS=$'\t' read -r rel had orig written; do
+    [ -n "$rel" ] || return 1
+    key=$(resolve_managed_path "$rel") || return 1
+    orig=$(printf '%s' "$orig" | tr 'A-F' 'a-f') || return 1
+    written=$(printf '%s' "$written" | tr 'A-F' 'a-f') || return 1
+    case "$seen" in *"|$key|"*) return 1 ;; esac
+    seen="$seen|$key|"
+    printf '%s\t%s\t%s\t%s\n' "$key" "$had" "$orig" "$written" || return 1
+  done <<<"$rows"
+}
+
+preflight() {
+  local name path
+  CONF_ROOT=$(conf_root) || return 1
+  case "$CONF_ROOT" in /*) ;; *) CONF_ROOT="$PWD/$CONF_ROOT" ;; esac
+  if [ -d "$CONF_ROOT" ]; then
+    CONF_ROOT=$(cd -P -- "$CONF_ROOT" && pwd -P) || return 1
+  fi
+  CONF_ROOT=${CONF_ROOT%/}
+  for name in .claude/settings.json .codex/config.toml .bashrc .zshrc; do
+    path="$CONF_ROOT/$name"
+    check_contained_file "$path" && check_contained_file "$path.jieshangai.bak" || return 1
+  done
+  for name in backup-manifest.tsv codex.env codex-catalog.json model-prefs.json install-stamp.json install-error.log; do
+    check_contained_file "$CONF_ROOT/.jieshangai/$name" || return 1
+  done
+  MANIFEST_ROWS=$(manifest_lines "$CONF_ROOT/.jieshangai/backup-manifest.tsv") || return 1
+}
+
+file_mode() {
+  if [ -f "$1" ]; then
+    local mode
+    mode=$(stat -f '%Lp' "$1" 2>/dev/null) || mode=$(stat -c '%a' "$1") || return 1
+    printf '%s\n' "$mode"
+  else
+    printf '%s\n' "$2"
+  fi
+}
+
+publish_tmp() {
+  local tmp=$1 path=$2
+  if ! check_contained_file "$path" || ! mv -f "$tmp" "$path"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+write_file() {
+  local path=$1 mode=$2 tmp
+  tmp=$(mktemp "${path%/*}/.jieshangai.XXXXXX") || return 1
+  if ! cat >"$tmp" || ! chmod "$mode" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  publish_tmp "$tmp" "$path"
+}
+
+copy_file() {
+  local src=$1 dst=$2 expected=$3 tmp hash
+  tmp=$(mktemp "${dst%/*}/.jieshangai.XXXXXX") || return 1
+  if ! cp -p "$src" "$tmp" || ! hash=$(file_sha "$tmp") || [ "$hash" != "$expected" ]; then
+    rm -f "$tmp"
+    return 1
+  fi
+  publish_tmp "$tmp" "$dst"
+}
+
+# Edit only standalone TOML assignments in the root table. Track strings and
+# multiline values so table-looking text inside a value stays untouched.
+edit_codex() {
+  local file=$1 action=$2 base=${3:-} model=${4:-} catalog=${5:-}
+  [ -f "$file" ] || file=/dev/null
+  EDIT_BASE="$base" EDIT_MODEL="$model" EDIT_CATALOG="$catalog" EDIT_LITERAL="$base" LC_ALL=C awk \
+    -v action="$action" -v start="$MARKER_START" -v stop="$MARKER_END" \
+    -v default_model="${DEFAULT_CODEX_MODEL:-}" -v model_tag='# jieshangai-model' \
+    -v catalog_tag='# jieshangai-catalog' -v withdrawn="${CATALOG_STATUS:-}" '
+    function scan(s,    i,c,t) {
+      comment = ""
+      comment_at = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s,i,1)
+        t = substr(s,i,3)
+        if (quote != "") {
+          if (c == "\\" && substr(quote,1,1) == dq) { i++; continue }
+          if (substr(s,i,length(quote)) == quote) {
+            i += length(quote)-1
+            quote = ""
+          }
+        } else if (c == "#") {
+          comment = substr(s,i)
+          sub(/[ \t]+$/, "", comment)
+          comment_at = i
+          break
+        } else if (c == dq || c == sq) {
+          quote = t == c c c ? t : c
+          i += length(quote)-1
+        } else if (c == "[" || c == "{") {
+          depth++
+        } else if (c == "]" || c == "}") {
+          if (--depth < 0) bad = 1
+        }
+      }
+      if (length(quote) == 1) bad = 1
+    }
+    function replace(i, value, tag,    c) {
+      c = comments[i]
+      if (tag != "" && tagged(c,tag)) c = substr(c,length(tag)+4)
+      if (tag != "") value = value " " tag (c != "" ? " | " c : "")
+      else if (c != "") value = value " " c
+      lines[i] = substr(lines[i],1,prefixes[i]) value crs[i]
+    }
+    function tagged(c,tag) { return c == tag || index(c,tag " | #") == 1 }
+    function drop(i, tag,    c, indent) {
+      c = comments[i]
+      if (tag != "") c = substr(c,length(tag)+4)
+      if (c == "") { delete lines[i]; return }
+      match(lines[i],/^[ \t]*/)
+      lines[i] = substr(lines[i],1,RLENGTH) c crs[i]
+    }
+    function add(line) { out[++n] = line cr }
+    BEGIN { dq = "\""; sq = sprintf("%c",39); root = 1 }
+    {
+      raw = $0
+      eol = sub(/\r$/, "", raw) ? "\r" : ""
+      if (NR == 1) cr = eol
+      top = quote == "" && depth == 0
+      if (top && raw == start) {
+        if (skip) bad = 1
+        skip = changed = 1
+        next
+      }
+      if (top && raw == stop && skip) { skip = 0; next }
+      scan(raw)
+      if (top) {
+        statement = comment_at ? substr(raw,1,comment_at-1) : raw
+        if (statement ~ /^[ \t]*\[/) {
+          root = 0
+          if (depth || quote != "" || statement !~ /\][ \t]*$/) bad = 1
+        } else if (statement !~ /^[ \t]*$/ && statement !~ /=[ \t]*[^ \t]/) {
+          bad = 1
+        }
+      }
+      if (skip) next
+      lines[NR] = $0
+      crs[NR] = eol
+      if (!top || !root || !match(raw,/^[ \t]*([A-Za-z_]+|"[A-Za-z_]+"|\047[A-Za-z_]+\047)[ \t]*=[ \t]*/)) next
+      end = RLENGTH
+      key = substr(raw,1,end)
+      gsub(/[ \t"\047=]/,"",key)
+      if (key != "model" && key != "model_provider" && key != "model_catalog_json") next
+      if (keys[key] || depth || quote != "") bad = 1
+      keys[key] = NR
+      comments[NR] = comment
+      prefixes[NR] = end
+      val = substr(raw,end+1,(comment_at ? comment_at-1 : length(raw))-end)
+      sub(/[ \t]+$/, "", val)
+      if (val !~ /^"([^"\\]|\\.)*"$/ && val !~ /^\047[^\047]*\047$/) bad = 1
+      values[NR] = val
+    }
+    END {
+      if (bad || skip || depth || quote != "") exit 1
+      p = keys["model_provider"]; m = keys["model"]; c = keys["model_catalog_json"]
+      if (action == "references") {
+        exit (c && (values[c] == ENVIRON["EDIT_CATALOG"] || values[c] == ENVIRON["EDIT_LITERAL"])) ? 0 : 3
+      }
+      if (action == "clear") {
+        if (p && (values[p] == dq "jieshangai" dq || values[p] == sq "jieshangai" sq)) { drop(p,""); changed = 1 }
+        if (m && tagged(comments[m],model_tag)) { drop(m,model_tag); changed = 1 }
+        if (c && tagged(comments[c],catalog_tag)) { drop(c,catalog_tag); changed = 1 }
+        if (!changed) exit 3
+      } else {
+        if (p) replace(p,dq "jieshangai" dq,"")
+        else add("model_provider = \"jieshangai\"")
+        model = ENVIRON["EDIT_MODEL"]
+        if (!m && model == "") model = default_model
+        if (m && model != "") replace(m,dq model dq,model_tag)
+        if (!m && !p) add("model = \"" model "\" " model_tag)
+        catalog = ENVIRON["EDIT_CATALOG"]
+        if (catalog != "") {
+          if (c) replace(c,catalog,catalog_tag)
+          else if (!p && !m) add("model_catalog_json = " catalog " " catalog_tag)
+        } else if (c && withdrawn == "withdrawn" && tagged(comments[c],catalog_tag)) drop(c,catalog_tag)
+      }
+      for (i = 1; i <= NR; i++) {
+        if (i in lines) out[++n] = lines[i]
+        if (action != "clear") {
+          if (!m && i == p) add("model = \"" model "\" " model_tag)
+          if (catalog != "" && !c && (p || m) && i == (p > m ? p : m)) add("model_catalog_json = " catalog " " catalog_tag)
+        }
+      }
+      while (n && (out[n] == "" || out[n] == "\r")) n--
+      for (i = 1; i <= n; i++) print out[i]
+      if (action == "clear") {
+        if (!n) print cr
+        exit
+      }
+      print cr
+      print start cr
+      print "[model_providers.jieshangai]" cr
+      print "name = \"接上AI\"" cr
+      print "base_url = \"" ENVIRON["EDIT_BASE"] "\"" cr
+      print "env_key = \"JIESHANGAI_CODEX_KEY\"" cr
+      print "wire_api = \"responses\"" cr
+      print stop cr
+    }
+  ' "$file"
+}
+
+json_quote() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '"%s"' "$s"
+}
+
+remove_unused_catalog() {
+  local root=$1 path="$1/.jieshangai/codex-catalog.json" quoted status
+  [ -f "$path" ] || return 0
+  quoted=$(json_quote "$path") || return 1
+  if edit_codex "$root/.codex/config.toml" references "'$path'" '' "$quoted"; then
+    return 0
+  else
+    status=$?
+    if [ "$status" -eq 3 ]; then rm -f "$path"; fi
+  fi
+}
+
+validate_toml() {
+  if have_cmd python3; then
+    python3 -c '
+import sys
+try:
+    import tomllib
+except ImportError:
+    sys.exit(0)
+try:
+    with open(sys.argv[1], "rb") as fh:
+        tomllib.load(fh)
+except Exception:
+    sys.exit(1)
+' "$1"
+  fi
+}
+
+strip_marked_file() {
+  local path=$1 tmp mode status
+  [ -f "$path" ] || return 0
+  if ! grep -qF -e "$MARKER_START" -e 'jieshangai' "$path"; then return 0; fi
+  mode=$(file_mode "$path" 600) || return 1
+  tmp=$(mktemp "${path%/*}/.config.XXXXXX") || return 1
+  if edit_codex "$path" clear >"$tmp"; then
+    if ! validate_toml "$tmp" || ! chmod "$mode" "$tmp"; then
+      rm -f "$tmp"
+      return 1
+    fi
+    publish_tmp "$tmp" "$path"
+  else
+    status=$?
+    rm -f "$tmp" || return 1
+    [ "$status" -eq 3 ]
+  fi
+}
+
+strip_rc() {
+  local path=$1 mode text
+  [ -f "$path" ] && grep -qxF -- "$RC_START" "$path" || return 0
+  mode=$(file_mode "$path" 644) || return 1
+  text=$(awk -v start="$RC_START" -v end="$RC_END" '
     $0 == start { skip = 1; next }
     $0 == end { skip = 0; next }
-    skip != 1 { print }
-  ' "$path")
-  if [ -n "$extra_sed" ]; then
-    text=$(printf '%s\n' "$text" | sed -E "$extra_sed")
-  fi
-  tmp=$(mktemp "$dir/.uninstall.XXXXXX")
-  printf '%s\n' "$text" >"$tmp"
-  mode=$(stat -c '%a' "$path" 2>/dev/null || stat -f '%OLp' "$path" 2>/dev/null || printf '644')
-  chmod "$mode" "$tmp" 2>/dev/null || chmod 644 "$tmp"
-  mv -f "$tmp" "$path"
+    !skip { print }
+  ' "$path") || return 1
+  printf '%s\n' "$text" | write_file "$path" "$mode"
 }
 
 clean_claude() {
-  local path=$1
+  local path=$1 tracked=$2
   [ -f "$path" ] || return 0
   if [ ! -s "$path" ]; then
     return 0
@@ -71,8 +369,9 @@ clean_claude() {
     say '暂时没法改配置文件，请稍后再试。'
     exit 1
   fi
-  if ! RELAY_SETTINGS_PATH="$path" python3 - <<'PY'
-import json, os, sys
+  if ! RELAY_SETTINGS_PATH="$path" RELAY_CLAUDE_TRACKED="$tracked" python3 - <<'PY'
+import json, os, sys, tempfile
+from urllib.parse import urlsplit
 path = os.environ["RELAY_SETTINGS_PATH"]
 keys = (
     "ANTHROPIC_BASE_URL",
@@ -86,7 +385,47 @@ keys = (
     "DISABLE_TELEMETRY",
     "DISABLE_ERROR_REPORTING",
 )
-tmp = path + ".tmp"
+def normalized(url):
+    url = url.strip().rstrip("/")
+    return url[:-3] if url.endswith("/v1") else url
+
+def owned(env):
+    if os.environ["RELAY_CLAUDE_TRACKED"] == "1":
+        return True
+    if "ANTHROPIC_BASE_URL" in env:
+        base = env["ANTHROPIC_BASE_URL"]
+        if not isinstance(base, str) or not base.strip():
+            return False
+        val = normalized(base)
+        try:
+            uri = urlsplit(val)
+        except ValueError:
+            return False
+        origin = normalized(os.environ.get("RELAY_SITE_ORIGIN") or "https://jieshangai.com")
+        return val == origin or (uri.scheme == "https" and uri.netloc.lower() in ("jieshangai.com", "www.jieshangai.com"))
+    if "ANTHROPIC_AUTH_TOKEN" in env:
+        return False
+    backup = path + ".jieshangai.bak"
+    if os.path.isfile(backup):
+        with open(backup, "rb") as fh, open(path, "rb") as current:
+            if fh.read() != current.read():
+                return True
+    if "ANTHROPIC_API_KEY" not in env:
+        return False
+    root = os.path.dirname(os.path.dirname(path))
+    try:
+        with open(os.path.join(root, ".jieshangai", "install-stamp.json"), encoding="utf-8") as fh:
+            stamp = json.load(fh)
+        if isinstance(stamp, dict) and stamp.get("assistant") == "claude":
+            return True
+        if stamp == {}:
+            with open(os.path.join(root, ".codex", "config.toml"), encoding="utf-8") as fh:
+                return "# jieshangai-provider-start" in fh.read()
+    except (OSError, ValueError):
+        pass
+    return False
+
+tmp = None
 try:
     with open(path, encoding="utf-8") as fh:
         raw = fh.read()
@@ -96,25 +435,24 @@ try:
     if not isinstance(data, dict):
         sys.exit(0)
     env = data.get("env")
-    if isinstance(env, dict):
-        for key in keys:
-            env.pop(key, None)
-        if env:
-            data["env"] = env
-        else:
-            data.pop("env", None)
+    if not isinstance(env, dict) or not owned(env) or not any(key in env for key in keys):
+        sys.exit(0)
+    for key in keys:
+        env.pop(key, None)
+    if not env:
+        data.pop("env", None)
     mode = os.stat(path).st_mode & 0o777
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.chmod(tmp, mode or 0o600)
+    out = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path), prefix=".settings.", delete=False) as fh:
+        tmp = fh.name
+        fh.write(out)
+    os.chmod(tmp, mode)
     os.replace(tmp, path)
 except Exception:
-    try:
-        os.remove(tmp)
-    except OSError:
-        pass
     sys.exit(1)
+finally:
+    if tmp is not None and os.path.exists(tmp):
+        os.unlink(tmp)
 PY
   then
     say '配置文件读不了，请稍后再试。'
@@ -125,7 +463,8 @@ PY
 clean_jieshangai() {
   local root=$1 dir
   dir="$root/.jieshangai"
-  rm -f "$dir/codex.env" "$dir/codex-catalog.json" "$dir/model-prefs.json" "$dir/install-stamp.json" "$dir/install-error.log"
+  remove_unused_catalog "$root" &&
+    rm -f "$dir/codex.env" "$dir/model-prefs.json" "$dir/install-stamp.json" "$dir/install-error.log"
 }
 
 file_sha() {
@@ -136,23 +475,6 @@ file_sha() {
   else
     python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
   fi
-}
-
-# manifest_lines <manifest>: entries sorted by path (header skipped)
-manifest_lines() {
-  [ -f "$1" ] || return 0
-  awk 'substr($0, 1, 1) != "#" && $0 != ""' "$1" | LC_ALL=C sort
-}
-
-# edited_files <root> <manifest>: tracked files changed after our last write
-edited_files() {
-  local root=$1 m=$2 rel had orig written
-  while IFS=$'\t' read -r rel had orig written; do
-    [ -n "$rel" ] && [ "$written" != '-' ] || continue
-    if [ ! -f "$root/$rel" ] || [ "$(file_sha "$root/$rel")" != "$written" ]; then
-      printf '%s\n' "$root/$rel"
-    fi
-  done < <(manifest_lines "$m")
 }
 
 confirmed() {
@@ -170,50 +492,81 @@ confirmed() {
 remove_if_left_empty() {
   local f=$1 c
   [ -f "$f" ] || return 0
-  c=$(cat "$f"; printf x)
+  c=$(cat "$f" && printf x) || return 1
   c=${c%x}
   case "$c" in
-    ''|$'\n'|$'{}\n') rm -f "$f" ;;
+    ''|$'\n'|$'\r\n'|$'{}\n') rm -f "$f" ;;
   esac
 }
 
 main() {
-  local root m used=0 rel had orig written path bak
-  root=$(conf_root)
-  root=${root%/}
+  local root m rel had orig written path bak hash edited=0 used=0 restores='' native='' claude_tracked=0
+  if ! preflight; then
+    say '配置文件读不了，请稍后再试。'
+    return 1
+  fi
+  root=$CONF_ROOT
   m="$root/.jieshangai/backup-manifest.tsv"
-  if [ -n "$(edited_files "$root" "$m")" ]; then
-    if ! confirmed; then
-      say "$DECLINED_MSG"
-      exit 1
+  while IFS=$'\t' read -r rel had orig written; do
+    [ -n "$rel" ] || continue
+    path="$root/$rel"
+    if [ "$rel" = '.claude/settings.json' ]; then
+      claude_tracked=1
+      if [ "$written" = '-' ]; then claude_tracked=2; fi
     fi
+    hash=-
+    if [ -f "$path" ]; then hash=$(file_sha "$path") || return 1; fi
+    if [ "$had" = 1 ] && [ "$hash" != '-' ] && [ "$hash" = "$orig" ]; then
+      native="$native|$rel|"
+    elif [ "$written" != '-' ] && [ "$hash" != "$written" ]; then
+      edited=1
+    fi
+    bak="$path.jieshangai.bak"
+    if [ "$had" = 1 ] && [ -f "$bak" ]; then
+      hash=$(file_sha "$bak") || return 1
+      if [ "$hash" = "$orig" ]; then restores="$restores|$rel|"; fi
+    fi
+  done <<<"$MANIFEST_ROWS"
+  if [ "$edited" = 1 ] && ! confirmed; then
+    say "$DECLINED_MSG"
+    return 1
   fi
+
   say '正在清掉本站写上的连接……'
-  # settings.json: only when tracked, or no manifest (installs from before the manifest)
-  if [ "$(manifest_lines "$m" | wc -l)" -eq 0 ] ||
-    manifest_lines "$m" | awk -F '\t' '$1 == ".claude/settings.json" { f = 1 } END { exit !f }'; then
-    clean_claude "$root/.claude/settings.json"
-  fi
-  strip_marked_file "$root/.codex/config.toml" "$MARKER_START" "$MARKER_END" \
-    '/^model_provider[[:space:]]*=[[:space:]]*"jieshangai"[[:space:]]*$/d; /^model[[:space:]]*=.*# jieshangai-model$/d; /^model_catalog_json[[:space:]]*=.*# jieshangai-catalog$/d'
-  strip_marked_file "$root/.zshrc" "$RC_START" "$RC_END"
-  strip_marked_file "$root/.bashrc" "$RC_START" "$RC_END"
-  clean_jieshangai "$root"
+  case "$restores$native" in
+    *'|.claude/settings.json|'*) ;;
+    *) if [ "$claude_tracked" -ne 0 ] || [ ! -f "$m" ]; then
+         clean_claude "$root/.claude/settings.json" "$claude_tracked" || return 1
+       fi ;;
+  esac
+  case "$restores$native" in
+    *'|.codex/config.toml|'*) ;;
+    *) strip_marked_file "$root/.codex/config.toml" || return 1 ;;
+  esac
+  for rel in .zshrc .bashrc; do
+    case "$restores$native" in *"|$rel|"*) ;; *) strip_rc "$root/$rel" || return 1 ;; esac
+  done
+
   while IFS=$'\t' read -r rel had orig written; do
     [ -n "$rel" ] || continue
     path="$root/$rel"
     bak="$path.jieshangai.bak"
-    if [ "$had" = '1' ] && [ -f "$bak" ] && [ "$(file_sha "$bak")" = "$orig" ]; then
-      cp -p "$bak" "$path"
-      rm -f "$bak"
-      used=1
-    elif [ "$had" != '1' ]; then
-      remove_if_left_empty "$path"
-    fi
-  done < <(manifest_lines "$m")
-  rm -f "$m"
+    case "$restores" in
+      *"|$rel|"*)
+        mkdir -p "${path%/*}" || return 1
+        copy_file "$bak" "$path" "$orig" || return 1
+        used=1 ;;
+      *) if [ "$had" = 0 ]; then remove_if_left_empty "$path" || return 1; fi ;;
+    esac
+  done <<<"$MANIFEST_ROWS"
+  clean_jieshangai "$root" || return 1
+  rm -f "$m" || return 1
+  while IFS=$'\t' read -r rel had orig written; do
+    [ -n "$rel" ] || continue
+    case "$restores" in *"|$rel|"*) rm -f "$root/$rel.jieshangai.bak" || return 1 ;; esac
+  done <<<"$MANIFEST_ROWS"
   rmdir "$root/.jieshangai" 2>/dev/null || true
-  if [ "$used" = '1' ]; then
+  if [ "$used" = 1 ]; then
     say "$RESTORED_MSG"
   else
     say "$NO_BACKUP_MSG"

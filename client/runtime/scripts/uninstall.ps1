@@ -38,16 +38,299 @@ function Test-TrialHome {
   return -not [string]::IsNullOrWhiteSpace($env:RELAY_HOME)
 }
 
+$script:ManagedKeys = @('.bashrc', '.claude/settings.json', '.codex/config.toml', '.zshrc')
+$script:SiteFiles = @('codex.env', 'codex-catalog.json', 'model-prefs.json', 'install-stamp.json', 'install-error.log')
+
+function Assert-ContainedFile([string]$Root, [string]$Rel) {
+  $parts = $Rel.Split('/')
+  $path = $Root
+  for ($i = 0; $i -lt $parts.Count; $i++) {
+    $path = Join-Path $path $parts[$i]
+    try {
+      $attr = [IO.File]::GetAttributes($path)
+    } catch [IO.FileNotFoundException] {
+      return
+    } catch [IO.DirectoryNotFoundException] {
+      return
+    }
+    $directory = ($attr -band [IO.FileAttributes]::Directory) -ne 0
+    if (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $directory -ne ($i -lt $parts.Count - 1)) {
+      throw 'config-unreadable'
+    }
+  }
+}
+
+function Resolve-ManagedPath([string]$Root, [string]$Key) {
+  $key = $Key.Replace('\', '/')
+  if ($key.Split('/') -contains '..') { throw 'config-unreadable' }
+  $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  $sep = [IO.Path]::DirectorySeparatorChar
+  $comparison = if ($sep -eq '\') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  if ([IO.Path]::IsPathRooted($key)) {
+    $full = [IO.Path]::GetFullPath($key)
+    if (-not $full.StartsWith($fullRoot + $sep, $comparison)) { throw 'config-unreadable' }
+    $key = $full.Substring($fullRoot.Length + 1).Replace('\', '/')
+  }
+  foreach ($allowed in $script:ManagedKeys) {
+    if ([string]::Equals($key, $allowed, $comparison)) {
+      Assert-ContainedFile $Root $allowed
+      return $allowed
+    }
+  }
+  throw 'config-unreadable'
+}
+
+function Assert-ManagedHome([string]$Root) {
+  foreach ($key in $script:ManagedKeys) {
+    Assert-ContainedFile $Root $key
+    Assert-ContainedFile $Root ($key + '.jieshangai.bak')
+  }
+  foreach ($name in @('backup-manifest.tsv') + $script:SiteFiles) {
+    Assert-ContainedFile $Root ('.jieshangai/' + $name)
+  }
+}
+
+function Read-Manifest([string]$Root) {
+  $map = @{}
+  $m = Join-Path (Join-Path $Root '.jieshangai') 'backup-manifest.tsv'
+  Assert-ContainedFile $Root '.jieshangai/backup-manifest.tsv'
+  if (Test-Path -LiteralPath $m -PathType Leaf) {
+    foreach ($line in [IO.File]::ReadAllLines($m)) {
+      if ($line -eq '' -or $line.StartsWith('#')) { continue }
+      $f = $line.Split([char]9)
+      if ($f.Count -ne 4 -or $f[1] -notmatch '^[01]$' -or
+          $f[2] -notmatch '^(?:-|[a-f0-9]{64})$' -or $f[3] -notmatch '^(?:-|[a-f0-9]{64})$') {
+        throw 'config-unreadable'
+      }
+      $f[0] = Resolve-ManagedPath $Root $f[0]
+      if ($map.ContainsKey($f[0])) { throw 'config-unreadable' }
+      $map[$f[0]] = $f
+    }
+  }
+  return $map
+}
+
+function Publish-TempFile([string]$Temp, [string]$Path) {
+  if ([IO.File]::Exists($Path)) {
+    [IO.File]::Replace($Temp, $Path, [NullString]::Value)
+  } else {
+    [IO.File]::Move($Temp, $Path)
+  }
+}
+
+function Copy-AtomicFile([string]$Source, [string]$Path, [string]$Expected = '') {
+  $dir = Split-Path -Parent $Path
+  [void][IO.Directory]::CreateDirectory($dir)
+  $tmp = Join-Path $dir ('.jieshangai.' + [Guid]::NewGuid().ToString('N'))
+  try {
+    [IO.File]::Copy($Source, $tmp)
+    if ($Expected -and (Get-FileSha $tmp) -ne $Expected) { throw 'config-unreadable' }
+    Publish-TempFile $tmp $Path
+  } finally {
+    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+  }
+}
+
 function Write-Utf8File([string]$Path, [string]$Text) {
   $dir = Split-Path -Parent $Path
-  if (-not (Test-Path -LiteralPath $dir)) {
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
-  }
-  $tmp = $Path + '.tmp'
+  [void][IO.Directory]::CreateDirectory($dir)
+  $tmp = Join-Path $dir ('.jieshangai.' + [Guid]::NewGuid().ToString('N'))
   $utf8 = New-Object System.Text.UTF8Encoding $false
-  [IO.File]::WriteAllText($tmp, $Text, $utf8)
-  if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
-  [IO.File]::Move($tmp, $Path)
+  try {
+    [IO.File]::WriteAllText($tmp, $Text, $utf8)
+    Publish-TempFile $tmp $Path
+  } finally {
+    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+  }
+}
+
+function Test-TomlTag([string]$Comment, [string]$Tag) {
+  return $Comment -ceq $Tag -or $Comment.StartsWith($Tag + ' | #', [StringComparison]::Ordinal)
+}
+
+function Format-TomlAssignment($Entry, [string]$Value, [string]$Tag = '') {
+  $comment = $Entry.Comment
+  if ($Tag -and (Test-TomlTag $comment $Tag)) {
+    $comment = if ($comment -ceq $Tag) { '' } else { $comment.Substring($Tag.Length + 3) }
+  }
+  if ($Tag) {
+    $Value += ' ' + $Tag
+    if ($comment) { $Value += ' | ' + $comment }
+  } elseif ($comment) {
+    $Value += ' ' + $comment
+  }
+  return $Entry.Prefix + $Value
+}
+
+function Remove-TomlAssignment($Entry, [string]$Tag = '') {
+  $comment = $Entry.Comment
+  if ($Tag) {
+    $comment = if ($comment -ceq $Tag) { '' } else { $comment.Substring($Tag.Length + 3) }
+  }
+  if ($comment) { return ($Entry.Prefix -replace '^([ \t]*).*$', '$1') + $comment }
+  return $null
+}
+
+function Edit-CodexText([string]$Text, [switch]$Clear, [string]$Base, [string]$Model, [string]$CatalogPath, [bool]$ClearCatalog, [string]$QueryCatalog) {
+  $eol = if ($Text -match "^[^`n]*`r`n") { "`r`n" } else { "`n" }
+  $dq = [string][char]34
+  $sq = [string][char]39
+  $quote = ''
+  $depth = 0
+  $inRoot = $true
+  $inBlock = $false
+  $changed = $false
+  $lines = New-Object System.Collections.Generic.List[object]
+  $keys = @{}
+  foreach ($line in $Text.Split([char]10)) {
+    $raw = $line.TrimEnd([char]13)
+    $top = $quote -eq '' -and $depth -eq 0
+    if ($top -and $raw -ceq $script:MarkerStart) {
+      if ($inBlock) { throw 'config-unreadable' }
+      $inBlock = $changed = $true
+      continue
+    }
+    if ($top -and $inBlock -and $raw -ceq $script:MarkerEnd) {
+      $inBlock = $false
+      continue
+    }
+    $comment = ''
+    $valueEnd = $raw.Length
+    for ($i = 0; $i -lt $raw.Length; $i++) {
+      $c = [string]$raw[$i]
+      if ($quote) {
+        if ($c -eq '\' -and $quote.StartsWith($dq)) { $i++; continue }
+        if ($raw.IndexOf($quote, $i, [StringComparison]::Ordinal) -eq $i) {
+          $i += $quote.Length - 1
+          $quote = ''
+        }
+      } elseif ($c -eq '#') {
+        $comment = $raw.Substring($i).TrimEnd()
+        $valueEnd = $i
+        break
+      } elseif ($c -eq $dq -or $c -eq $sq) {
+        $quote = $c
+        if ($raw.IndexOf(($c * 3), $i, [StringComparison]::Ordinal) -eq $i) {
+          $quote = $c * 3
+          $i += 2
+        }
+      } elseif ($c -eq '[' -or $c -eq '{') {
+        $depth++
+      } elseif ($c -eq ']' -or $c -eq '}') {
+        $depth--
+        if ($depth -lt 0) { throw 'config-unreadable' }
+      }
+    }
+    if ($quote.Length -eq 1) { throw 'config-unreadable' }
+    if ($top) {
+      $statement = $raw.Substring(0, $valueEnd)
+      if ($statement -match '^[ \t]*\[') {
+        $inRoot = $false
+        if ($depth -or $quote -or $statement -notmatch '\][ \t]*$') { throw 'config-unreadable' }
+      } elseif ($statement -notmatch '^[ \t]*$' -and $statement -notmatch '=[ \t]*[^ \t]') {
+        throw 'config-unreadable'
+      }
+    }
+    if ($inBlock) { continue }
+    if ($top -and $inRoot) {
+      $m = [regex]::Match($raw, '^[ \t]*(?<key>[a-z_]+|"[a-z_]+"|''[a-z_]+'')[ \t]*=[ \t]*')
+      if ($m.Success) {
+        $key = $m.Groups['key'].Value.Trim([char[]]@([char]34, [char]39))
+        if ($key -cin @('model_provider', 'model', 'model_catalog_json')) {
+          if ($keys.ContainsKey($key) -or $depth -or $quote) { throw 'config-unreadable' }
+          $value = $raw.Substring($m.Length, $valueEnd - $m.Length).TrimEnd()
+          if ($value -cnotmatch '^(?:"(?:[^"\\]|\\.)*"|''[^'']*'')$') { throw 'config-unreadable' }
+          $keys[$key] = @{ Index = $lines.Count; Prefix = $m.Value; Value = $value; Comment = $comment }
+        }
+      }
+    }
+    $lines.Add($raw)
+  }
+  if ($inBlock -or $quote -or $depth) { throw 'config-unreadable' }
+
+  $provider = $keys['model_provider']
+  $modelEntry = $keys['model']
+  $catalog = $keys['model_catalog_json']
+  if ($QueryCatalog) {
+    return $catalog -and $catalog.Value -cin @((ConvertTo-Json -InputObject $QueryCatalog -Compress), ("'" + $QueryCatalog + "'"))
+  }
+  $head = New-Object System.Collections.Generic.List[string]
+  $extraModel = $extraCatalog = ''
+  if ($Clear) {
+    if ($provider -and $provider.Value -cin @('"jieshangai"', "'jieshangai'")) {
+      $lines[$provider.Index] = Remove-TomlAssignment $provider
+      $changed = $true
+    }
+    if ($modelEntry -and (Test-TomlTag $modelEntry.Comment '# jieshangai-model')) {
+      $lines[$modelEntry.Index] = Remove-TomlAssignment $modelEntry '# jieshangai-model'
+      $changed = $true
+    }
+    if ($catalog -and (Test-TomlTag $catalog.Comment '# jieshangai-catalog')) {
+      $lines[$catalog.Index] = Remove-TomlAssignment $catalog '# jieshangai-catalog'
+      $changed = $true
+    }
+    if (-not $changed) { return $Text }
+  } else {
+    if ($provider) {
+      $lines[$provider.Index] = Format-TomlAssignment $provider '"jieshangai"'
+    } else {
+      $head.Add('model_provider = "jieshangai"')
+    }
+    if (-not $modelEntry -and -not $Model) { $Model = $script:DefaultCodexModel }
+    if ($Model) {
+      $literal = '"' + $Model + '"'
+      if ($modelEntry) {
+        $lines[$modelEntry.Index] = Format-TomlAssignment $modelEntry $literal '# jieshangai-model'
+      } elseif ($provider) {
+        $extraModel = 'model = ' + $literal + ' # jieshangai-model'
+      } else {
+        $head.Add('model = ' + $literal + ' # jieshangai-model')
+      }
+    }
+    if ($CatalogPath) {
+      $literal = ConvertTo-Json -InputObject $CatalogPath -Compress
+      if ($catalog) {
+        $lines[$catalog.Index] = Format-TomlAssignment $catalog $literal '# jieshangai-catalog'
+      } elseif ($provider -or $modelEntry) {
+        $extraCatalog = 'model_catalog_json = ' + $literal + ' # jieshangai-catalog'
+      } else {
+        $head.Add('model_catalog_json = ' + $literal + ' # jieshangai-catalog')
+      }
+    } elseif ($ClearCatalog -and $catalog -and (Test-TomlTag $catalog.Comment '# jieshangai-catalog')) {
+      $lines[$catalog.Index] = Remove-TomlAssignment $catalog '# jieshangai-catalog'
+    }
+  }
+  $catalogIndex = [Math]::Max($(if ($provider) { $provider.Index } else { -1 }), $(if ($modelEntry) { $modelEntry.Index } else { -1 }))
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($null -ne $lines[$i]) { $head.Add($lines[$i]) }
+    if ($extraModel -and $i -eq $provider.Index) { $head.Add($extraModel) }
+    if ($extraCatalog -and $i -eq $catalogIndex) { $head.Add($extraCatalog) }
+  }
+  while ($head.Count -gt 0 -and $head[$head.Count - 1] -eq '') { $head.RemoveAt($head.Count - 1) }
+  if (-not $Clear) {
+    $head.Add('')
+    $head.Add($script:MarkerStart)
+    $head.Add('[model_providers.jieshangai]')
+    $head.Add('name = "接上AI"')
+    $head.Add('base_url = "' + $Base + '"')
+    $head.Add('env_key = "JIESHANGAI_CODEX_KEY"')
+    $head.Add('wire_api = "responses"')
+    $head.Add($script:MarkerEnd)
+  }
+  return ($head -join $eol) + $eol
+}
+
+function Remove-UnusedCatalog([string]$Root) {
+  $catalog = Join-Path (Join-Path $Root '.jieshangai') 'codex-catalog.json'
+  if (-not (Test-Path -LiteralPath $catalog -PathType Leaf)) { return }
+  $codex = Join-Path $Root '.codex/config.toml'
+  if (Test-Path -LiteralPath $codex -PathType Leaf) {
+    $text = [IO.File]::ReadAllText($codex)
+    try {
+      if (Edit-CodexText $text -QueryCatalog $catalog) { return }
+    } catch { return }
+  }
+  [IO.File]::Delete($catalog)
 }
 
 # -split on a newline pattern is a no-op in this PowerShell, so use String.Split.
@@ -70,37 +353,45 @@ function Remove-MarkedBlock([string]$Text, [string]$Start, [string]$End) {
   return ($out -join "`n")
 }
 
-function Remove-ProviderLine([string]$Text) {
-  $lines = @(Split-TextLines $Text)
-  $out = New-Object System.Collections.Generic.List[string]
-  foreach ($line in $lines) {
-    $t = $line.TrimEnd("`r")
-    if ($t -match '^\s*model_provider\s*=\s*"jieshangai"\s*$') { continue }
-    if ($t -match '^model[ \t]*=.*# jieshangai-model$') { continue }
-    if ($t -match '^model_catalog_json[ \t]*=.*# jieshangai-catalog$') { continue }
-    $out.Add($t) | Out-Null
-  }
-  return ($out -join "`n")
-}
-
-function Update-MarkedFile([string]$Path, [string]$Start, [string]$End, [bool]$DropProvider) {
-  if (-not (Test-Path -LiteralPath $Path)) { return }
+function Update-MarkedFile([string]$Path, [string]$Start, [string]$End) {
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
   $text = [IO.File]::ReadAllText($Path)
-  # only rewrite files that carry our marks
-  $marked = $false
-  foreach ($l in @(Split-TextLines $Text)) {
-    $t = $l.TrimEnd("`r")
-    if ($t -eq $Start) { $marked = $true; break }
-    if ($DropProvider -and ($t -match '^\s*model_provider\s*=\s*"jieshangai"\s*$' -or $t -match '^model[ \t]*=.*# jieshangai-model$' -or $t -match '^model_catalog_json[ \t]*=.*# jieshangai-catalog$')) { $marked = $true; break }
-  }
-  if (-not $marked) { return }
-  $text = Remove-MarkedBlock $text $Start $End
-  if ($DropProvider) { $text = Remove-ProviderLine $text }
-  $text = $text.TrimEnd("`n") + "`n"  # same as uninstall.sh: trailing blank lines dropped
-  Write-Utf8File $Path $text
+  if ($text.IndexOf($Start, [StringComparison]::Ordinal) -lt 0) { return }
+  $out = (Remove-MarkedBlock $text $Start $End).TrimEnd("`n") + "`n"
+  if ($out -cne $text) { Write-Utf8File $Path $out }
 }
 
-function Remove-ClaudeKeys([string]$Path) {
+function Test-LegacyClaudeOwner($EnvObject, [string]$Path, [string]$Root) {
+  $base = $EnvObject.PSObject.Properties['ANTHROPIC_BASE_URL']
+  if ($null -ne $base) {
+    if ($base.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($base.Value)) { return $false }
+    $url = $base.Value.Trim().TrimEnd('/') -creplace '/v1$', ''
+    $origin = $env:RELAY_SITE_ORIGIN
+    if ([string]::IsNullOrWhiteSpace($origin)) { $origin = 'https://jieshangai.com' }
+    $origin = $origin.Trim().TrimEnd('/') -creplace '/v1$', ''
+    if ($url -ceq $origin) { return $true }
+    $uri = $null
+    if ([Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri)) {
+      return $uri.Scheme -eq 'https' -and -not $uri.UserInfo -and $uri.IsDefaultPort -and $uri.Host -in @('jieshangai.com', 'www.jieshangai.com')
+    }
+    return $false
+  }
+  if ($EnvObject.PSObject.Properties['ANTHROPIC_AUTH_TOKEN']) { return $false }
+  $bak = $Path + '.jieshangai.bak'
+  if ((Test-Path -LiteralPath $bak -PathType Leaf) -and (Get-FileSha $bak) -ne (Get-FileSha $Path)) { return $true }
+  if (-not $EnvObject.PSObject.Properties['ANTHROPIC_API_KEY']) { return $false }
+  $stampPath = Join-Path (Join-Path $Root '.jieshangai') 'install-stamp.json'
+  if (-not (Test-Path -LiteralPath $stampPath -PathType Leaf)) { return $false }
+  try {
+    $stampText = [IO.File]::ReadAllText($stampPath)
+    $stamp = $stampText | ConvertFrom-Json
+    if ($stamp.assistant -ceq 'claude') { return $true }
+    $codex = Join-Path (Join-Path $Root '.codex') 'config.toml'
+    return $stampText.Trim() -ceq '{}' -and (Test-Path -LiteralPath $codex -PathType Leaf) -and [IO.File]::ReadAllText($codex).Contains($script:MarkerStart)
+  } catch { return $false }
+}
+
+function Remove-ClaudeKeys([string]$Path, [bool]$Tracked, [string]$Root) {
   if (-not (Test-Path -LiteralPath $Path)) { return }
   $raw = [IO.File]::ReadAllText($Path)
   if ([string]::IsNullOrWhiteSpace($raw)) { return }
@@ -118,14 +409,19 @@ function Remove-ClaudeKeys([string]$Path) {
     'DISABLE_TELEMETRY',
     'DISABLE_ERROR_REPORTING'
   )
-  if ($data.PSObject.Properties['env'] -and $null -ne $data.env -and -not ($data.env -is [System.Array])) {
-    foreach ($name in $drop) {
-      $prop = $data.env.PSObject.Properties[$name]
-      if ($null -ne $prop) { $data.env.PSObject.Properties.Remove($name) }
+  if (-not $data.PSObject.Properties['env'] -or $data.env -isnot [PSCustomObject]) { return }
+  if (-not $Tracked -and -not (Test-LegacyClaudeOwner $data.env $Path $Root)) { return }
+  $changed = $false
+  foreach ($name in $drop) {
+    $prop = $data.env.PSObject.Properties[$name]
+    if ($null -ne $prop) {
+      $data.env.PSObject.Properties.Remove($name)
+      $changed = $true
     }
-    if (@($data.env.PSObject.Properties).Count -eq 0) {
-      $data.PSObject.Properties.Remove('env')
-    }
+  }
+  if (-not $changed) { return }
+  if (@($data.env.PSObject.Properties).Count -eq 0) {
+    $data.PSObject.Properties.Remove('env')
   }
   $json = ConvertTo-Json -InputObject $data -Depth 100
   Write-Utf8File $Path ($json.TrimEnd() + "`n")
@@ -159,7 +455,9 @@ function Remove-PersistentToolPath {
 
 function Remove-SiteFiles([string]$Root) {
   $dir = Join-Path $Root '.jieshangai'
-  foreach ($name in @('codex.env', 'codex-catalog.json', 'model-prefs.json', 'install-stamp.json', 'install-error.log')) {
+  Remove-UnusedCatalog $Root
+  foreach ($name in $script:SiteFiles) {
+    if ($name -eq 'codex-catalog.json') { continue }
     $path = Join-Path $dir $name
     if (Test-Path -LiteralPath $path) {
       Remove-Item -LiteralPath $path -Force
@@ -178,44 +476,6 @@ function Remove-DirIfEmpty([string]$Dir) {
 
 function Get-FileSha([string]$Path) {
   return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-
-# Older installs wrote absolute keys when the root was spelled unusually; read
-# them as relative so those connections can still be restored.
-function ConvertTo-RelKey([string]$Key) {
-  if (-not [IO.Path]::IsPathRooted($Key)) { return $Key }
-  $full = [IO.Path]::GetFullPath($Key)
-  $root = [IO.Path]::GetFullPath((Get-ConfRoot)).TrimEnd('\', '/')
-  if ($full.StartsWith($root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-    return $full.Substring($root.Length + 1).Replace('\', '/')
-  }
-  return $null
-}
-
-# Manifest entries (string[4]) sorted ordinally by path.
-function Read-ManifestEntries([string]$Path) {
-  $list = New-Object System.Collections.Generic.List[object]
-  if (-not (Test-Path -LiteralPath $Path)) { return ,$list }
-  foreach ($line in [IO.File]::ReadAllText($Path).Split([char]10)) {
-    if ($line -eq '' -or $line.StartsWith('#')) { continue }
-    $f = $line.Split([char]9)
-    if ($f.Count -eq 4) {
-      $f[0] = ConvertTo-RelKey $f[0]
-      if ($null -ne $f[0]) { $list.Add($f) | Out-Null }
-    }
-  }
-  # Sort in place: piping string[] rows through Sort-Object makes Windows
-  # PowerShell 5.1 unroll each row into its four fields, so restore used to
-  # iterate single characters instead of entries.
-  $arr = $list.ToArray()
-  [Array]::Sort($arr, [Comparison[object]]{ param($a, $b) [string]::Compare($a[0], $b[0], $false) })
-  $sorted = New-Object System.Collections.Generic.List[object]
-  foreach ($e in $arr) { $sorted.Add($e) | Out-Null }
-  return ,$sorted
-}
-
-function Join-Rel([string]$Root, [string]$Rel) {
-  return (Join-Path $Root ($Rel.Replace('/', [IO.Path]::DirectorySeparatorChar)))
 }
 
 function Test-Confirmed {
@@ -240,51 +500,70 @@ function Remove-IfLeftEmpty([string]$Path) {
 }
 
 function Invoke-RelayUninstall {
-  $root = (Get-ConfRoot).TrimEnd('\', '/')
+  $root = [IO.Path]::GetFullPath((Get-ConfRoot))
+  Assert-ManagedHome $root
   $site = Join-Path $root '.jieshangai'
   $manifest = Join-Path $site 'backup-manifest.tsv'
-  $entries = Read-ManifestEntries $manifest
+  $entries = Read-Manifest $root
+  $restore = @{}
+  $native = @{}
   $edited = $false
-  foreach ($e in $entries) {
-    if ($e[3] -eq '-') { continue }
-    $p = Join-Rel $root $e[0]
-    if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-FileSha $p) -ne $e[3]) { $edited = $true }
+  foreach ($e in $entries.Values) {
+    $p = Join-Path $root $e[0]
+    $bak = $p + '.jieshangai.bak'
+    $hash = if (Test-Path -LiteralPath $p -PathType Leaf) { Get-FileSha $p } else { '' }
+    if ($e[1] -eq '1' -and $hash -and $hash -eq $e[2]) {
+      $native[$e[0]] = $true
+    } elseif ($e[3] -ne '-' -and $hash -ne $e[3]) {
+      $edited = $true
+    }
+    if ($e[1] -eq '1' -and (Test-Path -LiteralPath $bak -PathType Leaf) -and (Get-FileSha $bak) -eq $e[2]) {
+      $restore[$e[0]] = $bak
+    }
   }
   if ($edited -and -not (Test-Confirmed)) {
     Say $script:DeclinedMsg
     return 1
   }
   Say '正在清掉本站写上的连接……'
-  $claude = Join-Path (Join-Path $root '.claude') 'settings.json'
-  $claudeTracked = $entries.Count -eq 0
-  foreach ($e in $entries) { if ($e[0] -eq '.claude/settings.json') { $claudeTracked = $true } }
-  if ($claudeTracked) {
+  $claude = '.claude/settings.json'
+  if (-not $native.ContainsKey($claude) -and -not $restore.ContainsKey($claude) -and ($entries.ContainsKey($claude) -or -not (Test-Path -LiteralPath $manifest))) {
     try {
-      Remove-ClaudeKeys $claude
+      $tracked = $entries.ContainsKey($claude) -and $entries[$claude][3] -ne '-'
+      Remove-ClaudeKeys (Join-Path $root $claude) $tracked $root
     } catch {
       Say '配置文件读不了，请稍后再试。'
       return 1
     }
   }
-  Update-MarkedFile (Join-Path (Join-Path $root '.codex') 'config.toml') $script:MarkerStart $script:MarkerEnd $true
-  Update-MarkedFile (Join-Path $root '.zshrc') $script:RcStart $script:RcEnd $false
-  Update-MarkedFile (Join-Path $root '.bashrc') $script:RcStart $script:RcEnd $false
-  Remove-SiteFiles $root
-  Clear-CodexEnv
-  Remove-PersistentToolPath
-  $used = $false
-  foreach ($e in $entries) {
-    $p = Join-Rel $root $e[0]
-    $bak = $p + '.jieshangai.bak'
-    if ($e[1] -eq '1' -and (Test-Path -LiteralPath $bak -PathType Leaf) -and (Get-FileSha $bak) -eq $e[2]) {
-      Copy-Item -LiteralPath $bak -Destination $p -Force
-      Remove-Item -LiteralPath $bak -Force
-      $used = $true
-    } elseif ($e[1] -ne '1') {
+  $codex = '.codex/config.toml'
+  $codexPath = Join-Path $root $codex
+  if (-not $native.ContainsKey($codex) -and -not $restore.ContainsKey($codex) -and (Test-Path -LiteralPath $codexPath -PathType Leaf)) {
+    $text = [IO.File]::ReadAllText($codexPath)
+    if ($text.Contains('jieshangai')) {
+      $out = Edit-CodexText $text -Clear
+      if ($out -cne $text) { Write-Utf8File $codexPath $out }
+    }
+  }
+  foreach ($key in @('.zshrc', '.bashrc')) {
+    if (-not $restore.ContainsKey($key) -and -not $native.ContainsKey($key)) {
+      Update-MarkedFile (Join-Path $root $key) $script:RcStart $script:RcEnd
+    }
+  }
+  foreach ($e in $entries.Values) {
+    $p = Join-Path $root $e[0]
+    if ($restore.ContainsKey($e[0])) {
+      Copy-AtomicFile $restore[$e[0]] $p $e[2]
+    } elseif ($e[1] -eq '0') {
       Remove-IfLeftEmpty $p
     }
   }
+  Remove-SiteFiles $root
+  Clear-CodexEnv
+  Remove-PersistentToolPath
   if (Test-Path -LiteralPath $manifest) { Remove-Item -LiteralPath $manifest -Force }
+  foreach ($bak in $restore.Values) { Remove-Item -LiteralPath $bak -Force }
+  $used = $restore.Count -gt 0
   Remove-DirIfEmpty $site
   if ($used) { Say $script:RestoredMsg } else { Say $script:NoBackupMsg }
   return 0
