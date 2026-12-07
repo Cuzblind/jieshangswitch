@@ -156,7 +156,7 @@ copy_file() {
 edit_codex() {
   local file=$1 action=$2 base=${3:-} model=${4:-} catalog=${5:-}
   [ -f "$file" ] || file=/dev/null
-  EDIT_BASE="$base" EDIT_MODEL="$model" EDIT_CATALOG="$catalog" EDIT_LITERAL="$base" LC_ALL=C awk \
+  EDIT_BASE="$base" EDIT_MODEL="$model" EDIT_CATALOG="$catalog" EDIT_CONFIG_DIR="${1%/*}" EDIT_HOME="$CONF_ROOT" LC_ALL=C awk \
     -v action="$action" -v start="$MARKER_START" -v stop="$MARKER_END" \
     -v default_model="${DEFAULT_CODEX_MODEL:-}" -v model_tag='# jieshangai-model' \
     -v catalog_tag='# jieshangai-catalog' -v withdrawn="${CATALOG_STATUS:-}" '
@@ -204,25 +204,66 @@ edit_codex() {
       lines[i] = substr(lines[i],1,RLENGTH) c crs[i]
     }
     function add(line) { out[++n] = line cr }
+    function catalog_value(literal,    body,value,c,i) {
+      body = substr(literal,2,length(literal)-2)
+      if (substr(literal,1,1) == sq) return body
+      for (i = 1; i <= length(body); i++) {
+        c = substr(body,i,1)
+        if (c == "\\") {
+          c = substr(body,++i,1)
+          if (c != "\\" && c != dq) {
+            # Keep the catalog when unable to decode an uncommon escape.
+            bad = 1
+            return ""
+          }
+        }
+        value = value c
+      }
+      return value
+    }
+    function absolute_path(path,    parts,count,i,n,out) {
+      if (substr(path,1,2) == "~/") path = ENVIRON["EDIT_HOME"] substr(path,2)
+      if (substr(path,1,1) != "/") path = ENVIRON["EDIT_CONFIG_DIR"] "/" path
+      count = split(path,parts,"/")
+      for (i = 1; i <= count; i++) {
+        if (parts[i] == "" || parts[i] == ".") continue
+        if (parts[i] == "..") { if (n) n--; continue }
+        parts[++n] = parts[i]
+      }
+      for (i = 1; i <= n; i++) out = out "/" parts[i]
+      return out
+    }
     BEGIN { dq = "\""; sq = sprintf("%c",39); root = 1 }
     {
       raw = $0
       eol = sub(/\r$/, "", raw) ? "\r" : ""
       if (NR == 1) cr = eol
       top = quote == "" && depth == 0
-      if (top && raw == start) {
-        if (skip) bad = 1
-        skip = changed = 1
+      marker = raw
+      sub(/^[ 	]+/, "", marker)
+      sub(/[ 	]+$/, "", marker)
+      if (top && marker == start) {
+        if (block_seen) bad = 1
+        block_seen = skip = changed = 1
+        block_provider = 0
         next
       }
-      if (top && raw == stop && skip) { skip = 0; next }
+      if (top && marker == stop && skip) {
+        if (!block_provider) bad = 1
+        skip = 0
+        next
+      }
       scan(raw)
       if (top) {
         statement = comment_at ? substr(raw,1,comment_at-1) : raw
         if (statement ~ /^[ \t]*\[/) {
           root = 0
           if (depth || quote != "" || statement !~ /\][ \t]*$/) bad = 1
-        } else if (statement !~ /^[ \t]*$/ && statement !~ /=[ \t]*[^ \t]/) {
+          if (skip) {
+            if (block_provider || statement !~ /^[ \t]*\[[ \t]*(model_providers|"model_providers"|\047model_providers\047)[ \t]*\.[ \t]*(jieshangai|"jieshangai"|\047jieshangai\047)[ \t]*\][ \t]*$/) bad = 1
+            block_provider = 1
+          }
+        } else if (statement !~ /^[ \t]*$/ && ((skip && !block_provider) || statement !~ /=[ \t]*[^ \t]/)) {
           bad = 1
         }
       }
@@ -245,9 +286,12 @@ edit_codex() {
     }
     END {
       if (bad || skip || depth || quote != "") exit 1
+      if (action == "validate") exit 0
       p = keys["model_provider"]; m = keys["model"]; c = keys["model_catalog_json"]
       if (action == "references") {
-        exit (c && (values[c] == ENVIRON["EDIT_CATALOG"] || values[c] == ENVIRON["EDIT_LITERAL"])) ? 0 : 3
+        target = c ? catalog_value(values[c]) : ""
+        if (bad) exit 1
+        exit (target != "" && absolute_path(target) == ENVIRON["EDIT_CATALOG"]) ? 0 : 3
       }
       if (action == "clear") {
         if (p && (values[p] == dq "jieshangai" dq || values[p] == sq "jieshangai" sq)) { drop(p,""); changed = 1 }
@@ -292,18 +336,10 @@ edit_codex() {
   ' "$file"
 }
 
-json_quote() {
-  local s=$1
-  s=${s//\\/\\\\}
-  s=${s//\"/\\\"}
-  printf '"%s"' "$s"
-}
-
 remove_unused_catalog() {
-  local root=$1 path="$1/.jieshangai/codex-catalog.json" quoted status
+  local root=$1 path="$1/.jieshangai/codex-catalog.json" status
   [ -f "$path" ] || return 0
-  quoted=$(json_quote "$path") || return 1
-  if edit_codex "$root/.codex/config.toml" references "'$path'" '' "$quoted"; then
+  if edit_codex "$root/.codex/config.toml" references '' '' "$path"; then
     return 0
   else
     status=$?
@@ -360,7 +396,7 @@ strip_rc() {
 }
 
 clean_claude() {
-  local path=$1 tracked=$2
+  local path=$1 recorded_origin=$2
   [ -f "$path" ] || return 0
   if [ ! -s "$path" ]; then
     return 0
@@ -369,7 +405,7 @@ clean_claude() {
     say '暂时没法改配置文件，请稍后再试。'
     exit 1
   fi
-  if ! RELAY_SETTINGS_PATH="$path" RELAY_CLAUDE_TRACKED="$tracked" python3 - <<'PY'
+  if ! RELAY_SETTINGS_PATH="$path" RELAY_RECORDED_ORIGIN="$recorded_origin" python3 - <<'PY'
 import json, os, sys, tempfile
 from urllib.parse import urlsplit
 path = os.environ["RELAY_SETTINGS_PATH"]
@@ -390,40 +426,17 @@ def normalized(url):
     return url[:-3] if url.endswith("/v1") else url
 
 def owned(env):
-    if os.environ["RELAY_CLAUDE_TRACKED"] == "1":
-        return True
-    if "ANTHROPIC_BASE_URL" in env:
-        base = env["ANTHROPIC_BASE_URL"]
-        if not isinstance(base, str) or not base.strip():
-            return False
-        val = normalized(base)
-        try:
-            uri = urlsplit(val)
-        except ValueError:
-            return False
-        origin = normalized(os.environ.get("RELAY_SITE_ORIGIN") or "https://jieshangai.com")
-        return val == origin or (uri.scheme == "https" and uri.netloc.lower() in ("jieshangai.com", "www.jieshangai.com"))
-    if "ANTHROPIC_AUTH_TOKEN" in env:
+    base = env.get("ANTHROPIC_BASE_URL")
+    if not isinstance(base, str) or not base.strip():
         return False
-    backup = path + ".jieshangai.bak"
-    if os.path.isfile(backup):
-        with open(backup, "rb") as fh, open(path, "rb") as current:
-            if fh.read() != current.read():
-                return True
-    if "ANTHROPIC_API_KEY" not in env:
-        return False
-    root = os.path.dirname(os.path.dirname(path))
+    val = normalized(base)
     try:
-        with open(os.path.join(root, ".jieshangai", "install-stamp.json"), encoding="utf-8") as fh:
-            stamp = json.load(fh)
-        if isinstance(stamp, dict) and stamp.get("assistant") == "claude":
-            return True
-        if stamp == {}:
-            with open(os.path.join(root, ".codex", "config.toml"), encoding="utf-8") as fh:
-                return "# jieshangai-provider-start" in fh.read()
-    except (OSError, ValueError):
-        pass
-    return False
+        uri = urlsplit(val)
+    except ValueError:
+        return False
+    configured_origin = os.environ.get("RELAY_SITE_ORIGIN", "").strip() or os.environ.get("RELAY_RECORDED_ORIGIN", "").strip()
+    origin = normalized(configured_origin or "https://jieshangai.com")
+    return val == origin or (uri.scheme == "https" and uri.netloc.lower() in ("jieshangai.com", "www.jieshangai.com"))
 
 tmp = None
 try:
@@ -499,27 +512,54 @@ remove_if_left_empty() {
   esac
 }
 
+valid_claude_json() {
+  have_cmd python3 && python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        sys.exit(0 if isinstance(json.load(source), dict) else 1)
+except (OSError, ValueError):
+    sys.exit(1)
+' "$1"
+}
+
+save_recovery_copy() {
+  local path=$1 copy
+  copy=$(mktemp "$CONF_ROOT/.jieshangai/${path##*/}.recovery.XXXXXX") || return 1
+  if ! cat "$path" >"$copy"; then
+    rm -f "$copy"
+    return 1
+  fi
+}
+
 main() {
-  local root m rel had orig written path bak hash edited=0 used=0 restores='' native='' claude_tracked=0
+  local root m rel had orig written path bak hash edited='' used=0 restores='' native='' claude_tracked=0 recorded_origin=''
   if ! preflight; then
     say '配置文件读不了，请稍后再试。'
     return 1
   fi
   root=$CONF_ROOT
   m="$root/.jieshangai/backup-manifest.tsv"
+  if [ -f "$m" ]; then
+    recorded_origin=$(sed -n '/^# jieshangai Claude origin: /{s///;p;q;}' "$m") || return 1
+  fi
   while IFS=$'\t' read -r rel had orig written; do
     [ -n "$rel" ] || continue
     path="$root/$rel"
     if [ "$rel" = '.claude/settings.json' ]; then
       claude_tracked=1
-      if [ "$written" = '-' ]; then claude_tracked=2; fi
     fi
     hash=-
     if [ -f "$path" ]; then hash=$(file_sha "$path") || return 1; fi
     if [ "$had" = 1 ] && [ "$hash" != '-' ] && [ "$hash" = "$orig" ]; then
       native="$native|$rel|"
     elif [ "$written" != '-' ] && [ "$hash" != "$written" ]; then
-      edited=1
+      edited="$edited|$rel|"
+    elif [ "$written" = '-' ] && [ "$hash" != '-' ]; then
+      case "$rel" in
+        .claude/settings.json) valid_claude_json "$path" || edited="$edited|$rel|" ;;
+        .codex/config.toml) { validate_toml "$path" && edit_codex "$path" validate; } || edited="$edited|$rel|" ;;
+      esac
     fi
     bak="$path.jieshangai.bak"
     if [ "$had" = 1 ] && [ -f "$bak" ]; then
@@ -527,16 +567,35 @@ main() {
       if [ "$hash" = "$orig" ]; then restores="$restores|$rel|"; fi
     fi
   done <<<"$MANIFEST_ROWS"
-  if [ "$edited" = 1 ] && ! confirmed; then
+  if [ -n "$edited" ] && ! confirmed; then
     say "$DECLINED_MSG"
     return 1
   fi
+
+  path="$root/.codex/config.toml"
+  case "$restores$native" in
+    *'|.codex/config.toml|'*) ;;
+    *) if [ -f "$path" ] && grep -qF 'jieshangai' "$path"; then
+         edit_codex "$path" validate || return 1
+       fi ;;
+  esac
+  for rel in .claude/settings.json .codex/config.toml; do
+    case "$edited" in *"|$rel|"*) ;; *) continue ;; esac
+    case "$restores" in *"|$rel|"*) ;; *) continue ;; esac
+    path="$root/$rel"
+    [ -f "$path" ] || continue
+    if [ "$rel" = '.claude/settings.json' ]; then
+      valid_claude_json "$path" || save_recovery_copy "$path" || return 1
+    else
+      { validate_toml "$path" && edit_codex "$path" validate; } || save_recovery_copy "$path" || return 1
+    fi
+  done
 
   say '正在清掉本站写上的连接……'
   case "$restores$native" in
     *'|.claude/settings.json|'*) ;;
     *) if [ "$claude_tracked" -ne 0 ] || [ ! -f "$m" ]; then
-         clean_claude "$root/.claude/settings.json" "$claude_tracked" || return 1
+         clean_claude "$root/.claude/settings.json" "$recorded_origin" || return 1
        fi ;;
   esac
   case "$restores$native" in

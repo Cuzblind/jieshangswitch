@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-const repairFixtureCatalog = `{"models":[{"slug":"fixture-model"}]}`
+const repairFixtureCatalog = `{"models":[{"slug":"fixture-model","display_name":"Fixture model"}]}`
 
 func writeRepairFixture(t *testing.T, p Paths) {
 	t.Helper()
@@ -37,6 +37,22 @@ func requireRepairPlan(t *testing.T, p Paths, issues ...RepairIssue) RepairPlan 
 	return plan
 }
 
+// Simulate a previous writer that recorded its malformed output.
+func recordMalformedWrites(t *testing.T, p Paths, configs map[string]string) {
+	t.Helper()
+	seed(t, p.Root, configs)
+	m, err := p.loadManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, data := range configs {
+		m.Files[key].Written = hashBytes([]byte(data))
+	}
+	if err := m.save(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRepairRestoresOnlyVerifiedParseableOriginals(t *testing.T) {
 	p := Paths{Root: t.TempDir()}
 	const originalClaude = `{"theme":"dark","env":{"ANTHROPIC_API_KEY":"fixture-original-secret"}}`
@@ -44,7 +60,7 @@ func TestRepairRestoresOnlyVerifiedParseableOriginals(t *testing.T) {
 	seed(t, p.Root, map[string]string{claudeKey: originalClaude, codexKey: originalCodex})
 	originals := tree(t, p.Root)
 	writeRepairFixture(t, p)
-	seed(t, p.Root, map[string]string{claudeKey: `{"invalid-fixture-secret":`, codexKey: "["})
+	recordMalformedWrites(t, p, map[string]string{claudeKey: `{"invalid-fixture-secret":`, codexKey: "["})
 	before := tree(t, p.Root)
 
 	claude := RepairIssue{Path: claudeKey, Kind: RepairCorruptLiveRecoverable, Safe: true}
@@ -58,7 +74,9 @@ func TestRepairRestoresOnlyVerifiedParseableOriginals(t *testing.T) {
 	if err != nil || !slices.Equal(result.Applied, []RepairIssue{claude, codex}) || len(result.Review) != 0 {
 		t.Fatalf("apply = %+v, %v", result, err)
 	}
-	before[claudeKey], before[codexKey] = originals[claudeKey], originals[codexKey]
+	mode, _, _ := strings.Cut(before[claudeKey], "\n")
+	before[claudeKey] = mode + "\n" + originalClaude
+	before[codexKey] = originals[codexKey]
 	diffTrees(t, "restore originals without consuming backups", before, tree(t, p.Root))
 	requireRepairPlan(t, p)
 
@@ -72,6 +90,24 @@ func TestRepairRestoresOnlyVerifiedParseableOriginals(t *testing.T) {
 			t.Fatal("repair plan or result disclosed private input")
 		}
 	}
+}
+
+func TestRepairPreservesMalformedUserEdits(t *testing.T) {
+	p := Paths{Root: t.TempDir()}
+	seed(t, p.Root, map[string]string{claudeKey: nativeClaude, codexKey: "model = 'native'\n"})
+	writeRepairFixture(t, p)
+	seed(t, p.Root, map[string]string{claudeKey: `{"new-setting":`, codexKey: "[profiles.new"})
+	before := tree(t, p.Root)
+	want := []RepairIssue{
+		{Path: claudeKey, Kind: RepairUserModifiedConflict},
+		{Path: codexKey, Kind: RepairUserModifiedConflict},
+	}
+	plan := requireRepairPlan(t, p, want...)
+	result, err := ApplySafeRepairs(p.Root, testOrigin, plan)
+	if err != nil || len(result.Applied) != 0 || !slices.Equal(result.Review, want) {
+		t.Fatalf("apply = %+v, %v", result, err)
+	}
+	diffTrees(t, "malformed user edits", before, tree(t, p.Root))
 }
 
 func TestRepairRejectsUnusableBackups(t *testing.T) {
@@ -170,7 +206,11 @@ func TestRepairCodexClearsBrokenManagedCatalog(t *testing.T) {
 	}{
 		{name: "missing"},
 		{name: "invalid-json", payload: `{"fixture-private":`},
-		{name: "invalid-schema", payload: `{"models":[{"display_name":"missing slug"}]}`},
+		{name: "missing-slug", payload: `{"models":[{"display_name":"missing slug"}]}`},
+		{name: "missing-display-name", payload: `{"models":[{"slug":"missing-display-name"}]}`},
+		{name: "blank-display-name", payload: `{"models":[{"slug":"x","display_name":"  "}]}`},
+		{name: "non-string-display-name", payload: `{"models":[{"slug":"x","display_name":42}]}`},
+		{name: "wrong-case-display-name", payload: `{"models":[{"slug":"x","DISPLAY_NAME":"wrong key"}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := Paths{Root: t.TempDir()}
@@ -266,7 +306,7 @@ func TestRepairStalePlanAbortsBeforeAnyWrite(t *testing.T) {
 			p := Paths{Root: t.TempDir()}
 			seed(t, p.Root, map[string]string{claudeKey: `{"theme":"dark"}`})
 			writeRepairFixture(t, p)
-			seed(t, p.Root, map[string]string{claudeKey: "{"})
+			recordMalformedWrites(t, p, map[string]string{claudeKey: "{"})
 			if err := os.Remove(p.CodexCatalog()); err != nil {
 				t.Fatal(err)
 			}

@@ -468,7 +468,7 @@ func TestOldInstallUserWithoutBackup(t *testing.T) {
 	old := map[string]string{
 		".codex/config.toml":             "model_provider = \"jieshangai\"\nmodel = \"o3\"\n[profiles.x]\nfoo = 1\n\n" + MarkerStart + "\n[model_providers.jieshangai]\nbase_url = \"x\"\n" + MarkerEnd + "\n",
 		".bashrc":                        "alias ll='ls -l'\n\n" + RCStart + "\n. x\n" + RCEnd + "\n",
-		".claude/settings.json":          "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"FOO\": \"1\",\n    \"ANTHROPIC_API_KEY\": \"" + testSecret + "\"\n  }\n}\n",
+		".claude/settings.json":          "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"FOO\": \"1\",\n    \"ANTHROPIC_BASE_URL\": \"https://jieshangai.com\",\n    \"ANTHROPIC_API_KEY\": \"" + testSecret + "\"\n  }\n}\n",
 		".jieshangai/codex.env":          "export X=1\n",
 		".jieshangai/install-stamp.json": "{}\n",
 	}

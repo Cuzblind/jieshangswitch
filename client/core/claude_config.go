@@ -2,7 +2,6 @@ package core
 
 import (
 	"bytes"
-	"encoding/json"
 	"net/url"
 	"os"
 	"strings"
@@ -43,55 +42,13 @@ func relayClaudeOrigin(base, origin string) bool {
 		(strings.EqualFold(u.Host, "jieshangai.com") || strings.EqualFold(u.Host, "www.jieshangai.com"))
 }
 
-func (p Paths) ownsLegacyClaude(env *jsonObject, origin string) bool {
-	base, hasBase := env.get("ANTHROPIC_BASE_URL")
-	if value, ok := base.(string); ok && relayClaudeOrigin(value, origin) {
-		return true
-	}
-	_, hasToken := env.get("ANTHROPIC_AUTH_TOKEN")
-	if hasBase || hasToken {
-		return false
-	}
-	if checkContainedFile(p.Root, claudeKey+BackupSuffix) == nil {
-		// A leftover backup after restore can be byte-identical to the live
-		// native config. That pair does not establish ownership.
-		original, backupErr := fileHash(p.ClaudeSettings() + BackupSuffix)
-		current, liveErr := fileHash(p.ClaudeSettings())
-		if backupErr == nil && liveErr == nil && original != current {
-			return true
-		}
-	}
-
-	// The pre-manifest installer used API_KEY and shipped an install stamp.
-	// Only apply this fallback to that legacy shape.
-	if _, apiKey := env.get("ANTHROPIC_API_KEY"); !apiKey {
-		return false
-	}
-	if checkContainedFile(p.Root, ".jieshangai/install-stamp.json") != nil {
-		return false
-	}
-	raw, err := os.ReadFile(p.Stamp())
-	if err != nil {
-		return false
-	}
-	var stamp struct{ Assistant string }
-	if json.Unmarshal(raw, &stamp) != nil {
-		return false
-	}
-	if stamp.Assistant == "claude" {
-		return true
-	}
-	if string(bytes.TrimSpace(raw)) != "{}" || checkContainedFile(p.Root, codexKey) != nil {
-		return false
-	}
-	codex, err := readText(p.CodexConfig())
-	return err == nil && hasLine(codex, MarkerStart)
+func ownsClaudeEnv(env *jsonObject, origin string) bool {
+	base, _ := env.get("ANTHROPIC_BASE_URL")
+	value, _ := base.(string)
+	return relayClaudeOrigin(value, origin)
 }
 
-func (p Paths) clearClaude(tracked, legacy bool, origin string) error {
-	if !tracked && !legacy {
-		return nil
-	}
+func (p Paths) clearClaude(origin string) error {
 	path := p.ClaudeSettings()
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -105,7 +62,7 @@ func (p Paths) clearClaude(tracked, legacy bool, origin string) error {
 		return err
 	}
 	env := claudeEnv(data)
-	if env == nil || (!tracked && !p.ownsLegacyClaude(env, origin)) {
+	if env == nil || !ownsClaudeEnv(env, origin) {
 		return nil
 	}
 	count := env.len()

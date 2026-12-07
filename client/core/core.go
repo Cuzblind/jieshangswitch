@@ -186,9 +186,10 @@ func (p Paths) WriteClaude(o ClaudeOpts) error {
 	if err := m.backupOnce(path); err != nil {
 		return err
 	}
-	if err := writeConfig(path, out, 0o600); err != nil {
+	if err := atomicWrite(path, out, 0o600); err != nil {
 		return err
 	}
+	m.claudeOrigin = origin
 	return m.recordWrite(path, out)
 }
 
@@ -387,7 +388,7 @@ func (p Paths) WriteCodex(o CodexOpts) error {
 	if err := m.recordWrite(path, []byte(out)); err != nil {
 		return err
 	}
-	if o.ClearCatalog && !catalogStillReferenced(out, p.CodexCatalog()) {
+	if o.ClearCatalog && !p.catalogStillReferenced(out) {
 		if err := removeFile(p.CodexCatalog()); err != nil {
 			return err
 		}
@@ -495,15 +496,19 @@ func (p Paths) Clear() error {
 }
 
 func (p Paths) clearFiles(m *manifest, backups map[string]originalBackup, origin string) error {
+	if strings.TrimSpace(origin) == "" {
+		origin = m.claudeOrigin
+	}
 	skip := func(key string) bool {
 		_, restore := backups[key]
 		return restore || m.matchesOriginal(key)
 	}
 	if !skip(claudeKey) {
 		e := m.Files[claudeKey]
-		tracked := e != nil && e.Written != ""
-		if err := p.clearClaude(tracked, e != nil || !m.exists, origin); err != nil {
-			return err
+		if e != nil || !m.exists {
+			if err := p.clearClaude(origin); err != nil {
+				return err
+			}
 		}
 	}
 	if !skip(codexKey) {
@@ -528,7 +533,7 @@ func (p Paths) clearSiteFiles() error {
 			if err != nil {
 				return err
 			}
-			if catalogStillReferenced(text, p.CodexCatalog()) {
+			if p.catalogStillReferenced(text) {
 				continue
 			}
 		}

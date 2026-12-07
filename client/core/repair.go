@@ -114,7 +114,7 @@ func ApplySafeRepairs(home, origin string, plan RepairPlan) (RepairResult, error
 			return result, ErrRepairPlanStale
 		}
 		path := m.abs(key)
-		if err := writeConfig(path, action.after, 0o600); err != nil {
+		if err := writeRepairConfig(key, path, action.after); err != nil {
 			return result, ErrRepairWrite
 		}
 		if action.recordWrite {
@@ -143,11 +143,19 @@ func rollbackRepair(home string, action repairAction) bool {
 		// An external writer now owns the live file.
 		return true
 	}
-	return writeConfig(filepath.Join(home, filepath.FromSlash(key)), action.before, 0o600) == nil
+	return writeRepairConfig(key, filepath.Join(home, filepath.FromSlash(key)), action.before) == nil
+}
+
+func writeRepairConfig(key, path string, data []byte) error {
+	if key == claudeKey {
+		return atomicWrite(path, data, 0o600)
+	}
+	return writeConfig(path, data, 0o600)
 }
 
 func prepareRepairs(home, origin string) (RepairPlan, *manifest, []repairAction, error) {
 	var plan RepairPlan
+	useRecordedOrigin := strings.TrimSpace(origin) == ""
 	origin, err := NormalizeOrigin(origin)
 	if err != nil || strings.TrimSpace(home) == "" {
 		return plan, nil, nil, ErrBadInput
@@ -164,6 +172,9 @@ func prepareRepairs(home, origin string) (RepairPlan, *manifest, []repairAction,
 		return RepairPlan{}, nil, nil, ErrRepairPlanStale
 	}
 	plan.Manifest = configManifestState(m, err)
+	if useRecordedOrigin && m != nil && m.claudeOrigin != "" {
+		origin = m.claudeOrigin
+	}
 	canWrite := plan.Manifest == ConfigValid || plan.Manifest == ConfigMissing
 	var actions []repairAction
 	for i, key := range repairPaths {
@@ -179,7 +190,7 @@ func prepareRepairs(home, origin string) (RepairPlan, *manifest, []repairAction,
 		var kind RepairKind
 		var replacement []byte
 		switch {
-		case state == ConfigMalformed && backupState == ConfigValid &&
+		case state == ConfigMalformed && !edited && backupState == ConfigValid &&
 			entry != nil && entry.HadOriginal && hashBytes(backup) == entry.Original &&
 			canRecoverMalformedConfig(key, live):
 			kind, replacement = RepairCorruptLiveRecoverable, backup
@@ -198,7 +209,7 @@ func prepareRepairs(home, origin string) (RepairPlan, *manifest, []repairAction,
 				})
 				// A surgical repair that exactly reconstructs the previous
 				// write explains the drift. Other changes still need review.
-				if edited && (kind == RepairCorruptLiveRecoverable || hashBytes(replacement) == entry.Written) {
+				if edited && hashBytes(replacement) == entry.Written {
 					edited = false
 				}
 			}
@@ -222,11 +233,11 @@ func canRecoverMalformedConfig(key string, raw []byte) bool {
 }
 
 func repairWriteState(entry *BackupEntry, live []byte) (written, edited bool) {
-	if entry == nil || entry.Written == "" {
+	if entry == nil {
 		return false, false
 	}
 	if live == nil {
-		return false, true
+		return false, entry.Written != ""
 	}
 	sum := hashBytes(live)
 	return sum == entry.Written, sum != entry.Written && (!entry.HadOriginal || sum != entry.Original)
@@ -244,9 +255,7 @@ func planClaudeRepair(live []byte, origin string) (RepairKind, []byte) {
 		return "", nil
 	}
 	secret, _ := token.(string)
-	base, _ := env.get("ANTHROPIC_BASE_URL")
-	url, _ := base.(string)
-	if strings.TrimSpace(secret) == "" || !relayClaudeOrigin(url, origin) {
+	if strings.TrimSpace(secret) == "" || !ownsClaudeEnv(env, origin) {
 		return RepairConflictingEnvKey, nil
 	}
 	env.del("ANTHROPIC_API_KEY")
@@ -265,11 +274,7 @@ func planCodexRepair(p Paths, live []byte) (RepairKind, []byte, repairFingerprin
 	if target == "" {
 		return RepairMissingCatalogTarget, nil, repairFingerprint{}
 	}
-	if strings.HasPrefix(filepath.ToSlash(target), "~/") {
-		target = filepath.Join(p.Root, target[2:])
-	} else if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(p.CodexConfig()), target)
-	}
+	target = p.resolveCodexCatalog(target)
 	rel, err := filepath.Rel(p.Root, target)
 	if err != nil || !filepath.IsLocal(rel) {
 		return "", nil, repairFingerprint{}
@@ -291,14 +296,19 @@ func planCodexRepair(p Paths, live []byte) (RepairKind, []byte, repairFingerprin
 }
 
 func usableCodexCatalog(raw []byte) bool {
-	var catalog struct {
-		Models []struct{ Slug string }
-	}
-	if json.Unmarshal(raw, &catalog) != nil || len(catalog.Models) == 0 {
+	var catalog map[string]any
+	if json.Unmarshal(raw, &catalog) != nil {
 		return false
 	}
-	for _, model := range catalog.Models {
-		if strings.TrimSpace(model.Slug) == "" {
+	models, _ := catalog["models"].([]any)
+	if len(models) == 0 {
+		return false
+	}
+	for _, model := range models {
+		fields, _ := model.(map[string]any)
+		slug, _ := fields["slug"].(string)
+		displayName, _ := fields["display_name"].(string)
+		if strings.TrimSpace(slug) == "" || strings.TrimSpace(displayName) == "" {
 			return false
 		}
 	}

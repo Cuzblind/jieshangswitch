@@ -6,6 +6,7 @@ package core
 //
 // Manifest: ~/.jieshangai/backup-manifest.tsv
 //   line 1: "# jieshangai backup manifest v1"
+//   optional comment recording the Claude origin for fallback cleanup
 //   then one line per touched user file, sorted by path (bytewise):
 //   <path relative to root>\t<had_original 0|1>\t<sha256 of backup|->\t<sha256 of our last write|->
 //
@@ -32,8 +33,9 @@ import (
 )
 
 const (
-	manifestName   = "backup-manifest.tsv"
-	manifestHeader = "# jieshangai backup manifest v1"
+	manifestName       = "backup-manifest.tsv"
+	manifestHeader     = "# jieshangai backup manifest v1"
+	claudeOriginPrefix = "# jieshangai Claude origin: "
 
 	// NoBackupMessage is the exact copy /u prints when no backup was used.
 	NoBackupMessage = "已去掉我们加的设置。如果你以前自己选过模型，需要重新选一次。"
@@ -56,10 +58,11 @@ type BackupEntry struct {
 }
 
 type manifest struct {
-	path   string
-	root   string
-	exists bool
-	Files  map[string]*BackupEntry // key: path relative to Root
+	path         string
+	root         string
+	exists       bool
+	claudeOrigin string
+	Files        map[string]*BackupEntry // key: path relative to Root
 }
 
 func (p Paths) manifestPath() string { return filepath.Join(p.Dir(), manifestName) }
@@ -79,6 +82,12 @@ func (p Paths) loadManifest() (*manifest, error) {
 	m.exists = true
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSuffix(line, "\r")
+		if origin, ok := strings.CutPrefix(line, claudeOriginPrefix); ok && m.claudeOrigin == "" {
+			if _, err := NormalizeOrigin(origin); err == nil {
+				m.claudeOrigin = strings.TrimSpace(origin)
+			}
+			continue
+		}
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -145,6 +154,9 @@ func (m *manifest) save() error {
 	}
 	var b strings.Builder
 	b.WriteString(manifestHeader + "\n")
+	if m.claudeOrigin != "" {
+		b.WriteString(claudeOriginPrefix + m.claudeOrigin + "\n")
+	}
 	dash := func(s string) string {
 		if s == "" {
 			return "-"
@@ -210,7 +222,7 @@ func (m *manifest) recordWrite(path string, data []byte) error {
 
 type RestoreOpts struct {
 	Confirm bool   // required when a tracked file was edited after our write
-	Origin  string // optional Relay origin for identifying legacy Claude installs
+	Origin  string // Relay origin for Claude cleanup when no backup can be used
 }
 
 // FileResult is the per-file outcome of Restore.
@@ -220,11 +232,12 @@ type FileResult struct {
 }
 
 type RestoreReport struct {
-	UsedBackup bool         // overall: true if at least one file was restored from backup
-	Files      []FileResult // one per tracked file, sorted by path
-	Edited     []string     // files changed after our write (need/used Confirm)
-	Restored   []string     // replaced from backup
-	Cleaned    []string     // no usable backup: only our entries removed
+	UsedBackup     bool         // overall: true if at least one file was restored from backup
+	Files          []FileResult // one per tracked file, sorted by path
+	Edited         []string     // files changed after our write (need/used Confirm)
+	Restored       []string     // replaced from backup
+	Cleaned        []string     // no usable backup: only our entries removed
+	RecoveryCopies []string     // private copies of malformed user edits replaced during restore
 }
 
 // Message is the closing line /u prints for this outcome.
@@ -251,6 +264,12 @@ func (m *manifest) edited() []string {
 	for _, k := range m.keys() {
 		e := m.Files[k]
 		if e.Written == "" {
+			if k == claudeKey || k == codexKey {
+				live, state := inspectArtifact(m.root, k)
+				if _, edited := repairWriteState(e, live); state == ConfigMalformed && edited {
+					out = append(out, m.abs(k))
+				}
+			}
 			continue
 		}
 		h, err := fileHash(m.abs(k))
@@ -297,6 +316,23 @@ func (p Paths) Restore(o RestoreOpts) (RestoreReport, error) {
 			backups[key] = *backup
 		}
 	}
+	for _, path := range r.Edited {
+		key := m.key(path)
+		if _, ok := backups[key]; !ok || (key != claudeKey && key != codexKey) {
+			continue
+		}
+		live, state := inspectArtifact(p.Root, key)
+		if state == ConfigUnreadable {
+			return r, ErrConfigUnreadable
+		}
+		if state == ConfigMalformed {
+			copyPath, err := p.saveRecoveryCopy(filepath.Base(path), live)
+			if err != nil {
+				return r, err
+			}
+			r.RecoveryCopies = append(r.RecoveryCopies, copyPath)
+		}
+	}
 	// Validate and clean fallback files before consuming any backups.
 	if err := p.clearFiles(m, backups, o.Origin); err != nil {
 		return r, err
@@ -337,6 +373,25 @@ func (p Paths) Restore(o RestoreOpts) (RestoreReport, error) {
 	}
 	_ = os.Remove(p.Dir())
 	return r, nil
+}
+
+func (p Paths) saveRecoveryCopy(name string, data []byte) (string, error) {
+	copyFile, err := os.CreateTemp(p.Dir(), name+".recovery.*")
+	if err != nil {
+		return "", err
+	}
+	path := copyFile.Name()
+	if _, err = copyFile.Write(data); err == nil {
+		err = copyFile.Sync()
+	}
+	if closeErr := copyFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
 }
 
 type originalBackup struct {

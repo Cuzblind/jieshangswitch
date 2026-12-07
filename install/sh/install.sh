@@ -33,8 +33,10 @@ RC_END='# jieshangai-connection-end'
 MODEL_TAG='# jieshangai-model'
 CATALOG_TAG='# jieshangai-catalog'
 MANIFEST_HEADER='# jieshangai backup manifest v1'
+CLAUDE_ORIGIN_PREFIX='# jieshangai Claude origin: '
 REPORT_TOKEN=''
 REPORT_ORIGIN=''
+INSTALL_LOCK=''
 
 say() { printf '%s\n' "$*"; }
 
@@ -47,7 +49,7 @@ conf_root() {
 }
 
 
-# Validate paths before reading a manifest or touching any managed file.
+# Check paths before touching managed files.
 check_contained_file() {
   local path=$1 parent=${1%/*}
   if [ "$parent" != "$CONF_ROOT" ]; then
@@ -75,7 +77,6 @@ resolve_managed_path() {
   esac
   case "$key" in
     .claude/settings.json|.codex/config.toml|.bashrc|.zshrc)
-      check_contained_file "$CONF_ROOT/$key" || return 1
       printf '%s\n' "$key" ;;
     *) return 1 ;;
   esac
@@ -106,22 +107,75 @@ manifest_lines() {
   done <<<"$rows"
 }
 
-preflight() {
-  local name path
+set_conf_root() {
   CONF_ROOT=$(conf_root) || return 1
   case "$CONF_ROOT" in /*) ;; *) CONF_ROOT="$PWD/$CONF_ROOT" ;; esac
   if [ -d "$CONF_ROOT" ]; then
     CONF_ROOT=$(cd -P -- "$CONF_ROOT" && pwd -P) || return 1
   fi
   CONF_ROOT=${CONF_ROOT%/}
-  for name in .claude/settings.json .codex/config.toml .bashrc .zshrc; do
-    path="$CONF_ROOT/$name"
+}
+
+preflight() {
+  local agent=$1 name path selected=() shared=(backup-manifest.tsv install-stamp.json install-error.log)
+  case "$agent" in
+    claude) selected=("$CONF_ROOT/.claude/settings.json") ;;
+    codex)
+      selected=("$CONF_ROOT/.codex/config.toml" "$(pick_rc)")
+      shared+=(codex.env)
+      if [ -n "$CATALOG_CODEX_JSON" ] || [ "$CATALOG_STATUS" = 'withdrawn' ]; then
+        shared+=(codex-catalog.json)
+      fi
+      ;;
+  esac
+  for path in ${selected[@]+"${selected[@]}"}; do
     check_contained_file "$path" && check_contained_file "$path.jieshangai.bak" || return 1
   done
-  for name in backup-manifest.tsv codex.env codex-catalog.json model-prefs.json install-stamp.json install-error.log; do
+  for name in "${shared[@]}"; do
     check_contained_file "$CONF_ROOT/.jieshangai/$name" || return 1
   done
   MANIFEST_ROWS=$(manifest_lines "$CONF_ROOT/.jieshangai/backup-manifest.tsv") || return 1
+}
+
+release_install_lock() {
+  if [ -n "$INSTALL_LOCK" ]; then
+    rmdir "$INSTALL_LOCK/owner.$$" 2>/dev/null && rmdir "$INSTALL_LOCK" 2>/dev/null || true
+    INSTALL_LOCK=''
+  fi
+}
+
+acquire_install_lock() {
+  local lock="$CONF_ROOT/.jieshangai/install.lock" attempt owner pid
+  mkdir -p "${lock%/*}" || return 1
+  trap release_install_lock EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  for ((attempt = 0; attempt < 300; attempt++)); do
+    if mkdir -- "$lock" 2>/dev/null; then
+      if ! mkdir -- "$lock/owner.$$"; then
+        rmdir "$lock" 2>/dev/null || true
+        return 1
+      fi
+      INSTALL_LOCK=$lock
+      return 0
+    fi
+    [ -d "$lock" ] && [ ! -L "$lock" ] || return 1
+    # An empty lock may still be initializing. Reap only a known dead
+    # owner's directory, then let its successful remover reap the lock.
+    for owner in "$lock"/owner.*; do
+      [ -d "$owner" ] && [ ! -L "$owner" ] || continue
+      pid=${owner##*.}
+      case "$pid" in ''|0|*[!0-9]*) continue ;; esac
+      if ! kill -0 "$pid" 2>/dev/null && have_cmd ps; then
+        if ! ps -p "$pid" -o pid= >/dev/null 2>&1 && rmdir -- "$owner" 2>/dev/null; then
+          rmdir -- "$lock" 2>/dev/null || true
+        fi
+      fi
+    done
+    sleep 0.1
+  done
+  return 1
 }
 
 file_mode() {
@@ -516,15 +570,24 @@ manifest_get() {
 }
 
 manifest_put() {
-  local m rows
+  local m rows origin_line=''
   m=$(manifest_path) || return 1
-  mkdir -p "${m%/*}" || return 1
+  MANIFEST_ROWS=$(manifest_lines "$m") || return 1
+  if [ -n "${5:-}" ]; then
+    origin_line="$CLAUDE_ORIGIN_PREFIX$5"
+  elif [ -f "$m" ]; then
+    origin_line=$(sed -n '/^# jieshangai Claude origin: /{p;q;}' "$m") || return 1
+  fi
   rows=$(
     printf '%s\n' "$MANIFEST_ROWS" | awk -F '\t' -v k="$1" 'NF && $1 != k' &&
     printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"
   ) || return 1
   rows=$(printf '%s\n' "$rows" | LC_ALL=C sort) || return 1
-  printf '%s\n%s\n' "$MANIFEST_HEADER" "$rows" | write_file "$m" 600 || return 1
+  {
+    printf '%s\n' "$MANIFEST_HEADER"
+    if [ -n "$origin_line" ]; then printf '%s\n' "$origin_line"; fi
+    printf '%s\n' "$rows"
+  } | write_file "$m" 600 || return 1
   MANIFEST_ROWS=$rows
 }
 
@@ -549,7 +612,7 @@ record_write() {
   line=$(manifest_get "$rel") || return 1
   IFS=$'\t' read -r rel had orig written <<<"$line" || return 1
   written=$(file_sha "$f") || return 1
-  manifest_put "$rel" "$had" "$orig" "$written"
+  manifest_put "$rel" "$had" "$orig" "$written" "${2:-}"
 }
 
 shell_quote() {
@@ -611,11 +674,10 @@ try:
             env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = m_haiku
     data["env"] = env
     out = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    mode = os.stat(path).st_mode & 0o777 if os.path.isfile(path) else 0o600
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path), prefix=".settings.", delete=False) as fh:
         tmp = fh.name
         fh.write(out)
-    os.chmod(tmp, mode)
+    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 except Exception:
     sys.exit(1)
@@ -626,7 +688,7 @@ PY
     then
       return 1
     fi
-    record_write "$path"
+    record_write "$path" "$base"
     return
   fi
   if [ -e "$path" ]; then
@@ -648,7 +710,7 @@ PY
 }
 EOF
   [ "$?" -eq 0 ] || return 1
-  record_write "$path"
+  record_write "$path" "$base"
 }
 
 json_quote() {
@@ -663,7 +725,7 @@ json_quote() {
 edit_codex() {
   local file=$1 action=$2 base=${3:-} model=${4:-} catalog=${5:-}
   [ -f "$file" ] || file=/dev/null
-  EDIT_BASE="$base" EDIT_MODEL="$model" EDIT_CATALOG="$catalog" EDIT_LITERAL="$base" LC_ALL=C awk \
+  EDIT_BASE="$base" EDIT_MODEL="$model" EDIT_CATALOG="$catalog" EDIT_CONFIG_DIR="${1%/*}" EDIT_HOME="$CONF_ROOT" LC_ALL=C awk \
     -v action="$action" -v start="$MARKER_START" -v stop="$MARKER_END" \
     -v default_model="${DEFAULT_CODEX_MODEL:-}" -v model_tag='# jieshangai-model' \
     -v catalog_tag='# jieshangai-catalog' -v withdrawn="${CATALOG_STATUS:-}" '
@@ -711,25 +773,66 @@ edit_codex() {
       lines[i] = substr(lines[i],1,RLENGTH) c crs[i]
     }
     function add(line) { out[++n] = line cr }
+    function catalog_value(literal,    body,value,c,i) {
+      body = substr(literal,2,length(literal)-2)
+      if (substr(literal,1,1) == sq) return body
+      for (i = 1; i <= length(body); i++) {
+        c = substr(body,i,1)
+        if (c == "\\") {
+          c = substr(body,++i,1)
+          if (c != "\\" && c != dq) {
+            # Keep the catalog when unable to decode an uncommon escape.
+            bad = 1
+            return ""
+          }
+        }
+        value = value c
+      }
+      return value
+    }
+    function absolute_path(path,    parts,count,i,n,out) {
+      if (substr(path,1,2) == "~/") path = ENVIRON["EDIT_HOME"] substr(path,2)
+      if (substr(path,1,1) != "/") path = ENVIRON["EDIT_CONFIG_DIR"] "/" path
+      count = split(path,parts,"/")
+      for (i = 1; i <= count; i++) {
+        if (parts[i] == "" || parts[i] == ".") continue
+        if (parts[i] == "..") { if (n) n--; continue }
+        parts[++n] = parts[i]
+      }
+      for (i = 1; i <= n; i++) out = out "/" parts[i]
+      return out
+    }
     BEGIN { dq = "\""; sq = sprintf("%c",39); root = 1 }
     {
       raw = $0
       eol = sub(/\r$/, "", raw) ? "\r" : ""
       if (NR == 1) cr = eol
       top = quote == "" && depth == 0
-      if (top && raw == start) {
-        if (skip) bad = 1
-        skip = changed = 1
+      marker = raw
+      sub(/^[ 	]+/, "", marker)
+      sub(/[ 	]+$/, "", marker)
+      if (top && marker == start) {
+        if (block_seen) bad = 1
+        block_seen = skip = changed = 1
+        block_provider = 0
         next
       }
-      if (top && raw == stop && skip) { skip = 0; next }
+      if (top && marker == stop && skip) {
+        if (!block_provider) bad = 1
+        skip = 0
+        next
+      }
       scan(raw)
       if (top) {
         statement = comment_at ? substr(raw,1,comment_at-1) : raw
         if (statement ~ /^[ \t]*\[/) {
           root = 0
           if (depth || quote != "" || statement !~ /\][ \t]*$/) bad = 1
-        } else if (statement !~ /^[ \t]*$/ && statement !~ /=[ \t]*[^ \t]/) {
+          if (skip) {
+            if (block_provider || statement !~ /^[ \t]*\[[ \t]*(model_providers|"model_providers"|\047model_providers\047)[ \t]*\.[ \t]*(jieshangai|"jieshangai"|\047jieshangai\047)[ \t]*\][ \t]*$/) bad = 1
+            block_provider = 1
+          }
+        } else if (statement !~ /^[ \t]*$/ && ((skip && !block_provider) || statement !~ /=[ \t]*[^ \t]/)) {
           bad = 1
         }
       }
@@ -754,7 +857,9 @@ edit_codex() {
       if (bad || skip || depth || quote != "") exit 1
       p = keys["model_provider"]; m = keys["model"]; c = keys["model_catalog_json"]
       if (action == "references") {
-        exit (c && (values[c] == ENVIRON["EDIT_CATALOG"] || values[c] == ENVIRON["EDIT_LITERAL"])) ? 0 : 3
+        target = c ? catalog_value(values[c]) : ""
+        if (bad) exit 1
+        exit (target != "" && absolute_path(target) == ENVIRON["EDIT_CATALOG"]) ? 0 : 3
       }
       if (action == "clear") {
         if (p && (values[p] == dq "jieshangai" dq || values[p] == sq "jieshangai" sq)) { drop(p,""); changed = 1 }
@@ -800,10 +905,9 @@ edit_codex() {
 }
 
 remove_unused_catalog() {
-  local root=$1 path="$1/.jieshangai/codex-catalog.json" quoted status
+  local root=$1 path="$1/.jieshangai/codex-catalog.json" status
   [ -f "$path" ] || return 0
-  quoted=$(json_quote "$path") || return 1
-  if edit_codex "$root/.codex/config.toml" references "'$path'" '' "$quoted"; then
+  if edit_codex "$root/.codex/config.toml" references '' '' "$path"; then
     return 0
   else
     status=$?
@@ -966,10 +1070,6 @@ finish_codex() {
 
 main() {
   local agent='' token='' secret='' root origin cli_state found installed_now base rc
-  if ! preflight; then
-    say '配置文件读不了，请稍后再试。'
-    return 1
-  fi
   agent=$(lower "$(trim "${RELAY_AGENT:-}")")
   token=$(trim "${RELAY_TOKEN:-}")
   if [ -n "${1:-}" ]; then
@@ -979,6 +1079,10 @@ main() {
   fill_from_raw "${RELAY_QUERY:-}"
   fill_from_raw "${QUERY_STRING:-}"
 
+  if ! set_conf_root || ! preflight "$agent"; then
+    say '配置文件读不了，请稍后再试。'
+    return 1
+  fi
   if [ -z "$agent" ] && [ -z "$token" ]; then
     log_code 'missing-input'
     say '这行命令不完整，回到网页重新复制一次。'
@@ -1086,6 +1190,10 @@ main() {
   report 3 running
   say '正在把连接写好……'
   fetch_install_catalog "$origin" "$secret" "$agent" "$root"
+  if ! acquire_install_lock || ! preflight "$agent"; then
+    say '配置文件读不了，请稍后再试。'
+    return 1
+  fi
   if [ "$agent" = 'claude' ]; then
     if ! write_claude_settings "$root/.claude/settings.json" "$origin" "$secret"; then
       say '写连接的时候出错了。回到网页看看下一步，或打开帮助页联系我们。'
@@ -1123,6 +1231,7 @@ main() {
       exit 1
     fi
   fi
+  release_install_lock
 
   if [ "$cli_state" = 'failed' ]; then
     log_code 'cli-install-failed'

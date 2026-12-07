@@ -3,6 +3,8 @@ package core
 import (
 	"cmp"
 	"encoding/json"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -280,7 +282,29 @@ func tomlQuote(s string) string {
 
 func modelLine(model string) string { return "model = " + tomlQuote(model) + " " + ModelTag }
 
-func catalogStillReferenced(text, path string) bool {
+func (p Paths) resolveCodexCatalog(target string) string {
+	if strings.HasPrefix(filepath.ToSlash(target), "~/") {
+		return filepath.Join(p.Root, target[2:])
+	}
+	if !filepath.IsAbs(target) {
+		return filepath.Join(filepath.Dir(p.CodexConfig()), target)
+	}
+	return filepath.Clean(target)
+}
+
+func (p Paths) catalogStillReferenced(text string) bool {
 	doc, err := parseCodex(text)
-	return err != nil || doc.root[catalogKey] == path
+	if err != nil {
+		return true
+	}
+	target, _ := doc.root[catalogKey].(string)
+	if target == "" {
+		return false
+	}
+	resolved, resolveErr := filepath.Abs(p.resolveCodexCatalog(target))
+	managed, managedErr := filepath.Abs(p.CodexCatalog())
+	if resolveErr != nil || managedErr != nil {
+		return true
+	}
+	return resolved == managed || (runtime.GOOS == "windows" && strings.EqualFold(resolved, managed))
 }

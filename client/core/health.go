@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // ConfigState is the result of reading and parsing a local config artifact.
@@ -64,6 +65,9 @@ func InspectConfigHealth(home, origin string) ConfigHealth {
 	defer configMu.Unlock()
 	p := Paths{Root: home}
 	m, err := p.loadManifest()
+	if m != nil && strings.TrimSpace(origin) == "" {
+		origin = m.claudeOrigin
+	}
 	report := ConfigHealth{Manifest: configManifestState(m, err)}
 	for _, key := range managedKeys {
 		live, state := inspectArtifact(home, key)
@@ -101,8 +105,7 @@ func InspectConfigHealth(home, origin string) ConfigHealth {
 					_, hasKey := env.get("ANTHROPIC_API_KEY")
 					_, hasToken := env.get("ANTHROPIC_AUTH_TOKEN")
 					report.ClaudeAuthConflict = hasKey && hasToken
-					if (entry != nil && entry.Written != "" && !f.Edited &&
-						(!entry.HadOriginal || hashBytes(live) != entry.Original)) || p.ownsLegacyClaude(env, origin) {
+					if ownsClaudeEnv(env, origin) {
 						f.Owner = OwnerRelay
 					}
 				}

@@ -178,7 +178,8 @@ func TestRestoreRecoversCorruptLiveConfig(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			seed(t, p.Root, map[string]string{claudeKey: "{garbled", codexKey: "[garbled"})
+			corrupt := map[string]string{claudeKey: "{garbled\x00\r\n", codexKey: "[garbled\r\n"}
+			seed(t, p.Root, corrupt)
 			before := tree(t, p.Root)
 			if err := engine.restore(t, p, false); err == nil {
 				t.Fatal("corrupt user edits must still prompt")
@@ -187,7 +188,21 @@ func TestRestoreRecoversCorruptLiveConfig(t *testing.T) {
 			if err := engine.restore(t, p, true); err != nil {
 				t.Fatal(err)
 			}
-			diffTrees(t, "confirmed corrupt config restore", initial, tree(t, p.Root))
+			after := tree(t, p.Root)
+			for key, original := range corrupt {
+				pattern := filepath.Join(p.Dir(), filepath.Base(key)+".recovery.*")
+				copies, err := filepath.Glob(pattern)
+				if err != nil || len(copies) != 1 {
+					t.Fatalf("recovery copies for %s: %v, %v", key, copies, err)
+				}
+				raw, err := os.ReadFile(copies[0])
+				if err != nil || string(raw) != original {
+					t.Fatalf("recovery copy lost current bytes for %s: %v", key, err)
+				}
+				assertPOSIXMode(t, copies[0], 0o600)
+				delete(after, ".jieshangai/"+filepath.Base(copies[0]))
+			}
+			diffTrees(t, "confirmed corrupt config restore", initial, after)
 		})
 	}
 }
