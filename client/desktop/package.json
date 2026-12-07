@@ -15,7 +15,9 @@
     "test": "vitest run",
     "build:engine": "node scripts/build-engine.mjs",
     "smoke:engine": "node scripts/smoke-engine.mjs",
-    "verify:source": "node scripts/verify-source.mjs"
+    "verify:source": "node scripts/verify-source.mjs",
+    "verify:contract": "node scripts/verify-contract.mjs",
+    "test:release": "node --test ../../scripts/release-scripts.test.mjs"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.2.5",

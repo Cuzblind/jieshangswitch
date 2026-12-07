@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -62,16 +63,8 @@ func InspectConfigHealth(home, origin string) ConfigHealth {
 	configMu.Lock()
 	defer configMu.Unlock()
 	p := Paths{Root: home}
-	report := ConfigHealth{Manifest: ConfigMissing}
 	m, err := p.loadManifest()
-	switch {
-	case errors.Is(err, ErrConfigUnreadable):
-		report.Manifest = ConfigMalformed
-	case err != nil:
-		report.Manifest = ConfigUnreadable
-	case m.exists:
-		report.Manifest = ConfigValid
-	}
+	report := ConfigHealth{Manifest: configManifestState(m, err)}
 	for _, key := range managedKeys {
 		live, state := inspectArtifact(home, key)
 		backup, backupConfig := inspectArtifact(home, key+BackupSuffix)
@@ -129,6 +122,19 @@ func InspectConfigHealth(home, origin string) ConfigHealth {
 	return report
 }
 
+func configManifestState(m *manifest, err error) ConfigState {
+	switch {
+	case errors.Is(err, ErrConfigUnreadable):
+		return ConfigMalformed
+	case err != nil:
+		return ConfigUnreadable
+	case m.exists:
+		return ConfigValid
+	default:
+		return ConfigMissing
+	}
+}
+
 func inspectArtifact(home, rel string) ([]byte, ConfigState) {
 	if checkContainedFile(home, rel) != nil {
 		return nil, ConfigUnreadable
@@ -142,6 +148,9 @@ func inspectArtifact(home, rel string) ([]byte, ConfigState) {
 	}
 	switch rel {
 	case claudeKey, claudeKey + BackupSuffix:
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return raw, ConfigMalformed
+		}
 		_, err = readClaudeObject(raw)
 	case codexKey, codexKey + BackupSuffix:
 		_, err = parseCodex(string(raw))

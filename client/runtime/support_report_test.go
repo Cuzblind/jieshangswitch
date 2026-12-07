@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"jieshangai/client/core"
 )
 
 type countedDiagnosticReader struct {
@@ -45,6 +47,7 @@ func TestDiagnosticTailReadsBoundedCompleteRecords(t *testing.T) {
 
 func BenchmarkSupportReportWithDiagnostics(b *testing.B) {
 	root := b.TempDir()
+	b.Setenv("RELAY_HOME", root)
 	dir := filepath.Join(root, "diagnostics")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		b.Fatal(err)
@@ -65,6 +68,7 @@ func BenchmarkSupportReportWithDiagnostics(b *testing.B) {
 }
 
 func TestSupportDiagnosticsDoNotHoldStateLock(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
 	started, release := make(chan struct{}), make(chan struct{})
 	a := NewDesktop(Env{InstallDiagnostics: func(agent string) string {
 		if agent == "claude" {
@@ -89,5 +93,49 @@ func TestSupportDiagnosticsDoNotHoldStateLock(t *testing.T) {
 	case <-changed:
 	case <-time.After(time.Second):
 		t.Fatal("slow diagnostic I/O blocked state changes")
+	}
+}
+
+func TestSupportReportIncludesRedactedConfigHealth(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("RELAY_HOME", home)
+	const origin = "https://fixture-private-relay.test"
+	const originalSecret = "fixture-original-credential"
+	const liveAPIKey = "fixture-conflicting-credential"
+	const malformedSecret = "fixture-malformed-config-credential"
+	p := core.Paths{Root: home}
+	if err := os.MkdirAll(filepath.Dir(p.ClaudeSettings()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.ClaudeSettings(), []byte(`{"env":{"ANTHROPIC_API_KEY":"`+originalSecret+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WriteClaude(core.ClaudeOpts{Origin: origin, Secret: fakeKey}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WriteCodex(core.CodexOpts{Origin: origin, Secret: fakeKey, SkipShellEnv: true}); err != nil {
+		t.Fatal(err)
+	}
+	claude := `{"env":{"ANTHROPIC_BASE_URL":"` + origin + `","ANTHROPIC_AUTH_TOKEN":"` + fakeKey + `","ANTHROPIC_API_KEY":"` + liveAPIKey + `"}}`
+	if err := os.WriteFile(p.ClaudeSettings(), []byte(claude), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.CodexConfig(), []byte("bad = "+malformedSecret+"\n["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := NewDesktop(Env{Origin: origin, OSLabel: "Fixture OS"}, "fixture-version")
+	want := "config_health: manifest=valid claude=valid claude_backup=verified/valid codex=malformed codex_backup=none/missing claude_auth_conflict=true"
+	// DesktopState.Report is consumed by the Diagnostics Hub and clipboard
+	// action, while supportReport also serves the legacy support view.
+	for _, report := range []string{a.supportReport(), a.DesktopState().Report} {
+		if !strings.Contains(report, want) || !strings.Contains(report, "fixture-version") {
+			t.Fatalf("unexpected support report: %q", report)
+		}
+		for _, private := range []string{home, origin, fakeKey, originalSecret, liveAPIKey, malformedSecret} {
+			if strings.Contains(report, private) {
+				t.Fatal("report disclosed private config input")
+			}
+		}
 	}
 }

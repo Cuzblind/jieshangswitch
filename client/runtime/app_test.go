@@ -248,6 +248,10 @@ func TestBadLinkAndConflictAndCLI(t *testing.T) {
 	gw := httptest.NewServer(g.handler())
 	defer gw.Close()
 	a, _ := testApp(t, gw)
+	// Install the hooks before connecting. Recheck can refresh CLI status
+	// in the background after it publishes the success view.
+	a.env.FindCLI = func(agent string) bool { return agent == "claude" }
+	a.env.InstallCLI = func(string) error { return os.ErrPermission }
 	a.HandleURL("jieshangai://install?agent=claude")
 	if v := a.getView(); v.Line != "没收到网页发来的连接。" || v.Button != "回网页再点一次" || v.Action != "open-web" {
 		t.Fatalf("%+v", v)
@@ -269,8 +273,6 @@ func TestBadLinkAndConflictAndCLI(t *testing.T) {
 		t.Fatalf("%+v", v)
 	}
 	// CLI cannot be installed → 客服
-	a.env.FindCLI = func(string) bool { return false }
-	a.env.InstallCLI = func(string) error { return os.ErrPermission }
 	a.act("install-cli-run", "codex")
 	if v := waitIdle(t, a); v.Line != "没能自动装上。重新打开接上AI，再试一次。" || v.Button != "再试一次" || v.Action != "install-cli" { // D30
 		t.Fatalf("%+v", v)

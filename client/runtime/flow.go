@@ -1856,13 +1856,32 @@ func (a *App) supportReport() string {
 	a.mu.Lock()
 	diag := a.diagLocked()
 	a.mu.Unlock()
-	// Installer logs live on disk; collecting them must not hold the lock
-	// needed by cancellation, progress and the rest of the desktop state.
-	report := "你好，我在用「接上AI」时遇到了问题。\n\n" + strings.Join(diag, "\n")
-	if a.env.InstallDiagnostics != nil {
-		report += "\n\n安装诊断（不含密钥）：\n" + a.env.InstallDiagnostics("claude") + "\n" + a.env.InstallDiagnostics("codex")
+	// Config and installer diagnostics both read from disk outside a.mu.
+	var report strings.Builder
+	report.WriteString("你好，我在用「接上AI」时遇到了问题。\n\n")
+	report.WriteString(strings.Join(diag, "\n"))
+	health := core.InspectConfigHealth(homeDir(), a.origin)
+	fmt.Fprintf(&report, "\n\nconfig_health: manifest=%s", health.Manifest)
+	for _, file := range health.Files {
+		var agent string
+		switch file.Path {
+		case ".claude/settings.json":
+			agent = "claude"
+		case ".codex/config.toml":
+			agent = "codex"
+		default:
+			continue
+		}
+		fmt.Fprintf(&report, " %s=%s %s_backup=%s/%s", agent, file.Config, agent, file.Backup, file.BackupConfig)
 	}
-	return report
+	fmt.Fprintf(&report, " claude_auth_conflict=%t", health.ClaudeAuthConflict)
+	if a.env.InstallDiagnostics != nil {
+		report.WriteString("\n\n安装诊断（不含密钥）：\n")
+		report.WriteString(a.env.InstallDiagnostics("claude"))
+		report.WriteByte('\n')
+		report.WriteString(a.env.InstallDiagnostics("codex"))
+	}
+	return report.String()
 }
 
 // Staff-only commands (M10): same shape as the web copy / INSTALL-COMMANDS.md.
