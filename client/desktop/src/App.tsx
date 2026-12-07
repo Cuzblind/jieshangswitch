@@ -38,6 +38,7 @@ import { MenuItem } from "@/components/ui/menu-item";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { FluidHoverHighlight } from "@/components/fluid-hover-highlight";
 import { AssistantCard } from "@/components/AssistantCard";
+import { CommandPalette } from "@/components/CommandPalette";
 import { ModelsPage } from "@/components/ModelsPage";
 import { PromptsPanel } from "@/components/PromptsPanel";
 import { McpPanel } from "@/components/McpPanel";
@@ -55,6 +56,8 @@ import { useTheme } from "@/lib/theme";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
+import { buildCommands, type CommandIntent, type Page } from "@/lib/command-palette";
+import { workDirKind } from "@/lib/diagnostics";
 import { useTranslation } from "react-i18next";
 import {
   desktopAction,
@@ -95,7 +98,6 @@ export const agents = [
   },
 ];
 
-type Page = "home" | "usage" | "models" | "skills" | "mcp" | "prompts" | "settings";
 const pages: { page: Page; icon: typeof House; title: string; subtitle: string }[] = [
   { page: "home", icon: House, title: "你的助手，准备好就能出发", subtitle: "安装、接上、切换线路与测试对话，在这里一次完成。" },
   { page: "usage", icon: BarChart3, title: "用量与日志", subtitle: "查看真实消费金额、Token 用量、年度活跃度与最近请求记录。" },
@@ -619,6 +621,19 @@ function DesktopShell() {
     }
   }
 
+  function executeCommand(intent: CommandIntent) {
+    switch (intent.kind) {
+      case "page": return go(intent.page);
+      case "action": return void act(intent.action, intent.agent);
+      case "tier": return void switches.run(intent.agent, { kind: "tier", tier: intent.tier });
+      case "directory": return void selectWorkDir(intent.path);
+      case "theme": return setMode(intent.mode);
+      case "balance": return void refreshBalance();
+      case "update": return void checkClientUpdate();
+      case "copy-report": return void copy("copy-report", "诊断信息");
+    }
+  }
+
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(""), 3000);
@@ -861,6 +876,12 @@ function DesktopShell() {
               联系客服
             </Button>
           )}
+          <CommandPalette
+            commands={buildCommands({ state, busy, switching, unavailable, installing, balanceLoading, clientChecking })}
+            blocked={modal || !!clientUpdate}
+            os={state?.os}
+            onExecute={executeCommand}
+          />
           <button
             type="button"
             disabled={clientChecking || clientUpdating}
@@ -1090,7 +1111,7 @@ function DesktopShell() {
                 {anyConnected && state?.workDir && (() => {
                   const fullDir = state.workDir;
                   const shortDir = fullDir.split(/[\\/]/).filter(Boolean).pop() || fullDir;
-                  const isDefaultWorkDir = /[\\/](接上AI工作区|jieshangai-workspace)[\\/]?$/.test(fullDir);
+                  const isDefaultWorkDir = workDirKind(fullDir) === "default";
                   const recents = (state.recentDirs ?? []).filter((d) => d && d !== fullDir);
                   const basenameCounts = new Map<string, number>();
                   for (const dir of [fullDir, ...recents]) {
@@ -1315,16 +1336,12 @@ function DesktopShell() {
             <SettingsPage
               mode={mode}
               setMode={setMode}
-              version={state?.version}
+              state={state}
               availableVersion={availableVersion}
               clientChecking={clientChecking}
               clientUpdating={clientUpdating}
-              toolChecking={!!state?.toolUpdates?.checking}
-              toolError={state?.toolUpdates?.error}
-              checkedAt={state?.toolUpdates?.checkedAt}
               installing={installing}
               disabled={busy || unavailable}
-              report={state?.report}
               reportCopied={copied === "诊断信息"}
               onClientUpdate={() => void checkClientUpdate()}
               onToolUpdates={() => void act("check-updates")}

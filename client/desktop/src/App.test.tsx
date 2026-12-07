@@ -360,6 +360,45 @@ describe("desktop assistant flow", () => {
     expect(screen.queryByRole("button", { name: "关闭提示" })).toBeNull();
   });
 
+  it("never replaces the newer connection's tier or feedback with a late switch reply", async () => {
+    const user = userEvent.setup();
+    const tiers = [
+      { name: "economy", label: "省钱" },
+      { name: "balanced", label: "均衡" },
+      { name: "stable", label: "稳定" },
+    ];
+    const snapshot = (connectionEpoch: number, revision: number, tier: string): DesktopState => {
+      const base = fixture();
+      return { ...base, connectionEpoch, revision, statuses: [{ ...base.statuses[0], tier, tiers }, base.statuses[1]] };
+    };
+    api.state.mockResolvedValue(snapshot(1, 1, "balanced"));
+    let finishPrevious!: (state: DesktopState) => void;
+    let finishCurrent!: (state: DesktopState) => void;
+    api.switchTier
+      .mockImplementationOnce(() => new Promise((resolve) => { finishPrevious = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishCurrent = resolve; }));
+
+    render(<App />);
+    const group = await screen.findByRole("group", { name: "Claude Code 线路档位" });
+    await user.click(within(group).getByRole("button", { name: "省钱" }));
+    const [progress] = api.subscribe.mock.calls[0];
+    act(() => progress(snapshot(2, 2, "balanced")));
+    await user.click(within(group).getByRole("button", { name: "稳定" }));
+    expect(api.switchTier.mock.calls).toEqual([["claude", "economy"], ["claude", "stable"]]);
+
+    await act(async () => finishCurrent({
+      ...snapshot(2, 3, "stable"),
+      view: { screen: "home", agent: "claude", switchStatus: "done", notice: "当前连接已切到稳定线路。" },
+    }));
+    await act(async () => finishPrevious({
+      ...snapshot(1, 4, "economy"),
+      view: { screen: "home", agent: "claude", switchStatus: "done", notice: "旧连接已切到省钱线路。" },
+    }));
+    expect(within(group).getByRole("button", { name: "稳定" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("当前连接已切到稳定线路。")).toBeVisible();
+    expect(screen.queryByText("旧连接已切到省钱线路。")).not.toBeInTheDocument();
+  });
+
   it("checks an unconfirmed tier and retries local sync across pages without another tier change", async () => {
     const initial = fixture();
     initial.statuses[0].tier = "balanced";
@@ -590,6 +629,102 @@ describe("desktop assistant flow", () => {
     await userEvent.click(screen.getByRole("button", { name: "设置" }));
     await userEvent.click(await screen.findByRole("button", { name: "复制诊断信息" }));
     expect(api.action).toHaveBeenCalledWith("copy-report");
+  });
+
+  it("previews and copies the same structured, redacted JSON diagnostics while retaining the native copy action", async () => {
+    const user = userEvent.setup();
+    const base = fixture();
+    const installerLog = JSON.stringify({
+      at: "2026-11-02T10:00:00Z", agent: "claude", component: "cli", stage: "npm", source: "official",
+      result: "failed at C:\\Users\\secret-user", output: "Cookie: session=private-session-value\nAuthorization: Bearer bare-api-key-value",
+    });
+    api.state.mockResolvedValue({
+      ...base,
+      statuses: [{ ...base.statuses[0], configured: true }, { ...base.statuses[1], configured: false }],
+      tools: [
+        {
+          agent: "claude", cliInstalled: true, cliVersion: "2.1.234", guiInstalled: true, guiVersion: "1.2.3",
+          guiAvailable: true, workspace: { state: "restart", detail: "password=workspace-password" },
+        },
+        { agent: "codex", cliInstalled: false, guiInstalled: false, guiAvailable: true, inspected: false },
+      ],
+      accountLabel: "private-account@example.com",
+      workspace: { kind: "team", label: "private-team", teamId: 123456 },
+      workDir: "/Users/secret-user/Documents/private-research",
+      recentDirs: ["C:\\Users\\secret-user\\private-research"],
+      toolUpdates: { checking: false, error: "token=update-token", checkedAt: "2026-11-02T10:00:00Z" },
+      report: [
+        "上次检查：没装上",
+        "出错原因：没能自动装上助手",
+        "Set-Cookie: session=private-session-value",
+        "api_key=bare-api-key-value",
+        "https://example.invalid/?token=query-token",
+        JSON.stringify({ log: installerLog }, null, 2),
+      ].join("\n"),
+    });
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    render(<App />);
+    await screen.findByText("余额 ¥12.30");
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    const health = screen.getByRole("region", { name: "系统健康" });
+    for (const value of ["0.2.0-beta.1", "Windows", "已连接", "已安装 · 2.1.234", "已安装 · 1.2.3", "已配置",
+      "未配置", "等待系统重启", "使用自定义目录", "团队工作区", "检查失败"]) {
+      expect(within(health).getByText(value)).toBeVisible();
+    }
+    expect(screen.getByText("⌘K / Ctrl+K")).toBeVisible();
+    await user.click(screen.getByText("预览脱敏诊断数据"));
+    const preview = screen.getByText(/"schemaVersion": 1/);
+    expect(preview).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "导出 JSON 诊断包" }));
+    expect(await screen.findByText("已复制 JSON 诊断包")).toBeVisible();
+    expect(writeText).toHaveBeenCalledOnce();
+    const json = writeText.mock.calls[0][0];
+    expect(json).toBe(preview.textContent);
+    expect(JSON.parse(json)).toMatchObject({
+      schemaVersion: 1, engine: "ready", workspace: "team", workDir: "custom",
+      report: {
+        lastCheck: "没装上",
+        failure: "没能自动装上助手",
+        installerEvents: [{ agent: "claude", component: "cli", stage: "npm", source: "official", result: "failed" }],
+      },
+    });
+    for (const secret of ["secret-user", "private-research", "private-account", "private-team", "123456",
+      "private-session-value", "bare-api-key-value", "workspace-password", "update-token", "query-token"]) {
+      expect(screen.getByRole("region", { name: "设置" })).not.toHaveTextContent(secret);
+      expect(json).not.toContain(secret);
+    }
+    expect(api.action).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "复制诊断信息" }));
+    expect(api.action).toHaveBeenCalledWith("copy-report");
+    writeText.mockRestore();
+  });
+
+  it("downloads the JSON bundle when clipboard access fails", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("clipboard unavailable"));
+    const createObjectURL = vi.fn<(blob: Blob) => string>(() => "blob:diagnostics");
+    vi.stubGlobal("URL", Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL: vi.fn() }));
+    let filename: string | undefined;
+    const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      filename = this.download;
+    });
+    try {
+      render(<App />);
+      await screen.findByText("余额 ¥12.30");
+      await user.click(screen.getByRole("button", { name: "设置" }));
+      await user.click(screen.getByRole("button", { name: "导出 JSON 诊断包" }));
+
+      expect(await screen.findByText("已开始下载 JSON 诊断包")).toBeVisible();
+      expect(filename).toBe("jieshangai-diagnostics.json");
+      expect(createObjectURL.mock.calls[0][0]).toBeInstanceOf(Blob);
+      expect(createObjectURL.mock.calls[0][0].type).toBe("application/json");
+      expect(api.action).not.toHaveBeenCalled();
+    } finally {
+      writeText.mockRestore();
+      download.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("keeps CLI launch usable while GUI is downloading in the background", async () => {

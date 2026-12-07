@@ -25,7 +25,11 @@ function scopeOf(state?: DesktopState) {
 
 export function useAssistantSwitches(state: DesktopState | undefined, blocked: boolean, applyState: (s: DesktopState) => void) {
   const [entries, setEntries] = useState<Partial<Record<Agent, SwitchFeedback>>>({});
-  const active = useRef(new Map<Agent, { scope: string; timer?: number; pending: boolean }>());
+  const requestRef = useRef(0);
+  const active = useRef(new Map<Agent, { sequence: number; scope: string; timer?: number; pending: boolean }>());
+  const scope = scopeOf(state);
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
   useEffect(() => {
     const requests = active.current;
     return () => {
@@ -33,7 +37,6 @@ export function useAssistantSwitches(state: DesktopState | undefined, blocked: b
       requests.clear();
     };
   }, []);
-  const scope = scopeOf(state);
   function forAgent(agent: Agent) {
     return entries[agent]?.scope === scope ? entries[agent] : undefined;
   }
@@ -42,15 +45,21 @@ export function useAssistantSwitches(state: DesktopState | undefined, blocked: b
     const previous = active.current.get(agent);
     if (blocked || (previous?.scope === scope && previous.pending)) return;
     window.clearTimeout(previous?.timer);
-    const request = { scope, pending: true, timer: undefined as number | undefined };
+    const request = { sequence: ++requestRef.current, scope, pending: true, timer: undefined as number | undefined };
     active.current.set(agent, request);
     const option = state?.statuses.find((s) => s.agent === agent)?.tiers?.find((t) => choice.kind === "tier" && t.name === choice.tier);
     const target = choice.kind === "tier" ? (option?.label || choice.tier) + "线路" : choice.model || "原版 Claude";
     const label = operation === "check-tier" ? "正在确认当前线路…" : operation === "sync-catalog" ? "正在同步模型清单…" : `正在切换到${target}…`;
     const base = { scope, choice, operation, previousCatalog: state?.catalogs?.[agent] };
+    const ownsFeedback = () => active.current.get(agent) === request && scopeRef.current === scope;
     function show(phase: SwitchFeedback["phase"], message: string, nextOperation = operation) {
-      if (active.current.get(agent) !== request) return;
+      if (!ownsFeedback()) return;
       setEntries((current) => ({ ...current, [agent]: { ...base, phase, message, operation: nextOperation } }));
+    }
+    function clear() {
+      if (!ownsFeedback()) return;
+      setEntries((current) => ({ ...current, [agent]: undefined }));
+      active.current.delete(agent);
     }
     show("pending", "");
     request.timer = window.setTimeout(() => show("slow", label), 300);
@@ -58,21 +67,25 @@ export function useAssistantSwitches(state: DesktopState | undefined, blocked: b
       const next = operation !== "apply" ? await desktopAction(operation, agent)
         : choice.kind === "tier" ? await desktopSwitchTier(agent, choice.tier)
         : await desktopSelectModel(agent, { model: choice.model, mode: choice.mode, tier: choice.tier });
-      applyState(next);
-      if (active.current.get(agent) !== request) return;
       window.clearTimeout(request.timer);
+      if (!ownsFeedback()) return;
       const result = next.view;
+      // The native bridge returns a shared snapshot. A different assistant's
+      // view (or a different connection) cannot confirm this operation.
+      if (scopeOf(next) !== scope || result.screen !== "home" || (result.agent && result.agent !== agent)) {
+        clear();
+        return;
+      }
+      // A whole-state reply belongs to the latest switch. Independent
+      // assistants may still finish and show their own local feedback.
+      if (request.sequence === requestRef.current) applyState(next);
       if (result.switchStatus === "check-tier" || result.switchStatus === "sync-catalog") {
         show("error", result.notice || "请重新确认切换结果。", result.switchStatus);
       } else if (result.switchStatus === "retry") {
         show("error", result.notice || "切换失败，请重试。");
       } else {
         show("done", result.notice || "已切换。");
-        request.timer = window.setTimeout(() => {
-          if (active.current.get(agent) !== request) return;
-          setEntries((current) => ({ ...current, [agent]: undefined }));
-          active.current.delete(agent);
-        }, 4500);
+        request.timer = window.setTimeout(clear, 4500);
       }
     } catch (error) {
       window.clearTimeout(request.timer);
