@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
- * Bump or verify the 接上AI desktop client version across all 5 source files
- * atomically so Tauri, Cargo.lock, package.json, and the Go engine never drift.
+ * Bump or verify the 接上AI desktop client version across all 5 source files.
  *
  * Usage:
  *   node scripts/bump-client-version.mjs --check
@@ -9,10 +8,19 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+export function normalizeVersion(raw) {
+  const version = String(raw).trim().replace(/^v/, "");
+  const match = SEMVER_RE.exec(version);
+  if (!match || match[1]?.split(".").some(part => /^0\d+$/.test(part))) {
+    throw new Error(`Invalid client version "${raw}" (expected e.g. 0.2.0-beta.12 or 1.0.0)`);
+  }
+  return version;
+}
 
 const FILES = [
   {
@@ -50,11 +58,11 @@ const FILES = [
   {
     rel: "client/desktop/src-tauri/Cargo.toml",
     read(text) {
-      const m = /^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m.exec(text);
+      const m = /^\[package\](?:(?!^\[)[\s\S])*?^version\s*=\s*"([^"]+)"/m.exec(text);
       return m ? m[1] : "";
     },
     write(text, version) {
-      const re = /(^\[package\][\s\S]*?^version\s*=\s*")([^"]+)(")/m;
+      const re = /(^\[package\](?:(?!^\[)[\s\S])*?^version\s*=\s*")([^"]+)(")/m;
       if (!re.test(text)) {
         throw new Error("Could not locate [package] version in Cargo.toml");
       }
@@ -91,12 +99,37 @@ const FILES = [
   },
 ];
 
-function readVersions() {
+function versionRecords(readText) {
   return FILES.map((entry) => {
-    const abs = path.join(repoRoot, entry.rel);
-    const text = fs.readFileSync(abs, "utf8");
-    const version = entry.read(text);
-    return { ...entry, abs, text, version };
+    const text = readText(entry.rel);
+    return { ...entry, text, version: entry.read(text) };
+  });
+}
+
+export function checkVersions(readText) {
+  const records = versionRecords(readText);
+  const version = records[0].version;
+  let valid = false;
+  try {
+    valid = normalizeVersion(version) === version;
+  } catch {
+    // Report the value and location of every invalid or mismatched source.
+  }
+  if (!valid || records.some(record => record.version !== version)) {
+    const details = records.map(record => `  - ${record.rel}: ${record.version || "<missing>"}`);
+    throw new Error(`Client desktop version mismatch across files:\n${details.join("\n")}`);
+  }
+  return version;
+}
+
+export function prepareVersionBump(readText, requestedVersion) {
+  const version = normalizeVersion(requestedVersion);
+  return versionRecords(readText).map(record => {
+    const nextText = record.write(record.text, version);
+    if (record.read(nextText) !== version) {
+      throw new Error(`Could not set version in ${record.rel}`);
+    }
+    return { rel: record.rel, previousVersion: record.version, text: record.text, nextText, version };
   });
 }
 
@@ -106,54 +139,38 @@ function main() {
     console.log("Usage:");
     console.log("  node scripts/bump-client-version.mjs --check");
     console.log("  node scripts/bump-client-version.mjs <version>   (e.g. 0.2.0-beta.12)");
-    process.exit(arg ? 0 : 1);
-  }
-
-  const records = readVersions();
-
-  if (arg === "--check") {
-    const unique = new Set(records.map((r) => r.version));
-    if (unique.size !== 1 || !records[0].version || !SEMVER_RE.test(records[0].version)) {
-      console.error("Error: client desktop version mismatch across files:");
-      for (const r of records) {
-        console.error(`  - ${r.rel}: ${r.version || "<missing>"}`);
-      }
-      process.exit(1);
-    }
-    console.log(`[ok] All ${records.length} client version files match: ${records[0].version}`);
+    process.exitCode = arg ? 0 : 1;
     return;
   }
 
-  const nextVersion = arg.replace(/^v/, "");
-  if (!SEMVER_RE.test(nextVersion)) {
-    console.error(`Error: invalid SemVer version "${arg}" (expected e.g. 0.2.0-beta.12 or 1.0.0)`);
-    process.exit(1);
+  const readText = rel => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  if (arg === "--check") {
+    console.log(`[ok] All ${FILES.length} client version files match: ${checkVersions(readText)}`);
+    return;
   }
 
-  // Prepare all replacements in memory first so we never leave partial updates.
-  const prepared = records.map((r) => ({
-    ...r,
-    nextText: r.write(r.text, nextVersion),
-  }));
+  const prepared = prepareVersionBump(readText, arg);
 
-  for (const r of prepared) {
-    if (r.nextText !== r.text) {
-      fs.writeFileSync(r.abs, r.nextText, "utf8");
-      console.log(`[updated] ${r.rel}: ${r.version} -> ${nextVersion}`);
+  for (const { rel, text, nextText, previousVersion, version } of prepared) {
+    if (nextText !== text) {
+      fs.writeFileSync(path.join(repoRoot, rel), nextText, "utf8");
+      console.log(`[updated] ${rel}: ${previousVersion} -> ${version}`);
     } else {
-      console.log(`[unchanged] ${r.rel}: ${nextVersion}`);
+      console.log(`[unchanged] ${rel}: ${version}`);
     }
   }
 
-  // Re-verify all files read back identically.
-  const verified = readVersions();
-  if (verified.some((r) => r.version !== nextVersion)) {
-    console.error("Error: post-write verification failed.");
-    process.exit(1);
-  }
+  const nextVersion = checkVersions(readText);
   console.log(`\n[done] Client version synced to ${nextVersion}.`);
   console.log(`Next: commit & push, then run GitHub Action "接上AI Desktop" or push tag:`);
   console.log(`  git tag client-v${nextVersion} && git push origin client-v${nextVersion}`);
 }
 
-main();
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  try {
+    main();
+  } catch (error) {
+    console.error(`Error: ${error.message}`);
+    process.exitCode = 1;
+  }
+}

@@ -7,6 +7,7 @@
  * CI collector names from `client/desktop/scripts/collect-installer.mjs`
  * (`jieshangai-win-x64.exe`, `jieshangai-win-arm64.exe`, `jieshangai-mac-arm64.app.tar.gz`,
  * `jieshangai-mac-x64.app.tar.gz`, plus matching `.sig` files).
+ * Unversioned names require a sibling latest.fragment.json from the same build.
  *
  * Fail-closed by default: refuses to overwrite `latest.json` if any required platform
  * (darwin-aarch64, darwin-x86_64, windows-x86_64, windows-aarch64) is missing unless
@@ -21,8 +22,18 @@
  *     [--notes "本次更新说明"] \
  *     [--allow-partial]
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { normalizeVersion } from "./bump-client-version.mjs";
+
+const SPECS = [
+  { os: "mac", arch: "arm64", key: "darwin-aarch64", env: "CLIENT_DL_MAC" },
+  { os: "mac", arch: "x64", key: "darwin-x86_64", env: "CLIENT_DL_MAC_OTHER" },
+  { os: "win", arch: "x64", key: "windows-x86_64", env: "CLIENT_DL_WIN" },
+  { os: "win", arch: "arm64", key: "windows-aarch64", env: "CLIENT_DL_WIN_OTHER" },
+];
 
 function parseArgs(argv) {
   const args = {};
@@ -80,137 +91,184 @@ function atomicWriteUTF8(dst, content) {
   fs.renameSync(tmp, dst);
 }
 
-function nonEmptyFile(filePath) {
+function uniqueArtifact(candidates, label) {
+  if (candidates.length > 1) {
+    throw new Error(`Duplicate ${label}: ${candidates.map(file => file.src).join(", ")}`);
+  }
+  return candidates[0];
+}
+
+function requirePayload(file) {
+  const stat = fs.statSync(file);
+  if (!stat.isFile() || stat.size === 0) throw new Error(`Empty or invalid payload: ${file}`);
+}
+
+function validateVersion(file, spec, version, signature) {
+  const name = path.basename(file);
+  const stem = name.replace(/(?:\.app\.tar\.gz|\.nsis\.zip|\.msi\.zip|\.dmg|\.exe)$/i, "");
+  // Raw Tauri names use underscores around the version. Published names use
+  // the platform suffix. The collector drops the version and supplies a fragment.
+  const versionStem = stem.replace(/(?:_(?:aarch64|arm64|x86_64|x64)(?:-setup)?|-(?:darwin|windows|mac|win)-(?:aarch64|arm64|x86_64|x64)(?:-offline|-update)?)$/i, "");
+  const namedVersion = /(?:^|[_ -])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(versionStem)?.[1];
+  if (namedVersion && namedVersion !== version) {
+    throw new Error(`Version mismatch in ${file}: found ${namedVersion}, expected ${version}`);
+  }
+
+  const fragmentPath = path.join(path.dirname(file), "latest.fragment.json");
+  if (!fs.existsSync(fragmentPath)) {
+    if (!namedVersion) throw new Error(`Missing version in filename or metadata: ${file}`);
+    return;
+  }
+
+  let fragment;
   try {
-    return fs.statSync(filePath).size > 0;
-  } catch {
-    return false;
+    fragment = JSON.parse(fs.readFileSync(fragmentPath, "utf8"));
+  } catch (error) {
+    throw new Error(`Invalid metadata in ${fragmentPath}: ${error.message}`);
+  }
+  if (fragment?.version !== version) {
+    throw new Error(`Version mismatch in ${fragmentPath}: found ${fragment?.version}, expected ${version}`);
+  }
+  const platform = fragment.platforms?.[spec.key];
+  if (!platform) throw new Error(`Missing ${spec.key} metadata in ${fragmentPath}`);
+  if (signature !== undefined) {
+    const url = URL.parse(platform.url);
+    if (!url || path.posix.basename(url.pathname) !== name) {
+      throw new Error(`Payload filename mismatch for ${spec.key} in ${fragmentPath}: expected ${name}`);
+    }
+    if (platform.signature !== signature) {
+      throw new Error(`Signature mismatch for ${spec.key} in ${fragmentPath}`);
+    }
   }
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
-  const version = String(args.version || "").trim().replace(/^v/, "");
-  const origin = String(args.origin || "https://jieshangai.com").trim().replace(/\/+$/, "");
-  const inDir = path.resolve(String(args.in || "./artifacts"));
-  const outDir = path.resolve(String(args.out || "./deploy/client-dist"));
-  const notes = String(args.notes || `接上AI v${version} 稳定性与体验优化`).trim();
-  const allowPartial = Boolean(args["allow-partial"]);
-
-  if (!version) {
-    console.error("Error: --version is required (e.g. --version 0.2.0-beta.11)");
-    process.exit(1);
-  }
-  if (!fs.existsSync(inDir)) {
-    console.error(`Error: input directory does not exist: ${inDir}`);
-    process.exit(1);
-  }
-
+export function selectArtifacts(inDir, version, { allowPartial = false } = {}) {
   const files = walkFiles(inDir).map(src => ({
     src,
     arch: artifactArch(src, inDir),
     name: path.basename(src).toLowerCase(),
   }));
-  const downloadsDir = path.join(outDir, "downloads");
-  const updatesDir = path.join(outDir, "updates", "stable");
-  const specs = [
-    { os: "mac", arch: "arm64", key: "darwin-aarch64", env: "CLIENT_DL_MAC" },
-    { os: "mac", arch: "x64", key: "darwin-x86_64", env: "CLIENT_DL_MAC_OTHER" },
-    { os: "win", arch: "x64", key: "windows-x86_64", env: "CLIENT_DL_WIN" },
-    { os: "win", arch: "arm64", key: "windows-aarch64", env: "CLIENT_DL_WIN_OTHER" },
-  ];
-
-  // Validate every required input before touching the published release.
-  const stagedInstallers = [];
-  const stagedPlatforms = [];
+  const installers = [];
+  const updaters = [];
   const offlineInstallers = {};
-  const missingInstallers = [];
-  const missingPlatforms = [];
-  for (const spec of specs) {
+  const missing = [];
+  for (const spec of SPECS) {
     const candidates = files.filter(file => file.arch === spec.arch);
     const installerExt = spec.os === "mac" ? ".dmg" : ".exe";
-    const installer = candidates.find(file => !file.name.endsWith("-update.exe") && file.name.endsWith(installerExt) && nonEmptyFile(file.src));
+    const isLight = file => file.name.endsWith("-update.exe");
+    const installer = uniqueArtifact(
+      candidates.filter(file => file.name.endsWith(installerExt) && !isLight(file)),
+      `${spec.key} installer`,
+    );
+    const light = spec.os === "win" ? uniqueArtifact(
+      candidates.filter(isLight), `${spec.key} lightweight updater`,
+    ) : undefined;
     if (installer) {
-      const destName = `jieshangai-${version}-${spec.os}-${spec.arch}${installerExt}`;
-      const light = candidates.find(file => file.name.endsWith("-update.exe") && nonEmptyFile(file.src) && nonEmptyFile(`${file.src}.sig`));
-      if (spec.os === "win" && light) {
-        const offlineName = destName.replace(/\.exe$/, "-offline.exe");
-        stagedInstallers.push({ spec, src: installer.src, destName: offlineName, offline: true });
+      requirePayload(installer.src);
+      validateVersion(installer.src, spec, version);
+      const fileName = `jieshangai-${version}-${spec.os}-${spec.arch}${installerExt}`;
+      if (light) {
+        installers.push({ spec, src: installer.src, fileName: fileName.replace(/\.exe$/, "-offline.exe"), offline: true });
         offlineInstallers[spec.arch] = true;
       }
-      stagedInstallers.push({ spec, src: light && spec.os === "win" ? light.src : installer.src, destName });
+      installers.push({ spec, src: (light ?? installer).src, fileName });
     } else {
-      missingInstallers.push(spec.env);
+      missing.push(`missing installer: ${spec.env}`);
     }
 
     const extensions = spec.os === "mac" ? [".app.tar.gz"] : [".exe", ".nsis.zip", ".msi.zip"];
-    const bundles = candidates.filter(file => extensions.some(ext => file.name.endsWith(ext)) && nonEmptyFile(file.src));
-    const signed = bundles.find(file => file.name.endsWith("-update.exe") && nonEmptyFile(`${file.src}.sig`)) ?? bundles.find(file => nonEmptyFile(`${file.src}.sig`));
-    if (!signed) {
-      missingPlatforms.push(`${spec.key} (${bundles.length ? "missing signature" : "missing payload"})`);
+    // Windows CI produces a signed full installer and a signed lightweight
+    // updater. Once the explicit updater exists, the full EXE has its own role.
+    const bundles = candidates.filter(file => extensions.some(ext => file.name.endsWith(ext)));
+    const separateUpdater = light || (bundles.length > 1 && installer && !fs.existsSync(`${installer.src}.sig`));
+    const bundle = uniqueArtifact(bundles.filter(file => !separateUpdater || file !== installer), `${spec.key} updater`);
+    if (!bundle) {
+      missing.push(`missing updater: ${spec.key} (missing payload)`);
       continue;
     }
-    const sigSrc = `${signed.src}.sig`;
+    requirePayload(bundle.src);
+    const sigSrc = `${bundle.src}.sig`;
+    if (!fs.existsSync(sigSrc) && bundle === installer) {
+      missing.push(`missing updater: ${spec.key} (missing signature ${sigSrc})`);
+      continue;
+    }
+    if (!fs.existsSync(sigSrc) || !fs.statSync(sigSrc).isFile()) {
+      throw new Error(`Missing signature: ${sigSrc}`);
+    }
     const signature = fs.readFileSync(sigSrc, "utf8").trim();
-    if (!signature) {
-      missingPlatforms.push(`${spec.key} (empty .sig)`);
-      continue;
-    }
-    const extension = extensions.find(ext => signed.name.endsWith(ext));
-    const fileName = `jieshangai-${version}-${spec.key}${extension}`;
-    stagedPlatforms.push({ spec, src: signed.src, sigSrc, signature, fileName });
+    if (!signature) throw new Error(`Empty signature: ${sigSrc}`);
+    validateVersion(bundle.src, spec, version, signature);
+    const extension = extensions.find(ext => bundle.name.endsWith(ext));
+    updaters.push({ spec, src: bundle.src, signature, fileName: `jieshangai-${version}-${spec.key}${extension}` });
   }
 
-  if (stagedPlatforms.length === 0) {
-    console.error("Error: no signed updater bundles found; refusing to overwrite latest.json.");
-    for (const m of missingPlatforms) console.error(`  - ${m}`);
-    process.exit(1);
+  if (updaters.length === 0 || (!allowPartial && missing.length > 0)) {
+    throw new Error(`Incomplete release artifacts:\n${missing.map(item => `  - ${item}`).join("\n")}`);
   }
-  if (!allowPartial && (missingPlatforms.length > 0 || missingInstallers.length > 0)) {
-    console.error("Error: incomplete release artifacts (pass --allow-partial only for dev tests):");
-    for (const m of missingInstallers) console.error(`  - missing installer: ${m}`);
-    for (const m of missingPlatforms) console.error(`  - missing updater:   ${m}`);
-    console.error("Existing latest.json (if any) was NOT modified.");
-    process.exit(1);
-  }
-
-  fs.mkdirSync(downloadsDir, { recursive: true });
-  fs.mkdirSync(updatesDir, { recursive: true });
-
-  const envLines = [];
-  for (const { spec, src, destName, offline } of stagedInstallers) {
-    copyFile(src, path.join(downloadsDir, destName));
-    const url = `${origin}/client-dist/downloads/${destName}`;
-    if (!offline) envLines.push(`${spec.env}=${url}`);
-    console.log(`[ok] installer ${spec.env} -> ${destName}`);
-  }
-
-  const platforms = {};
-  for (const { spec, src, sigSrc, signature, fileName } of stagedPlatforms) {
-    copyFile(src, path.join(updatesDir, fileName));
-    copyFile(sigSrc, path.join(updatesDir, `${fileName}.sig`));
-    platforms[spec.key] = {
-      signature,
-      url: `${origin}/client-dist/updates/stable/${fileName}`,
-    };
-    console.log(`[ok] updater ${spec.key} -> ${fileName}`);
-  }
-
-  const manifest = {
-    version,
-    notes,
-    pub_date: new Date().toISOString(),
-    platforms,
-    offlineInstallers,
-  };
-  const manifestPath = path.join(updatesDir, "latest.json");
-  atomicWriteUTF8(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-  console.log(`\n[done] Atomically wrote ${manifestPath} (${Object.keys(platforms).length} platform(s))`);
-
-  if (envLines.length > 0) {
-    console.log("\nPaste into deploy/.env (then run `docker compose up -d web`):");
-    for (const line of envLines) console.log(line);
-  }
+  return { installers, updaters, offlineInstallers };
 }
 
-main();
+export function buildManifest({ version, notes, origin, updaters, offlineInstallers, publishedAt }) {
+  const platforms = Object.fromEntries(updaters.map(({ spec, signature, fileName }) => [
+    spec.key, { signature, url: `${origin}/client-dist/updates/stable/${fileName}` },
+  ]));
+  return { version, notes, pub_date: publishedAt, platforms, offlineInstallers };
+}
+
+export async function buildChecksums(outDir, publishedFiles) {
+  const lines = [];
+  for (const file of [...publishedFiles].sort()) {
+    const hash = createHash("sha256");
+    for await (const chunk of fs.createReadStream(path.join(outDir, file))) hash.update(chunk);
+    lines.push(`${hash.digest("hex")}  ${file}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const version = normalizeVersion(args.version ?? "");
+  const origin = String(args.origin || "https://jieshangai.com").trim().replace(/\/+$/, "");
+  const inDir = path.resolve(String(args.in || "./artifacts"));
+  const outDir = path.resolve(String(args.out || "./deploy/client-dist"));
+  const notes = String(args.notes || `接上AI v${version} 稳定性与体验优化`).trim();
+  if (!fs.existsSync(inDir)) throw new Error(`Input directory does not exist: ${inDir}`);
+
+  const { installers, updaters, offlineInstallers } = selectArtifacts(inDir, version, {
+    allowPartial: Boolean(args["allow-partial"]),
+  });
+  const envLines = [];
+  const publishedFiles = [];
+  for (const { spec, src, fileName, offline } of installers) {
+    const relative = `downloads/${fileName}`;
+    copyFile(src, path.join(outDir, relative));
+    publishedFiles.push(relative);
+    if (!offline) envLines.push(`${spec.env}=${origin}/client-dist/${relative}`);
+    console.log(`[ok] installer ${spec.env} -> ${fileName}`);
+  }
+
+  for (const { spec, src, signature, fileName } of updaters) {
+    const relative = `updates/stable/${fileName}`;
+    copyFile(src, path.join(outDir, relative));
+    atomicWriteUTF8(path.join(outDir, `${relative}.sig`), `${signature}\n`);
+    publishedFiles.push(relative, `${relative}.sig`);
+    console.log(`[ok] updater ${spec.key} -> ${fileName}`);
+  }
+  atomicWriteUTF8(path.join(outDir, "SHA256SUMS.txt"), await buildChecksums(outDir, publishedFiles));
+
+  const manifest = buildManifest({
+    version, notes, origin, updaters, offlineInstallers, publishedAt: new Date().toISOString(),
+  });
+  const manifestPath = path.join(outDir, "updates", "stable", "latest.json");
+  atomicWriteUTF8(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  console.log(`[done] Atomically wrote ${manifestPath} (${updaters.length} platform(s))`);
+
+  for (const line of envLines) console.log(line);
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main().catch(error => {
+    console.error(`Error: ${error.message}`);
+    process.exitCode = 1;
+  });
+}

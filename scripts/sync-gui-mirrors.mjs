@@ -6,7 +6,7 @@
  *
  * Security:
  * - Only downloads from official vendor hosts (downloads.claude.ai, claude.ai, persistent.oaistatic.com).
- * - Verifies SHA-256 (when provided by Homebrew Cask), ZIP magic bytes, or Windows MSIX
+ * - Verifies SHA-256 (when provided by Homebrew Cask), transfer size, ZIP magic bytes, and Windows MSIX
  *   AppxManifest.xml Identity (Name + Publisher + ProcessorArchitecture) before uploading.
  * - Clients still unconditionally enforce macOS codesign/TeamID/spctl and Windows MSIX signatures.
  *
@@ -28,28 +28,23 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-
-const DRY_RUN = process.argv.includes("--dry-run");
-const VERIFY_LIVE_IDX = process.argv.indexOf("--verify-live");
-const VERIFY_LIVE_URL = VERIFY_LIVE_IDX >= 0 ? (process.argv[VERIFY_LIVE_IDX + 1] || "").trim() : "";
-const MANIFEST_ARG_IDX = process.argv.indexOf("--manifest");
-const MANIFEST_ARG = MANIFEST_ARG_IDX >= 0 ? (process.argv[MANIFEST_ARG_IDX + 1] || "").trim() : "";
-const SKIP_URL_PROBE = process.argv.includes("--skip-url-probe");
-const BUCKET = (process.env.MIRROR_S3_BUCKET || "").trim();
-const ENDPOINT = (process.env.MIRROR_S3_ENDPOINT || "").trim();
-const PUBLIC_BASE = (process.env.MIRROR_PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
-const WIN_PRIMARY = process.env.MIRROR_WIN_PRIMARY === "true";
-const OUT_JSON = MANIFEST_ARG || process.env.MIRROR_OUT_JSON || path.resolve("gui-mirrors.json");
-const S3_PREFIX = (process.env.MIRROR_S3_PREFIX || "gui").replace(/^\/+|\/+$/g, "");
+import { pathToFileURL } from "node:url";
 
 const ALLOWED_UPSTREAM_HOSTS = new Set([
   "formulae.brew.sh",
   "mirrors.tuna.tsinghua.edu.cn",
   "downloads.claude.ai",
   "claude.ai",
+  "api.anthropic.com",
   "persistent.oaistatic.com",
 ]);
+
+const USER_AGENT = "JieshangAI-MirrorSync/1.0";
+const MAX_PACKAGE_BYTES = 2 * 1024 ** 3;
+const SHA256_RE = /^[a-f0-9]{64}$/i;
+const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
 
 const MSIX_RULES = {
   claude: {
@@ -65,18 +60,46 @@ const MSIX_RULES = {
   },
 };
 
-function assertAllowedURL(raw) {
-  const u = new URL(raw);
-  if (u.protocol !== "https:" || !ALLOWED_UPSTREAM_HOSTS.has(u.hostname.toLowerCase())) {
+function assertHttpsURL(raw) {
+  const url = URL.parse(raw);
+  if (!url || url.protocol !== "https:" || url.username || url.password || url.port || url.hash) {
+    throw new Error(`Invalid HTTPS mirror URL: ${raw}`);
+  }
+  return url;
+}
+
+export function assertAllowedURL(raw) {
+  const url = assertHttpsURL(raw);
+  if (!ALLOWED_UPSTREAM_HOSTS.has(url.hostname)) {
     throw new Error(`Disallowed upstream URL: ${raw}`);
+  }
+  return url;
+}
+
+export async function fetchWithRedirects(raw, { headers, allowURL = assertAllowedURL, fetchImpl = fetch } = {}) {
+  let url = allowURL(raw);
+  for (let hop = 0; hop <= 5; hop++) {
+    const response = await fetchImpl(url.href, {
+      redirect: "manual",
+      headers: { "User-Agent": USER_AGENT, "Accept-Encoding": "identity", ...headers },
+    });
+    if (!REDIRECT_CODES.has(response.status)) return { response, finalUrl: url.href };
+    const location = response.headers.get("location");
+    await response.body?.cancel();
+    if (!location) throw new Error(`Missing redirect Location from ${url.href}`);
+    if (hop === 5) throw new Error(`Too many redirects from ${raw}`);
+    // Validate the resolved destination before issuing any request to it.
+    url = allowURL(new URL(location, url).href);
   }
 }
 
 async function fetchJSON(url) {
-  assertAllowedURL(url);
-  const res = await fetch(url, { headers: { "User-Agent": "JieshangAI-MirrorSync/1.0" } });
-  if (!res.ok) throw new Error(`GET ${url} failed: HTTP ${res.status}`);
-  return res.json();
+  const { response } = await fetchWithRedirects(url);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`GET ${url} failed: HTTP ${response.status}`);
+  }
+  return response.json();
 }
 
 async function resolveTargets() {
@@ -153,80 +176,119 @@ async function resolveTargets() {
   return targets;
 }
 
-async function probeUpstream(target) {
-  // Follow redirects manually using Range 0-0 so redirect-only endpoints (claude.ai returns 405 on HEAD)
-  // give us final URL, ETag, and Content-Range length cleanly.
-  let cur = target.url;
-  for (let hop = 0; hop < 5; hop++) {
-    assertAllowedURL(cur);
-    const res = await fetch(cur, {
-      method: "GET",
-      redirect: "manual",
-      headers: { "User-Agent": "JieshangAI-MirrorSync/1.0", Range: "bytes=0-0" },
-    });
-    if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
-      cur = new URL(res.headers.get("location"), cur).toString();
-      await res.body?.cancel();
-      continue;
-    }
-    if (!res.ok && res.status !== 206) {
-      await res.body?.cancel();
-      throw new Error(`Probe ${cur} failed: HTTP ${res.status}`);
-    }
-    const etag = res.headers.get("etag") || "";
-    const contentRange = res.headers.get("content-range") || "";
-    const size = contentRange.includes("/") ? contentRange.split("/")[1] : res.headers.get("content-length") || "";
-    await res.body?.cancel();
-    return {
-      finalUrl: cur,
-      etag,
-      size,
-      fingerprint: target.sha256 || `${cur}|${etag}|${size}`,
-    };
+function packageSize(raw, label) {
+  if (raw == null) return undefined;
+  const size = Number(raw);
+  if (!/^\d+$/.test(String(raw)) || !Number.isSafeInteger(size) || size <= 0 || size > MAX_PACKAGE_BYTES) {
+    throw new Error(`Invalid package size for ${label}: ${raw} (expected 1–${MAX_PACKAGE_BYTES} bytes)`);
   }
-  throw new Error(`Too many redirects probing ${target.url}`);
+  return size;
 }
 
-function awsArgs(args) {
+function expectedDigest(target) {
+  if (target.sha256 && !SHA256_RE.test(target.sha256)) {
+    throw new Error(`Invalid expected SHA-256 for ${target.agent}/${target.key}`);
+  }
+  return target.sha256?.toLowerCase();
+}
+
+async function probeUpstream(target) {
+  const { response, finalUrl } = await fetchWithRedirects(target.url, { headers: { Range: "bytes=0-0" } });
+  await response.body?.cancel();
+  if (response.status !== 200 && response.status !== 206) {
+    throw new Error(`Probe ${finalUrl} failed: HTTP ${response.status}`);
+  }
+  const length = response.status === 206
+    ? /^bytes 0-0\/(\d+|\*)$/.exec(response.headers.get("content-range") || "")
+    : null;
+  if (response.status === 206 && !length) throw new Error(`Invalid Content-Range from ${finalUrl}`);
+  const rawSize = length ? (length[1] === "*" ? null : length[1]) : response.headers.get("content-length");
+  const size = packageSize(rawSize, finalUrl);
+  const sha256 = expectedDigest(target);
+  if (!sha256 && size === undefined) throw new Error(`No upstream checksum or package size for ${finalUrl}`);
+  const tag = response.headers.get("etag");
+  const etag = tag && !tag.startsWith("W/") ? tag : undefined;
+  // Size alone cannot prove that two releases at a mutable URL are identical.
+  const fingerprint = sha256 || (etag ? `${finalUrl}|${etag}|${size}` : null);
+  return { finalUrl, size, etag, fingerprint };
+}
+
+function awsArgs(config, args) {
   const out = ["s3", ...args];
-  if (ENDPOINT) out.push("--endpoint-url", ENDPOINT);
+  if (config.endpoint) out.push("--endpoint-url", config.endpoint);
   return out;
 }
 
-function readRemoteState() {
-  if (DRY_RUN) return {};
+function readRemoteState(config, workDir) {
+  if (config.dryRun) return {};
   try {
-    const tmp = path.join(os.tmpdir(), `gui-sync-state-${Date.now()}.json`);
-    execFileSync("aws", awsArgs(["cp", `s3://${BUCKET}/${S3_PREFIX}/sync-state.json`, tmp]), { stdio: "pipe" });
-    const data = JSON.parse(fs.readFileSync(tmp, "utf8"));
-    fs.rmSync(tmp, { force: true });
+    const localFile = path.join(workDir, "previous-state.json");
+    execFileSync("aws", awsArgs(config, ["cp", `s3://${config.bucket}/${config.prefix}/sync-state.json`, localFile]), { stdio: "pipe" });
+    const data = JSON.parse(fs.readFileSync(localFile, "utf8"));
     return data && typeof data === "object" ? data : {};
   } catch {
     return {};
   }
 }
 
-async function downloadAndVerify(target, finalUrl, destPath) {
-  assertAllowedURL(finalUrl);
-  const res = await fetch(finalUrl, { headers: { "User-Agent": "JieshangAI-MirrorSync/1.0" } });
-  if (!res.ok || !res.body) throw new Error(`Download ${finalUrl} failed: HTTP ${res.status}`);
-  await pipeline(res.body, fs.createWriteStream(destPath));
+export async function downloadAndVerify(target, probe, destPath, fetchImpl = fetch) {
+  const label = `${target.agent}/${target.key}`;
+  const expectedHash = expectedDigest(target);
+  const expectedSize = packageSize(probe.size, label);
+  if (!expectedHash && expectedSize === undefined) throw new Error(`No upstream checksum or package size for ${label}`);
 
-  if (target.sha256) {
-    const hash = crypto.createHash("sha256");
-    await pipeline(fs.createReadStream(destPath), hash);
-    const actual = hash.digest("hex");
-    if (actual.toLowerCase() !== target.sha256.toLowerCase()) {
-      throw new Error(`SHA-256 mismatch for ${target.agent}/${target.key}: got ${actual}, want ${target.sha256}`);
-    }
+  const { response, finalUrl } = await fetchWithRedirects(probe.finalUrl, { fetchImpl });
+  if (response.status !== 200 || !response.body) {
+    await response.body?.cancel();
+    throw new Error(`Download ${finalUrl} failed: HTTP ${response.status}`);
   }
+  const hash = crypto.createHash("sha256");
+  let size = 0;
+  try {
+    if (!expectedHash && probe.etag && response.headers.get("etag") !== probe.etag) {
+      throw new Error(`Package ETag changed for ${label} between probe and download`);
+    }
+    const contentLength = packageSize(response.headers.get("content-length"), label);
+    if (contentLength !== undefined && expectedSize !== undefined && contentLength !== expectedSize) {
+      throw new Error(`Package size changed for ${label}: got ${contentLength}, expected ${expectedSize}`);
+    }
+    const bound = expectedSize ?? contentLength ?? MAX_PACKAGE_BYTES;
+    await pipeline(response.body, new Transform({
+      transform(chunk, _encoding, callback) {
+        size += chunk.length;
+        if (size > bound) {
+          callback(new Error(`Package exceeds ${bound} bytes for ${label}`));
+          return;
+        }
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    }), fs.createWriteStream(destPath, { flags: "wx" }));
+    const sha256 = hash.digest("hex");
+    if (size === 0 || (expectedSize ?? contentLength ?? size) !== size) {
+      throw new Error(`Invalid downloaded size for ${label}: ${size} bytes`);
+    }
+    if (expectedHash && sha256 !== expectedHash) {
+      throw new Error(`SHA-256 mismatch for ${label}: got ${sha256}, want ${expectedHash}`);
+    }
+    verifyPackageFormat(target, destPath);
+    return { sha256, size };
+  } finally {
+    if (!response.body.locked) await response.body.cancel().catch(() => {});
+  }
+}
 
+function verifyPackageFormat(target, destPath) {
   if (target.ext === "zip" || target.ext === "msix") {
     const fd = fs.openSync(destPath, "r");
     const magic = Buffer.alloc(4);
-    fs.readSync(fd, magic, 0, 4, 0);
-    fs.closeSync(fd);
-    if (!(magic[0] === 0x50 && magic[1] === 0x4b && (magic[2] === 3 || magic[2] === 5 || magic[2] === 7))) {
+    let count;
+    try {
+      count = fs.readSync(fd, magic, 0, 4, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (count < 4 || !["504b0304", "504b0506", "504b0708"].includes(magic.toString("hex"))) {
       throw new Error(`Invalid ZIP/MSIX header for ${target.agent}/${target.key}`);
     }
   }
@@ -255,11 +317,7 @@ async function downloadAndVerify(target, finalUrl, destPath) {
 function canonicalize(value) {
   if (Array.isArray(value)) return value.map(canonicalize);
   if (value && typeof value === "object") {
-    const out = {};
-    for (const key of Object.keys(value).sort()) {
-      out[key] = canonicalize(value[key]);
-    }
-    return out;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalize(value[key])]));
   }
   return value;
 }
@@ -277,7 +335,8 @@ function collectManifestUrls(manifest) {
   return urls;
 }
 
-async function verifyLiveManifest(liveUrl, localPath) {
+async function verifyLiveManifest(liveUrl, localPath, skipUrlProbe) {
+  assertHttpsURL(liveUrl);
   const localRaw = fs.readFileSync(localPath, "utf8");
   const expected = canonicalize(JSON.parse(localRaw));
   const expectedStr = JSON.stringify(expected);
@@ -289,11 +348,12 @@ async function verifyLiveManifest(liveUrl, localPath) {
     const res = await fetch(liveUrl, {
       redirect: "manual",
       headers: {
-        "User-Agent": "JieshangAI-MirrorSync/1.0",
+        "User-Agent": USER_AGENT,
         "Cache-Control": "no-cache",
       },
     });
     if (res.status !== 200) {
+      await res.body?.cancel();
       lastMismatch = `GET ${liveUrl} failed: HTTP ${res.status}`;
     } else {
       const text = await res.text();
@@ -317,125 +377,136 @@ async function verifyLiveManifest(liveUrl, localPath) {
   if (urls.length === 0) {
     throw new Error("Live gui-mirrors.json contains no mirror URLs");
   }
-  if (!SKIP_URL_PROBE) {
-    for (const url of urls) {
-      const res = await fetch(url, {
-        method: "GET",
-        headers: { "User-Agent": "JieshangAI-MirrorSync/1.0", Range: "bytes=0-0" },
+  for (const url of urls) {
+    const allowedOrigin = assertHttpsURL(url).origin;
+    if (!skipUrlProbe) {
+      const { response } = await fetchWithRedirects(url, {
+        headers: { Range: "bytes=0-0" },
+        allowURL(raw) {
+          const destination = assertHttpsURL(raw);
+          if (destination.origin !== allowedOrigin) throw new Error(`Disallowed published package redirect: ${raw}`);
+          return destination;
+        },
       });
-      await res.body?.cancel();
-      if (!res.ok && res.status !== 206) {
-        throw new Error(`Published package unreachable (${res.status}): ${url}`);
-      }
+      await response.body?.cancel();
+      if (!response.ok) throw new Error(`Published package unreachable (${response.status}): ${url}`);
     }
   }
   console.log(`[stage] 线上清单已核对（${urls.length} 个安装包地址与本次发布一致）`);
 }
 
-async function main() {
-  if (VERIFY_LIVE_URL) {
-    await verifyLiveManifest(VERIFY_LIVE_URL, OUT_JSON);
+export function buildMirrorManifest(entries, winPrimary) {
+  const manifest = { claude: {}, codex: {} };
+  for (const { target, publicUrl } of entries) {
+    const section = !winPrimary && target.key.startsWith("win-")
+      ? (manifest.fallback ??= { claude: {}, codex: {} })
+      : manifest;
+    assertHttpsURL(publicUrl);
+    section[target.agent][target.key] = publicUrl;
+  }
+  return manifest;
+}
+
+async function main(argv, env) {
+  function flagValue(name) {
+    const index = argv.indexOf(name);
+    if (index < 0) return "";
+    const value = argv[index + 1]?.trim();
+    if (!value || value.startsWith("--")) throw new Error(`Missing value for ${name}`);
+    return value;
+  }
+  const config = {
+    dryRun: argv.includes("--dry-run"),
+    bucket: (env.MIRROR_S3_BUCKET || "").trim(),
+    endpoint: (env.MIRROR_S3_ENDPOINT || "").trim(),
+    prefix: (env.MIRROR_S3_PREFIX || "gui").replace(/^\/+|\/+$/g, ""),
+  };
+  const publicBase = (env.MIRROR_PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+  const outJson = flagValue("--manifest") || env.MIRROR_OUT_JSON || path.resolve("gui-mirrors.json");
+  const liveUrl = flagValue("--verify-live");
+  if (liveUrl) {
+    await verifyLiveManifest(liveUrl, outJson, argv.includes("--skip-url-probe"));
     return;
   }
-  if (!DRY_RUN && (!BUCKET || !PUBLIC_BASE)) {
+  if (!config.dryRun && (!config.bucket || !publicBase)) {
     throw new Error("Set MIRROR_S3_BUCKET and MIRROR_PUBLIC_BASE_URL (or pass --dry-run)");
   }
 
+  const base = assertHttpsURL(publicBase || "https://dl.jieshangai.com");
+  if (base.search) throw new Error("MIRROR_PUBLIC_BASE_URL must not have a query string");
   const targets = await resolveTargets();
-  const prevState = readRemoteState();
-  const nextState = { ...prevState };
-  const manifest = { claude: {}, codex: {}, fallback: { claude: {}, codex: {} } };
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "gui-mirror-sync-"));
-  let uploaded = 0;
-  let skipped = 0;
-
   try {
+    const prevState = readRemoteState(config, workDir);
+    const nextState = { ...prevState };
     const probed = [];
     for (const target of targets) {
       const probe = await probeUpstream(target);
-      probed.push({ target, probe });
+      const objectKey = `${config.prefix}/${target.agent}/${target.key}.${target.ext}`;
+      probed.push({ target, probe, objectKey, publicUrl: `${base.href.replace(/\/+$/, "")}/${objectKey}` });
     }
     console.log(`[stage] 上游探测完成（共 ${probed.length} 个目标）`);
 
-    for (const { target, probe } of probed) {
+    const ready = [];
+    let skipped = 0;
+    for (const { target, probe, objectKey } of probed) {
       const stateKey = `${target.agent}/${target.key}`;
-      const objectKey = `${S3_PREFIX}/${target.agent}/${target.key}.${target.ext}`;
-      const publicUrl = `${PUBLIC_BASE || "https://dl.jieshangai.com"}/${objectKey}`;
-
-      const isWin = target.key.startsWith("win-");
-      if (isWin && !WIN_PRIMARY) {
-        manifest.fallback[target.agent][target.key] = publicUrl;
-      } else {
-        manifest[target.agent][target.key] = publicUrl;
-      }
-
-      if (prevState[stateKey]?.fingerprint === probe.fingerprint && prevState[stateKey]?.objectKey === objectKey) {
-        console.log(`[skip] ${stateKey} unchanged (${probe.size} bytes)`);
+      const previous = prevState[stateKey];
+      if (probe.fingerprint && previous?.fingerprint === probe.fingerprint && previous.objectKey === objectKey
+        && SHA256_RE.test(previous.sha256) && (probe.size === undefined || previous.size === probe.size)) {
+        console.log(`[skip] ${stateKey} unchanged (${previous.size} bytes)`);
         skipped++;
         continue;
       }
 
-      if (DRY_RUN) {
-        console.log(`[dry-run] would sync ${stateKey} -> ${objectKey} from ${probe.finalUrl} (${probe.size} bytes)`);
+      if (config.dryRun) {
+        console.log(`[dry-run] would sync ${stateKey} -> ${objectKey} from ${probe.finalUrl} (${probe.size ?? "unknown"} bytes)`);
         continue;
       }
 
       const localFile = path.join(workDir, `${target.agent}-${target.key}.${target.ext}`);
-      console.log(`[sync] downloading ${stateKey} from ${probe.finalUrl} (${probe.size} bytes)...`);
-      await downloadAndVerify(target, probe.finalUrl, localFile);
-
-      console.log(`[sync] uploading s3://${BUCKET}/${objectKey}...`);
-      execFileSync(
-        "aws",
-        awsArgs([
-          "cp",
-          localFile,
-          `s3://${BUCKET}/${objectKey}`,
-          "--cache-control",
-          "public, max-age=3600",
-        ]),
-        { stdio: "inherit" },
-      );
-      fs.rmSync(localFile, { force: true });
+      console.log(`[sync] downloading ${stateKey} from ${probe.finalUrl} (${probe.size ?? "unknown"} bytes)...`);
+      const verified = await downloadAndVerify(target, probe, localFile);
+      ready.push({ localFile, objectKey });
       nextState[stateKey] = {
         fingerprint: probe.fingerprint,
         objectKey,
-        size: probe.size,
+        ...verified,
         version: target.version || "",
         syncedAt: new Date().toISOString(),
       };
-      uploaded++;
     }
 
-    // Clean empty fallback object if Windows is promoted to primary.
-    if (Object.keys(manifest.fallback.claude).length === 0 && Object.keys(manifest.fallback.codex).length === 0) {
-      delete manifest.fallback;
+    const remote = `s3://${config.bucket}/${config.prefix}`;
+    for (const { localFile, objectKey } of ready) {
+      const destination = `s3://${config.bucket}/${objectKey}`;
+      console.log(`[sync] uploading ${destination}...`);
+      execFileSync("aws", awsArgs(config, [
+        "cp", localFile, destination, "--cache-control", "public, max-age=3600",
+      ]), { stdio: "inherit" });
     }
+    const manifest = buildMirrorManifest(probed, env.MIRROR_WIN_PRIMARY === "true");
+    fs.writeFileSync(outJson, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    console.log(`[done] wrote ${outJson} (uploaded=${ready.length}, skipped=${skipped})`);
 
-    fs.writeFileSync(OUT_JSON, JSON.stringify(manifest, null, 2) + "\n", "utf8");
-    console.log(`[done] wrote ${OUT_JSON} (uploaded=${uploaded}, skipped=${skipped})`);
-
-    if (!DRY_RUN) {
+    if (!config.dryRun) {
       const stateFile = path.join(workDir, "sync-state.json");
       fs.writeFileSync(stateFile, JSON.stringify(nextState, null, 2) + "\n", "utf8");
-      execFileSync(
-        "aws",
-        awsArgs(["cp", stateFile, `s3://${BUCKET}/${S3_PREFIX}/sync-state.json`, "--cache-control", "no-store"]),
-        { stdio: "inherit" },
-      );
-      execFileSync(
-        "aws",
-        awsArgs(["cp", OUT_JSON, `s3://${BUCKET}/${S3_PREFIX}/gui-mirrors.json`, "--cache-control", "no-store"]),
-        { stdio: "inherit" },
-      );
-      console.log(`[stage] 安装包已校验并上传（新增/更新 ${uploaded} 个，沿用未变更 ${skipped} 个）`);
+      for (const [localFile, key] of [[stateFile, "sync-state.json"], [outJson, "gui-mirrors.json"]]) {
+        execFileSync("aws", awsArgs(config, [
+          "cp", localFile, `${remote}/${key}`, "--cache-control", "no-store",
+        ]), { stdio: "inherit" });
+      }
+      console.log(`[stage] 安装包已校验并上传（新增/更新 ${ready.length} 个，沿用未变更 ${skipped} 个）`);
     }
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main(process.argv.slice(2), process.env).catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

@@ -1,15 +1,31 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, delimiter, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const runtimeDir = resolve(desktopRoot, "../runtime");
 const isWin = process.platform === "win32";
+const isMac = process.platform === "darwin";
+const agents = ["claude", "codex"];
+const fixtureVersion = "917.864.531";
+const models = {
+  native: "claude-sonnet-4-5",
+  cn: "deepseek-r1",
+  codex: "gpt-5",
+  codexAlternative: "gpt-5-mini",
+};
+const sandbox = mkdtempSync(join(tmpdir(), "jieshangai-engine-smoke-"));
+const blockedRequests = [];
+const goEnv = {
+  ...process.env, CGO_ENABLED: "0", GOENV: "off", GOFLAGS: "", GOOS: "", GOARCH: "",
+  GOPROXY: "off", GOSUMDB: "off", GOTOOLCHAIN: "local", GOWORK: "off",
+};
 
 const TIERS = [
   { name: "economy", label: "省钱" },
@@ -24,6 +40,7 @@ const state = {
   },
   claims: 0,
   checks: 0,
+  chatCalls: { claude: 0, codex: 0 },
   tierSwitches: 0,
   dropTierReply: false,
   failNextCatalog: false,
@@ -51,11 +68,19 @@ function sendJson(res, status, body) {
 }
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url || "/", "http://127.0.0.1");
+  if (!req.url?.startsWith("/")) {
+    blockedRequests.push(req.url);
+    return sendJson(res, 403, { error: "external traffic blocked in smoke test" });
+  }
+  const url = new URL(req.url, "http://127.0.0.1");
   const auth = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
 
   if (req.method === "GET" && url.pathname === "/api/status") {
     return sendJson(res, 200, { success: true, data: {} });
+  }
+  if (url.pathname === "/client-dist/gui-mirrors.json") {
+    blockedRequests.push(url.pathname);
+    return sendJson(res, 403, { error: "GUI installation is outside the smoke fixture" });
   }
   if (req.method === "POST" && url.pathname === "/api/install/claim") {
     const body = await readBody(req);
@@ -158,6 +183,7 @@ const server = createServer(async (req, res) => {
     if (!state.tiersByKey[auth]) {
       return sendJson(res, 401, { success: false, message: "unauthorized" });
     }
+    state.chatCalls.claude++;
     return sendJson(res, 200, {
       id: "msg_smoke",
       model: "claude-sonnet-4-5",
@@ -168,6 +194,7 @@ const server = createServer(async (req, res) => {
     if (!state.tiersByKey[auth]) {
       return sendJson(res, 401, { success: false, message: "unauthorized" });
     }
+    state.chatCalls.codex++;
     return sendJson(res, 200, {
       id: "resp_smoke",
       model: "gpt-5",
@@ -183,18 +210,24 @@ const server = createServer(async (req, res) => {
     if (!tier) {
       return sendJson(res, 401, { success: false, message: "unauthorized" });
     }
+    const isCodex = auth === "sk-smoke-codex";
+    const cnModel = { id: models.cn, display_name: "DeepSeek R1", vendor: "DeepSeek", is_cn_alternative: true };
     return sendJson(res, 200, {
       success: true,
       data: {
         enabled: true,
         version: 1,
-        agent: auth === "sk-smoke-codex" ? "codex" : "claude_code",
+        agent: isCodex ? "codex" : "claude_code",
         tier,
-        default_model: auth === "sk-smoke-codex" ? "gpt-5" : "claude-sonnet-4-5",
-        models: [
-          { id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5", vendor: "Anthropic" },
-          { id: "gpt-5", display_name: "GPT-5", vendor: "OpenAI" },
-          { id: "deepseek-r1", display_name: "DeepSeek R1", vendor: "DeepSeek" },
+        default_model: isCodex ? models.codex : models.native,
+        cn_alternatives: isCodex ? [] : [cnModel],
+        models: isCodex ? [
+          { id: models.codex, display_name: "GPT-5", vendor: "OpenAI" },
+          { id: models.codexAlternative, display_name: "GPT-5 Mini", vendor: "OpenAI" },
+        ] : [
+          { id: models.native, display_name: "Claude Sonnet 4.5", vendor: "Anthropic" },
+          { id: "claude-opus-4-5", display_name: "Claude Opus 4.5", vendor: "Anthropic" },
+          cnModel,
         ],
       },
     });
@@ -202,132 +235,266 @@ const server = createServer(async (req, res) => {
   return sendJson(res, 404, { success: false, message: `not found: ${url.pathname}` });
 });
 
-const sandbox = mkdtempSync(join(tmpdir(), "jieshangai-engine-smoke-"));
+server.on("connect", (req, socket) => {
+  blockedRequests.push(req.url);
+  socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+});
 
-async function main() {
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const { port } = server.address();
-  const origin = `http://127.0.0.1:${port}`;
-  console.log(`[smoke] mock gateway listening on ${origin}`);
+function fixture(file, content) {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, content);
+}
 
-  // 1) Build isolated test engine binary (never modifies src-tauri/binaries)
-  const engineBin = join(sandbox, isWin ? "jieshangai-engine.exe" : "jieshangai-engine");
-  const ldflags = `-X=main.version=0.2.0-smoke -X=jieshangai/client/runtime.TestOrigin=${origin}`;
-  execFileSync(
-    "go",
-    ["build", "-buildvcs=false", "-ldflags", ldflags, "-o", engineBin, "./cmd/jieshangai-engine"],
-    { cwd: runtimeDir, stdio: "inherit", env: { ...process.env, CGO_ENABLED: "0" } },
-  );
-  console.log(`[smoke] built isolated engine binary: ${engineBin}`);
+function executable(file, content) {
+  fixture(file, content);
+  chmodSync(file, 0o755);
+}
 
-  // 2) Prepare sandbox home + stub CLIs + pre-existing user config files
+function windowsStubs(binDir, childEnv) {
+  const realRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+  assert.ok(realRoot, "Windows smoke needs SystemRoot for the bundled configuration scripts");
+  const fakeRoot = join(sandbox, "windows");
+  const stubSource = join(sandbox, "windows-stub.go");
+  const probePath = join(fakeRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  mkdirSync(dirname(probePath), { recursive: true });
+  // Forward only the bundled connection/restore file invocations to the real
+  // PowerShell. Appx and workspace probes see synthetic facts and installation
+  // commands are refused. Using an EXE also keeps Go's Windows PATH lookup local.
+  fixture(stubSource, `package main
+import ("encoding/json"; "fmt"; "os"; "os/exec"; "path/filepath"; "strings")
+func main() {
+  switch strings.ToLower(filepath.Base(os.Args[0])) {
+  case "claude.exe", "codex.exe":
+    fmt.Println("${fixtureVersion}")
+    return
+  case "tasklist.exe":
+    return
+  }
+  args := os.Args[1:]
+  switch {
+  case len(args) == 4 && args[2] == "-Command" && strings.Contains(args[3], "Get-AppxPackage -Name"):
+    path := filepath.Join(os.Getenv("RELAY_HOME"), "windows-fixture", "ClaudeSmoke.exe")
+    if strings.Contains(args[3], "OpenAI.Codex") {
+      path = filepath.Join(os.Getenv("RELAY_HOME"), "windows-fixture", "CodexSmoke.exe")
+    }
+    _ = json.NewEncoder(os.Stdout).Encode(map[string]string{"path": path, "version": "${fixtureVersion}"})
+    return
+  case len(args) == 4 && args[2] == "-Command" && strings.Contains(args[3], "Get-CimInstance Win32_OptionalFeature"):
+    fmt.Println(\`{"Feature":1,"VMCompute":true,"HNS":true,"Hypervisor":true}\`)
+    return
+  case len(args) == 6 && args[4] == "-File" && filepath.Dir(args[5]) == os.Getenv("TEMP") &&
+      strings.HasPrefix(filepath.Base(args[5]), "jieshangai-") &&
+      (os.Getenv("RELAY_SKIP_CLI") == "1" || os.Getenv("RELAY_CONFIRM") == "1"):
+    root := os.Getenv("SMOKE_WINDOWS_ROOT")
+    _ = os.Setenv("SystemRoot", root)
+    _ = os.Setenv("PATH", os.Getenv("PATH")+";"+filepath.Join(root,"System32"))
+    command := exec.Command(filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), args...)
+    command.Stdout, command.Stderr = os.Stdout, os.Stderr
+    if err := command.Run(); err != nil {
+      fmt.Fprintln(os.Stderr, err)
+      os.Exit(1)
+    }
+    return
+  }
+  fmt.Fprintln(os.Stderr, "unexpected Windows command in smoke sandbox")
+  os.Exit(1)
+}
+`);
+  execFileSync("go", ["build", "-o", probePath, stubSource], { env: goEnv, stdio: "inherit" });
+  for (const name of [...agents, "tasklist"]) copyFileSync(probePath, join(binDir, `${name}.exe`));
+  childEnv.SystemRoot = fakeRoot;
+  childEnv.SMOKE_WINDOWS_ROOT = realRoot;
+  childEnv.PATHEXT = ".EXE";
+}
+
+function sandboxEnvironment(origin) {
   const binDir = join(sandbox, "bin");
-  mkdirSync(binDir, { recursive: true });
-  for (const tool of ["claude", "codex"]) {
-    if (isWin) {
-      writeFileSync(join(binDir, `${tool}.cmd`), "@echo 1.0.0-smoke\r\n");
-    } else {
-      const p = join(binDir, tool);
-      writeFileSync(p, "#!/bin/sh\necho 1.0.0-smoke\n");
-      chmodSync(p, 0o755);
+  const tempDir = join(sandbox, "tmp");
+  mkdirSync(binDir);
+  mkdirSync(tempDir);
+  const env = {
+    PATH: binDir,
+    HOME: sandbox,
+    RELAY_HOME: sandbox,
+    USERPROFILE: sandbox,
+    XDG_CONFIG_HOME: join(sandbox, ".config"),
+    APPDATA: join(sandbox, "AppData", "Roaming"),
+    LOCALAPPDATA: join(sandbox, "AppData", "Local"),
+    TEMP: tempDir,
+    TMP: tempDir,
+    TMPDIR: tempDir,
+    SHELL: "/bin/bash",
+    HTTP_PROXY: origin,
+    HTTPS_PROXY: origin,
+    ALL_PROXY: origin,
+    NO_PROXY: "127.0.0.1,localhost",
+  };
+  if (isWin) {
+    windowsStubs(binDir, env);
+  } else {
+    for (const agent of agents) {
+      executable(join(binDir, agent), `#!/bin/sh\necho ${fixtureVersion}\n`);
+    }
+    executable(join(binDir, "pgrep"), "#!/bin/sh\nexit 1\n");
+  }
+  if (isMac) {
+    for (const app of ["Claude.app", "ChatGPT.app"]) {
+      fixture(join(sandbox, "Applications", app, "Contents", "Info.plist"),
+        `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>${fixtureVersion}</string></dict></plist>`);
     }
   }
+  return env;
+}
 
-  const claudeSettingsPath = join(sandbox, ".claude", "settings.json");
-  const codexConfigPath = join(sandbox, ".codex", "config.toml");
-  const origClaude = '{\n  "theme": "dark",\n  "env": {\n    "USER_CUSTOM": "keep"\n  }\n}\n';
-  const origCodex = '[profiles.work]\napproval_policy = "on-request"\n';
-  mkdirSync(dirname(claudeSettingsPath), { recursive: true });
-  mkdirSync(dirname(codexConfigPath), { recursive: true });
-  writeFileSync(claudeSettingsPath, origClaude);
-  writeFileSync(codexConfigPath, origCodex);
-
-  // 3) Spawn real engine over JSON Lines stdin/stdout pipes.
-  // Windows uses case-insensitive "Path" in process.env; normalize to a single key
-  // so binDir is never shadowed by a duplicate Path entry.
-  const childEnv = { ...process.env };
-  let existingPath = "";
-  for (const key of Object.keys(childEnv)) {
-    if (key.toLowerCase() === "path") {
-      if (!existingPath && childEnv[key]) existingPath = childEnv[key];
-      delete childEnv[key];
-    }
-  }
-  childEnv[isWin ? "Path" : "PATH"] = existingPath ? `${binDir}${delimiter}${existingPath}` : binDir;
-  childEnv.HOME = sandbox;
-  childEnv.RELAY_HOME = sandbox;
-  childEnv.USERPROFILE = sandbox;
-  childEnv.XDG_CONFIG_HOME = join(sandbox, ".config");
-  childEnv.APPDATA = join(sandbox, "AppData", "Roaming");
-  childEnv.LOCALAPPDATA = join(sandbox, "AppData", "Local");
-
-  const child = spawn(engineBin, [], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: childEnv,
-  });
-
+function startEngine(engineBin, env) {
+  // macOS probes /usr/bin/security by absolute path. Block the host keychain
+  // lookup and permit only loopback connections at the process boundary.
+  const profile = '(version 1) (allow default) (deny process-exec (literal "/usr/bin/security")) ' +
+    '(deny network-outbound) (allow network-outbound (remote ip "localhost:*"))';
+  const program = isMac ? "/usr/bin/sandbox-exec" : engineBin;
+  const args = isMac ? ["-p", profile, engineBin] : [];
+  const child = spawn(program, args, { cwd: sandbox, stdio: ["pipe", "pipe", "pipe"], env });
   const pending = new Map();
   let seq = 0;
   let lastView = "";
-  const rl = createInterface({ input: child.stdout });
-  rl.on("line", (line) => {
+  let stderr = "";
+  let failure;
+  let closed = false;
+  const lines = createInterface({ input: child.stdout });
+  lines.on("line", line => {
     if (!line.trim()) return;
     let msg;
     try {
       msg = JSON.parse(line);
     } catch {
+      fail(new Error(`invalid engine JSON line: ${line}`));
       return;
     }
-    if (msg.state?.view) {
-      lastView = JSON.stringify(msg.state.view);
-    }
-    if (msg.id && pending.has(msg.id)) {
-      const { resolve: resReq, reject: rejReq } = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) rejReq(new Error(msg.error));
-      else resReq(msg.state);
-    }
+    if (msg.state?.view) lastView = JSON.stringify(msg.state.view);
+    const waiting = pending.get(msg.id);
+    if (!waiting) return;
+    if (msg.error) waiting.reject(new Error(msg.error));
+    else waiting.resolve(msg.state);
   });
-  let stderr = "";
-  child.stderr.on("data", (d) => {
-    stderr += d.toString("utf8");
-  });
-  let exited = false;
-  const exitPromise = new Promise((resolveExit) => {
-    child.once("exit", () => {
-      exited = true;
+  child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
+  function fail(error) {
+    failure = error;
+    for (const waiting of pending.values()) waiting.reject(error);
+  }
+  child.on("error", fail);
+  child.stdin.on("error", fail);
+  const exitPromise = new Promise(resolveExit => {
+    child.once("close", (code, signal) => {
+      closed = true;
+      fail(new Error(`engine closed (${code ?? signal}): ${stderr}`));
       resolveExit();
     });
   });
 
-  // On Windows, startup refresh + connect each run PowerShell GUI/install probes
-  // (guiProbeTimeout is 30s per probe), so allow generous headroom on Windows CI.
   const requestTimeoutMs = isWin ? 180_000 : 45_000;
-
-  function request(payload) {
-    const id = `req-${++seq}`;
-    return new Promise((resReq, rejReq) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        rejReq(new Error(`timeout waiting for ${payload.action} after ${requestTimeoutMs}ms (lastView: ${lastView}, stderr: ${stderr})`));
-      }, requestTimeoutMs);
-      pending.set(id, {
-        resolve: (st) => {
+  return {
+    request(payload) {
+      if (failure) return Promise.reject(failure);
+      const id = `req-${++seq}`;
+      return new Promise((resolveRequest, rejectRequest) => {
+        function finish(callback, value) {
           clearTimeout(timer);
-          resReq(st);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          rejReq(err);
-        },
+          pending.delete(id);
+          callback(value);
+        }
+        const timer = setTimeout(() => {
+          finish(rejectRequest, new Error(`timeout waiting for ${payload.action} after ${requestTimeoutMs}ms (lastView: ${lastView}, stderr: ${stderr})`));
+        }, requestTimeoutMs);
+        pending.set(id, {
+          resolve: value => finish(resolveRequest, value),
+          reject: error => finish(rejectRequest, error),
+        });
+        child.stdin.write(JSON.stringify({ id, ...payload }) + "\n");
       });
-      child.stdin.write(JSON.stringify({ id, ...payload }) + "\n");
-    });
+    },
+    async stop() {
+      child.stdin.end();
+      await Promise.race([exitPromise, delay(3000, null, { ref: false })]);
+      if (!closed) {
+        child.kill();
+        await exitPromise;
+      }
+    },
+  };
+}
+
+function assertInstallIsolation(desktop) {
+  assert.equal(desktop.installTasks?.length ?? 0, 0, "smoke must never start an installer");
+  for (const agent of agents) {
+    const tool = desktop.tools?.find(entry => entry.agent === agent);
+    assert.equal(tool?.cliVersion, fixtureVersion, `${agent} must resolve to the sandbox CLI`);
+    if (isWin || isMac) {
+      assert.equal(tool.guiInspected, true, `${agent} GUI sandbox fixture was not inspected`);
+      assert.equal(tool.guiInstalled, true, `${agent} GUI sandbox fixture was not detected`);
+      assert.equal(tool.guiVersion, fixtureVersion, `${agent} must resolve to the sandbox GUI`);
+    }
+  }
+}
+
+const readText = path => readFileSync(path, "utf8");
+const readJSON = path => JSON.parse(readText(path));
+const claudeSettingsPath = join(sandbox, ".claude", "settings.json");
+const codexConfigPath = join(sandbox, ".codex", "config.toml");
+const claudeJSONPath = join(sandbox, ".claude.json");
+const codexCatalogPath = join(sandbox, ".jieshangai", "codex-catalog.json");
+const origClaude = '{\n  "theme": "dark",\n  "env": {\n    "USER_CUSTOM": "keep"\n  }\n}\n';
+const origCodex = '[profiles.work]\napproval_policy = "on-request"\n';
+
+async function main() {
+  await new Promise((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", resolveListen);
+  });
+  const { port } = server.address();
+  const origin = `http://127.0.0.1:${port}`;
+  console.log(`[smoke] mock gateway listening on ${origin}`);
+  const engineBin = join(sandbox, isWin ? "jieshangai-engine.exe" : "jieshangai-engine");
+  const ldflags = `-X=main.version=0.2.0-smoke -X=jieshangai/client/runtime.TestOrigin=${origin}`;
+  execFileSync("go", ["build", "-buildvcs=false", "-ldflags", ldflags, "-o", engineBin, "./cmd/jieshangai-engine"],
+    { cwd: runtimeDir, stdio: "inherit", env: goEnv });
+  console.log(`[smoke] built isolated engine binary: ${engineBin}`);
+
+  fixture(claudeSettingsPath, origClaude);
+  fixture(codexConfigPath, origCodex);
+  const env = sandboxEnvironment(origin);
+  let engine = startEngine(engineBin, env);
+  const request = payload => engine.request(payload);
+  const call = (action, agent, fields = {}) => request({ action, agent, ...fields });
+  let ticketNumber = 0;
+  async function connect(agent) {
+    const desktop = await call("connect-ticket", agent, { ticket: `smoke_${agent}_ticket_${++ticketNumber}` });
+    assertInstallIsolation(desktop);
+    const status = desktop.statuses.find(item => item.agent === agent);
+    assert.equal(status?.state, "ok", `expected ${agent} connected, got ${JSON.stringify(desktop.view)}`);
+    return desktop;
+  }
+
+  async function restore() {
+    const confirm = await request({ action: "restore" });
+    assert.equal(confirm.view?.screen, "confirm");
+    assert.equal(confirm.view?.action, "restore-confirm");
+    const restored = await request({ action: "restore-confirm", confirm: true });
+    assert.match(restored.view?.notice ?? "", /恢复/);
+    assert.deepEqual(readFileSync(claudeSettingsPath), Buffer.from(origClaude), "Claude settings must restore byte-identically");
+    assert.deepEqual(readFileSync(codexConfigPath), Buffer.from(origCodex), "Codex config must restore byte-identically");
+    assert.equal(existsSync(codexCatalogPath), false, "restore must remove the generated Codex catalog");
+    assert.equal(existsSync(join(sandbox, ".jieshangai", "codex.env")), false, "restore must remove the Codex key file");
+    for (const agent of agents) {
+      assert.equal(restored.statuses.find(entry => entry.agent === agent)?.configured ?? false, false);
+    }
+    return restored;
   }
 
   try {
-    // Connect Claude Code
-    const stClaude = await request({ action: "connect-ticket", agent: "claude", ticket: "smoke_claude_ticket_001" });
+    // A queued action waits for startup inspection. Fail before any connection
+    // if a native platform did not detect the sandbox fixtures.
+    assertInstallIsolation(await request({ action: "home" }));
+    const stClaude = await connect("claude");
     const claudeStatus = stClaude.statuses.find((s) => s.agent === "claude");
     assert.equal(claudeStatus?.state, "ok", `expected claude ok, got ${JSON.stringify(claudeStatus)}`);
     assert.equal(claudeStatus?.tier, "balanced");
@@ -344,10 +511,9 @@ async function main() {
     assert.equal(writtenClaude.env.ANTHROPIC_AUTH_TOKEN, "sk-smoke-claude");
     const claudeJson = JSON.parse(readFileSync(join(sandbox, ".claude.json"), "utf8"));
     assert.equal(claudeJson.hasCompletedOnboarding, true, "must mark Claude onboarding complete");
-    console.log("[smoke] PASS 1/5: Claude Code connected, onboarding bypassed, balance & 3 tiers loaded");
+    console.log("[smoke] PASS 1/10: Claude Code connected, onboarding bypassed, balance & 3 tiers loaded");
 
-    // Connect Codex
-    const stCodex = await request({ action: "connect-ticket", agent: "codex", ticket: "smoke_codex_ticket_002" });
+    const stCodex = await connect("codex");
     const codexStatus = stCodex.statuses.find((s) => s.agent === "codex");
     assert.equal(codexStatus?.state, "ok", `expected codex ok, got ${JSON.stringify(codexStatus)}`);
     assert.equal(codexStatus?.tier, "balanced");
@@ -355,7 +521,7 @@ async function main() {
     assert.ok(writtenCodex.includes("[profiles.work]"), "must preserve existing Codex profiles");
     assert.ok(writtenCodex.includes(`${origin}/v1`), "must write gateway base_url");
     assert.ok(writtenCodex.includes("model_catalog_json"), "must sync Codex catalog on connect");
-    console.log("[smoke] PASS 2/5: Codex connected, catalog synced & existing [profiles.work] preserved");
+    console.log("[smoke] PASS 2/10: Codex connected, catalog synced & existing [profiles.work] preserved");
 
     // Switch Claude tier inline -> economy; Codex must remain balanced
     const stSwitched = await request({ action: "switch-tier", agent: "claude", tier: "economy" });
@@ -374,52 +540,212 @@ async function main() {
     assert.equal(synced.view.switchStatus, "done");
     assert.equal(synced.catalogs.claude.tier, "balanced");
     assert.equal(state.tierSwitches, 2, "neither recovery action may repeat the tier PUT");
-    console.log("[smoke] PASS 3/5: Tier change and lost reply recovered without repeating PUT");
+    console.log("[smoke] PASS 3/10: Tier change and lost reply recovered without repeating PUT");
 
     // Strict /v1/models check + real test-chat message probe
     const stCheck = await request({ action: "check", agent: "claude" });
     assert.equal(stCheck.view?.notice, "连接检查通过。");
     assert.ok(state.checks >= 1);
     const stChat = await request({ action: "test-chat", agent: "claude" });
-    assert.ok(stChat.view?.notice?.includes("对话已通"), `expected chat probe pass notice, got ${stChat.view?.notice}`);
+    assert.ok(stChat.view?.notice?.includes("对话已通"), `expected Claude chat probe pass notice, got ${stChat.view?.notice}`);
+    const codexChat = await call("test-chat", "codex");
+    assert.match(codexChat.view?.notice ?? "", /对话已通/);
+    assert.deepEqual(state.chatCalls, { claude: 1, codex: 1 });
     const stUsage = await request({ action: "usage-load", range: "7d" });
     assert.equal(stUsage.usage?.range, "7d");
     assert.equal(stUsage.usage?.requests, 9);
     assert.equal(stUsage.usage?.logs?.length, 1);
     const stCatalog = await request({ action: "catalog-load", agent: "claude" });
     assert.equal(stCatalog.catalogs?.claude?.models?.length, 3);
-    console.log("[smoke] PASS 4/5: /v1/models check, real test-chat probe, usage-load & catalog-load passed");
+    console.log("[smoke] PASS 4/10: /v1/models check, real test-chat probe, usage-load & catalog-load passed");
 
-    // Global restore -> confirm -> verify original configs cleanly restored
-    const stConfirm = await request({ action: "restore" });
-    assert.equal(stConfirm.view?.screen, "confirm");
-    assert.equal(stConfirm.view?.action, "restore-confirm");
-    const stRestored = await request({ action: "restore-confirm", confirm: true });
-    assert.ok(stRestored.view?.notice?.includes("恢复"));
+    await restore();
+    assert.equal(existsSync(claudeJSONPath), false, "connection-only restore must remove the onboarding file");
+    console.log("[smoke] PASS 5/10: Full restore reverted both assistants and onboarding state");
 
-    assert.equal(readFileSync(claudeSettingsPath, "utf8"), origClaude, "Claude settings must restore byte-identically");
-    assert.equal(readFileSync(codexConfigPath, "utf8"), origCodex, "Codex config must restore byte-identically");
-    assert.equal(existsSync(join(sandbox, ".claude.json")), false, "Claude onboarding file created by connect must be removed on restore");
-    console.log("[smoke] PASS 5/5: Full restore cleanly reverted both assistants and onboarding state");
-  } finally {
-    child.stdin.end();
-    await Promise.race([
-      exitPromise,
-      new Promise((r) => setTimeout(r, 3_000)),
-    ]);
-    if (!exited) {
-      child.kill();
-      await Promise.race([
-        exitPromise,
-        new Promise((r) => setTimeout(r, 3_000)),
-      ]);
+    for (const agent of agents) await connect(agent);
+    const native = await call("select-model", "claude", { mode: "native" });
+    assert.equal(native.catalogs.claude.claude_mode, "native");
+    assert.equal(native.catalogs.claude.active_model, models.native);
+    assert.equal(readJSON(claudeSettingsPath).env.ANTHROPIC_MODEL, models.native);
+    const cn = await call("select-model", "claude", { mode: "cn", model: models.cn });
+    assert.equal(cn.catalogs.claude.claude_mode, "cn");
+    assert.equal(cn.catalogs.claude.active_model, models.cn);
+    for (const key of ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"]) {
+      assert.equal(readJSON(claudeSettingsPath).env[key], models.cn, `${key} must use the selected CN model`);
     }
+    const codex = await call("select-model", "codex", { model: models.codexAlternative });
+    assert.equal(codex.catalogs.codex.active_model, models.codexAlternative);
+    assert.match(readText(codexConfigPath), /^model = "gpt-5-mini"/m);
+    const catalog = readJSON(codexCatalogPath);
+    assert.ok(catalog.models.some(model => model.slug === models.codexAlternative));
+    const catalogBytes = readFileSync(codexCatalogPath);
+    await engine.stop();
+    engine = startEngine(engineBin, env);
+    assertInstallIsolation(await request({ action: "home" }));
+    const persistedClaude = await call("catalog-load", "claude");
+    assert.equal(persistedClaude.catalogs.claude.claude_mode, "cn");
+    assert.equal(persistedClaude.catalogs.claude.active_model, models.cn);
+    const persistedCodex = await call("catalog-load", "codex");
+    assert.equal(persistedCodex.catalogs.codex.default_model, models.codex);
+    assert.equal(persistedCodex.catalogs.codex.active_model, models.codexAlternative);
+    assert.deepEqual(readFileSync(codexCatalogPath), catalogBytes);
+    console.log("[smoke] PASS 6/10: Claude native/CN modes and Codex model persisted across engine restart");
+
+    const mcpInputs = [
+      { name: "smoke_stdio", type: "stdio", command: "smoke-mcp", args: ["--test"], cwd: sandbox, env: { MCP_TOKEN: "stdio-secret" } },
+      { name: "smoke_http", type: "http", url: `${origin}/test-mcp`, headers: { Authorization: "http-secret" } },
+      { name: "smoke_sse", type: "sse", url: `${origin}/test-sse`, headers: { Authorization: "sse-secret" } },
+    ];
+    const projectedMcp = (agent, { name }) => agent === "claude"
+      ? readJSON(claudeJSONPath).mcpServers?.[name]
+      : readText(codexConfigPath).includes(`[mcp_servers.${name}]`);
+    async function saveMcp(agent, mcp) {
+      const saved = await call("mcp-save", agent, { mcp });
+      const entry = saved.mcp[agent].find(item => item.name === mcp.name);
+      assert.ok(entry?.id, `expected ID for ${agent}/${mcp.name}`);
+      return entry.id;
+    }
+    function assertMcpProjection(agent, input) {
+      const entry = projectedMcp(agent, input);
+      if (agent === "claude") {
+        assert.deepEqual(entry, input.type === "stdio"
+          ? { type: input.type, command: input.command, args: input.args, cwd: input.cwd, env: input.env }
+          : { type: input.type, url: input.url, headers: input.headers });
+      } else {
+        assert.equal(entry, true);
+        const config = readText(codexConfigPath);
+        const table = input.type === "stdio" ? "env" : "http_headers";
+        const fields = input.env ?? input.headers;
+        const header = `[mcp_servers.${input.name}.${table}]`;
+        const keyValues = Object.entries(fields).map(([key, value]) => `${key} = "${value}"`).join("\n");
+        assert.ok(config.includes(`${header}\n${keyValues}`), `expected ${header} values`);
+        assert.ok(config.includes(input.type === "stdio" ? `command = "${input.command}"` : `url = "${input.url}"`));
+      }
+    }
+    for (const agent of agents) {
+      for (const input of mcpInputs) {
+        const secretField = input.type === "stdio" ? "env" : "headers";
+        const secretName = Object.keys(input[secretField])[0];
+        const id = await saveMcp(agent, input);
+        const listed = await call("mcp-list", agent);
+        const entry = listed.mcp[agent].find(item => item.id === id);
+        assert.equal(entry.enabled, false);
+        assert.deepEqual(entry[secretField], { [secretName]: "" });
+        assert.ok(!JSON.stringify(listed).includes(input[secretField][secretName]), "IPC state must mask MCP secrets");
+        const enabled = await call("mcp-enable", agent, { promptId: id });
+        assert.equal(enabled.mcp[agent].find(item => item.id === id)?.enabled, true);
+        assertMcpProjection(agent, input);
+        const edited = { ...input, ...(input.type === "stdio" ? { args: ["--edited"] } : { url: `${input.url}/edited` }) };
+        await saveMcp(agent, { ...edited, id, [secretField]: { [secretName]: "" } });
+        assertMcpProjection(agent, edited);
+        const disabled = await call("mcp-disable", agent, { promptId: id });
+        assert.equal(disabled.mcp[agent].find(item => item.id === id)?.enabled, false);
+        assert.ok(!projectedMcp(agent, input), `${agent}/${input.name} must be unprojected`);
+        await call("mcp-delete", agent, { promptId: id });
+        const afterDelete = await call("mcp-list", agent);
+        assert.ok(!afterDelete.mcp?.[agent]?.some(item => item.id === id));
+      }
+    }
+    console.log("[smoke] PASS 7/10: stdio, HTTP and SSE MCP lifecycles passed for both assistants");
+
+    const promptFiles = {
+      claude: join(sandbox, ".claude", "CLAUDE.md"),
+      codex: join(sandbox, ".codex", "AGENTS.md"),
+    };
+    for (const [agent, file] of Object.entries(promptFiles)) {
+      const content = `# ${agent} prompt\nWrite a short reply.\n`;
+      const saved = await call("prompt-save", agent, { name: "Smoke prompt", content });
+      const { id, enabled } = saved.prompts[agent].find(item => item.name === "Smoke prompt");
+      assert.equal(enabled, false);
+      assert.equal(existsSync(file), false);
+      const active = await call("prompt-enable", agent, { promptId: id });
+      assert.equal(active.prompts[agent].find(item => item.id === id)?.enabled, true);
+      assert.equal(readText(file), content);
+      const edited = content + "Use Markdown.\n";
+      await call("prompt-save", agent, { promptId: id, name: "Smoke prompt edited", content: edited });
+      assert.equal(readText(file), edited);
+      const deactivated = await call("prompt-enable", agent, { promptId: "" });
+      assert.equal(deactivated.prompts[agent].find(item => item.id === id)?.enabled, false);
+      assert.equal(readText(file), "");
+      await call("prompt-delete", agent, { promptId: id });
+      const listed = await call("prompts-list", agent);
+      assert.ok(!listed.prompts?.[agent]?.some(item => item.id === id));
+    }
+    console.log("[smoke] PASS 8/10: Both prompt projections track save, enable, edit, deactivate and delete");
+
+    const workDir = join(sandbox, "project");
+    mkdirSync(workDir);
+    const setDir = path => request({ action: "set-work-dir", workDir: path });
+    const selected = await setDir(workDir);
+    assert.equal(selected.workDir, workDir);
+    assert.deepEqual(selected.recentDirs, [workDir]);
+    await assert.rejects(setDir(join(sandbox, "missing")), /所选文件夹不存在或无法访问/);
+    const afterInvalid = await request({ action: "state" });
+    assert.equal(afterInvalid.workDir, workDir);
+    assert.deepEqual(afterInvalid.recentDirs, [workDir]);
+    const reset = await setDir("");
+    assert.equal(reset.workDir, join(sandbox, "jieshangai-workspace"));
+    assert.deepEqual(reset.recentDirs, [workDir]);
+
+    const skillFile = agent => join(sandbox, `.${agent}`, "skills", "smoke-skill", "SKILL.md");
+    const skillAction = (action, agent) => call(action, agent, { skillDir: "smoke-skill" });
+    const skillState = (desktop, agent) => desktop.skills?.[agent]?.find(item => item.dir === "smoke-skill");
+    const skillSource = "---\nname: Smoke Skill\ndescription: Sandbox test fixture\n---\n# Practice\n";
+    fixture(skillFile("claude"), skillSource);
+    assert.equal(skillState(await skillAction("skills-list", "claude"), "claude").managed, false);
+    const imported = skillState(await skillAction("skill-import", "claude"), "claude");
+    assert.equal(imported.managed, true);
+    assert.equal(imported.origin, "claude");
+    assert.equal(imported.enabled, true);
+    const skillEnabled = skillState(await skillAction("skill-enable", "codex"), "codex");
+    assert.equal(skillEnabled.enabled, true);
+    assert.equal(readText(skillFile("codex")), skillSource);
+    assert.equal(skillState(await skillAction("skill-disable", "codex"), "codex").enabled, false);
+    assert.equal(existsSync(skillFile("codex")), false);
+    await skillAction("skill-disable", "claude");
+    assert.equal(existsSync(skillFile("claude")), false);
+    const deleted = await skillAction("skill-delete", "claude");
+    assert.equal(skillState(deleted, "claude"), undefined);
+    assert.equal(existsSync(join(sandbox, ".jieshangai", "skills", "files", "smoke-skill")), false);
+    console.log("[smoke] PASS 9/10: Work directory updates, rejection and reset plus local skill lifecycle passed");
+
+    // Leave managed projections in place so restore must actually remove them.
+    for (const agent of agents) {
+      const input = mcpInputs[0];
+      const id = await saveMcp(agent, input);
+      await call("mcp-enable", agent, { promptId: id });
+      assertMcpProjection(agent, input);
+    }
+    fixture(skillFile("claude"), skillSource);
+    await skillAction("skill-import", "claude");
+    await skillAction("skill-enable", "codex");
+    assert.equal(readText(skillFile("codex")), skillSource);
+    const adoptedMarker = join(dirname(skillFile("claude")), ".jieshangai-skill");
+    assert.equal(existsSync(adoptedMarker), true);
+    assert.equal(readJSON(claudeJSONPath).hasCompletedOnboarding, true);
+
+    const restored = await restore();
+    const claudeAfterRestore = existsSync(claudeJSONPath) ? readJSON(claudeJSONPath) : {};
+    assert.equal(Object.hasOwn(claudeAfterRestore, "hasCompletedOnboarding"), false);
+    assert.deepEqual(claudeAfterRestore.mcpServers ?? {}, {}, "restore must remove the Claude MCP projection");
+    for (const agent of agents) {
+      assert.ok(!restored.mcp?.[agent]?.some(item => item.enabled), `${agent} MCP projection must be disabled`);
+    }
+    assert.equal(existsSync(skillFile("codex")), false, "restore must remove the managed skill copy");
+    assert.equal(existsSync(adoptedMarker), false, "restore must remove the adopted skill marker");
+    assert.equal(readText(skillFile("claude")), skillSource, "restore must preserve the pre-existing skill");
+    assert.equal(existsSync(join(sandbox, ".jieshangai", "desktop-gui-backup.json")), false);
+    assert.deepEqual(blockedRequests, [], "engine must never attempt an external request or GUI install");
+    console.log("[smoke] PASS 10/10: Full restore cleared active projections and preserved original config bytes");
+  } finally {
+    await engine.stop();
   }
 }
 
 try {
   await main();
-  console.log("[smoke] ALL 5 REAL-ENGINE E2E CHECKS PASSED");
+  console.log("[smoke] ALL 10 REAL-ENGINE E2E CHECKS PASSED");
 } finally {
   server.close();
   rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

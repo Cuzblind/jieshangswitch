@@ -1,0 +1,316 @@
+#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { posix } from "node:path";
+
+const root = new URL("../../../", import.meta.url);
+// Preserve line boundaries and quoted text while excluding commented-out code.
+const quoted = /"(?:\\.|[^"\\])*"|`[^`]*`/g;
+const commentOrString = new RegExp(`${quoted.source}|/\\*[\\s\\S]*?\\*/|//[^\\n]*`, "g");
+const mask = text => text.replace(/[^\r\n]/g, " ");
+
+function source(...segments) {
+  const file = posix.join(...segments);
+  return {
+    file,
+    code: readFileSync(new URL(file, root), "utf8").replace(commentOrString, token => (
+      token.startsWith("/") ? mask(token) : token
+    )),
+  };
+}
+
+function requireMatch({ file, code }, pattern, field) {
+  const match = pattern.exec(code);
+  if (!match) throw new Error(`${file} · ${field}: expected ${pattern}`);
+  return match;
+}
+
+function body(source, start, field) {
+  const match = requireMatch(source, start, field);
+  const open = match.index + match[0].length;
+  const rest = source.code.slice(open);
+  let depth = 1;
+  for (const token of rest.matchAll(new RegExp(`${quoted.source}|[{}]`, "g"))) {
+    if (token[0] === "{") depth++;
+    if (token[0] === "}" && --depth === 0) {
+      return { file: source.file, code: rest.slice(0, token.index) };
+    }
+  }
+  throw new Error(`${source.file} · ${field}: unclosed block`);
+}
+
+function topLevel(code) {
+  let depth = 0;
+  let start = 0;
+  let result = "";
+  for (const token of code.matchAll(new RegExp(`${quoted.source}|[{}]`, "g"))) {
+    if (token[0] === "{" && depth++ === 0) {
+      result += code.slice(start, token.index + 1);
+      start = token.index + 1;
+    }
+    if (token[0] === "}" && --depth === 0) {
+      result += mask(code.slice(start, token.index));
+      start = token.index;
+    }
+  }
+  return result + code.slice(start);
+}
+
+function equal(file, field, actual, expected, reference) {
+  if (actual !== expected) {
+    throw new Error(`${file} · ${field}: found ${actual}, expected ${expected}${reference ? ` from ${reference}` : ""}`);
+  }
+}
+
+function sameNames(file, field, actual, expected, reference) {
+  const seen = new Set(actual);
+  equal(file, `${field} duplicate entries`, actual.length - seen.size, 0);
+  const wanted = new Set(expected);
+  const missing = [...wanted].filter(name => !seen.has(name));
+  const extra = [...seen].filter(name => !wanted.has(name));
+  if (missing.length || extra.length) {
+    throw new Error(`${file} · ${field}: missing [${missing}], extra [${extra}]${reference ? ` compared with ${reference}` : ""}`);
+  }
+}
+
+function strings(text) {
+  return [...text.matchAll(/"([\w-]+)"/g)].map(match => match[1]);
+}
+
+function goCases(code) {
+  return [...topLevel(code).matchAll(/^\s*case\s+((?:"[\w-]+"\s*,\s*)*"[\w-]+")\s*:/gm)]
+    .flatMap(match => strings(match[1]));
+}
+
+function goFields(source, field) {
+  const { code } = body(source, new RegExp(`\\btype\\s+${field}\\s+struct\\s*{`), field);
+  return [...topLevel(code).matchAll(/^\s*\w+[ \t]+([^\s]+)[ \t]+`json:"(\w+)(,omitempty)?"`/gm)]
+    .map(([, type, name, optional]) => ({ name, type, optional: Boolean(optional) }));
+}
+
+function tsFields(source, field) {
+  const { code } = body(source, new RegExp(`\\bexport\\s+interface\\s+${field}\\s*{`), field);
+  return [...topLevel(code).matchAll(/^[ \t]*(\w+)(\?)?[ \t]*:\s*([^;]+);/gm)]
+    .map(([, name, optional, type]) => ({
+      name, type: type.trim().replace(/\{\s*}/g, "{}"), optional: Boolean(optional),
+    }));
+}
+
+function crossCheckActions(policy, native, ts, go, goApp) {
+  const variants = body(policy, /pub enum Action\s*{/, "Action");
+  requireMatch(policy, /#\[serde\(rename_all\s*=\s*"kebab-case"\)\]\s*pub enum Action\b/, "Action serde naming");
+  const names = body(policy, /pub fn name\(self\)[^{]*{/, "Action::name()");
+  const pairs = [...names.code.matchAll(/Self::(\w+)\s*=>\s*"([\w-]+)"/g)];
+  const nameByVariant = new Map(pairs.map(([, variant, name]) => [variant, name]));
+  sameNames(policy.file, "Action::name() variants", pairs.map(([, variant]) => variant),
+    [...variants.code.matchAll(/\b(\w+)\s*,/g)].map(([, variant]) => variant), "enum Action");
+  for (const [variant, name] of nameByVariant) {
+    const serdeName = variant.replace(/([A-Z])/g, "-$1").slice(1).toLowerCase();
+    equal(policy.file, `Action::${variant} wire name`, name, serdeName);
+  }
+  const rustNames = [...nameByVariant.values()];
+  equal(policy.file, "Action count", rustNames.length, 54);
+  const tsUnion = requireMatch(ts, /export type Action\s*=([^;]+);/, "Action");
+  sameNames(ts.file, "Action", strings(tsUnion[1]), rustNames, policy.file);
+  const clipboard = ["copy-qq", "copy-email", "copy-report", "copy-first-prompt"];
+  const nativeAction = body(native, /async fn desktop_action\([^]*?\)\s*->\s*Result<Value, String>\s*{/, "desktop_action");
+  const beforeDispatch = requireMatch(nativeAction, /([^]*?)\.request\(json!\(/, "desktop_action engine dispatch")[1];
+  const handled = [...beforeDispatch.matchAll(/\bAction::(\w+)/g)].map(([, variant]) => nameByVariant.get(variant));
+  sameNames(native.file, "native-only clipboard actions", handled, clipboard, policy.file);
+  const desktopAction = body(go, /func \(a \*App\) DesktopAction\([^)]*\) error\s*{/, "DesktopAction");
+  const dispatch = body(desktopAction, /r\s*=\s*a\.reserveDesktopRequest\(r\)\s*switch r\.Action\s*{/, "DesktopAction dispatcher");
+  const admission = body(desktopAction, /switch r\.Action\s*{/, "DesktopAction agent admission");
+  const serve = body(go, /func \(a \*App\) ServeDesktop\([^)]*\) error\s*{/, "ServeDesktop");
+  const dispatchNames = goCases(dispatch.code);
+  sameNames(go.file, "DesktopAction cases", dispatchNames,
+    [...rustNames.filter(name => !clipboard.includes(name)), "connect-ticket"], policy.file);
+  const internal = [...serve.code.matchAll(/if r\.Action\s*==\s*"([\w-]+)"/g)].map(([, name]) => name);
+  sameNames(go.file, "ServeDesktop special actions", internal, ["state", "cancel-install"]);
+  requireMatch(serve, /if r\.Action\s*==\s*"state"\s*{\s*emit\(r\.ID, ""\)\s*continue/, "internal state reply");
+  requireMatch(native, /json!\(\s*{\s*"action"\s*:\s*"connect-ticket"\s*,\s*"ticket"\s*:\s*ticket\s*,\s*"agent"\s*:\s*agent/, "internal connect-ticket request");
+  const agents = strings(requireMatch(ts, /export type Agent\s*=([^;]+);/, "Agent")[1]);
+  sameNames(policy.file, "valid_agent()", strings(body(policy, /pub fn valid_agent\([^)]*\)[^{]*{/, "valid_agent").code), agents, ts.file);
+  sameNames(goApp.file, "validAgent()", strings(body(goApp, /func validAgent\([^)]*\) bool\s*{/, "validAgent").code), agents, ts.file);
+  requireMatch(admission, /default:\s*if !validAgent\(r\.Agent\)\s*{\s*return errors\.New\(/, "agent-required fallback");
+  requireMatch(nativeAction, /!policy::valid_agent\(value\)\)\s*\|\|\s*\(action\.requires_agent\(\) && agent\.is_none\(\)\)/, "requires_agent() enforcement");
+  const requires = body(policy, /pub fn requires_agent\(self\)[^{]*{/, "requires_agent()");
+  const pattern = requireMatch(requires, /^\s*matches!\(\s*self,\s*(Self::\w+(?:\s*\|\s*Self::\w+)*)\s*\)\s*$/, "requires_agent() members");
+  const required = [...pattern[1].matchAll(/Self::(\w+)/g)].map(([, variant]) => nameByVariant.get(variant));
+  const optional = goCases(admission.code);
+  sameNames(go.file, "agent-optional cases", optional, optional.filter(name => dispatchNames.includes(name)));
+  sameNames(policy.file, "requires_agent()", [...required, "connect-ticket"],
+    dispatchNames.filter(name => !optional.includes(name)), go.file);
+  console.log(`[contract] 54 public actions, 4 native clipboard handlers, 2 engine-only actions and ${required.length} required-agent actions agree.`);
+  return { ...nativeAction, params: requireMatch(native, /async fn desktop_action\(([^]*?)\)\s*->/, "desktop_action parameters")[1] };
+}
+
+function crossCheckFields(policy, nativeAction, ts, go, mcpGo, engine) {
+  const request = goFields(go, "DesktopRequest");
+  const outbound = requireMatch(nativeAction, /\.request\(json!\(\s*{([^]*?)}\s*\)\)/, "Rust request payload")[1];
+  const nativeKeys = [...outbound.matchAll(/"([\w]+)"\s*:/g)].map(([, key]) => key);
+  requireMatch(engine, /request\["id"\]\s*=\s*json!\(id\)/, "request ID injection");
+  sameNames(go.file, "DesktopRequest JSON fields", request.map(field => field.name),
+    [...nativeKeys, "id", "ticket"], nativeAction.file);
+
+  for (const { name, type } of request) {
+    if (["id", "ticket", "skillZip"].includes(name)) continue;
+    const rustName = name.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
+    const rustType = { action: "Action", confirm: "bool", mcp: "Option<policy::McpServer>" }[name] ?? "Option<String>";
+    requireMatch({ file: nativeAction.file, code: nativeAction.params },
+      new RegExp(`\\b${rustName}:\\s*${rustType}\\s*,`), `desktop_action.${name}`);
+    equal(go.file, `DesktopRequest.${name} type`, type, { confirm: "bool", mcp: "*MCPServer" }[name] ?? "string");
+  }
+
+  const state = goFields(go, "DesktopState");
+  const tsState = tsFields(ts, "DesktopState");
+  const nativeState = { engineReady: "boolean", engineError: "string", revision: "number" };
+  const nativeFields = Object.keys(nativeState);
+  const rustStateKeys = [...engine.code.matchAll(/\b(?:state|cache)\["(\w+)"\]\s*=/g)].map(([, key]) => key);
+  sameNames(engine.file, "native DesktopState fields", [...new Set(rustStateKeys)], nativeFields);
+  sameNames(ts.file, "DesktopState JSON fields", tsState.map(field => field.name),
+    [...state.map(field => field.name), ...nativeFields], go.file);
+  const initialState = body(engine, /cache:\s*Mutex::new\(\s*json!\(\s*{/, "initial DesktopState cache");
+  const required = [...topLevel(initialState.code).matchAll(/"(\w+)"\s*:/g)]
+    .map(([, key]) => key).filter(key => !Object.hasOwn(nativeState, key));
+  sameNames(ts.file, "DesktopState required during startup", tsState.filter(field => !field.optional).map(field => field.name), required, engine.file);
+  const stateTypes = {
+    bool: "boolean",
+    uint64: "number",
+    "[]string": "string[]",
+    "[]AgentStatus": "Assistant[]",
+    "*Balance": "{}",
+    "*WorkspaceInfo": "WorkspaceInfo",
+    "*TodayUsageSummary": "TodayUsageSummary",
+    "*UsageSnapshot": "UsageSnapshot",
+    "map[string]*DesktopCatalogPayload": "Partial<Record<Agent, CatalogSnapshot>>",
+    "[]ToolStatus": "Array<{}>",
+    "[]InstallTask": "Array<{}>",
+    UpdateCheckState: "{}",
+    "map[string][]Prompt": "Partial<Record<Agent, Prompt[]>>",
+    "map[string][]MCPServer": "Partial<Record<Agent, McpServer[]>>",
+    "map[string][]Skill": "Partial<Record<Agent, Skill[]>>",
+    "*RemoteSkillsCatalog": "RemoteSkillsCatalog",
+  };
+  for (const { name, optional, type } of state) {
+    const tsField = tsState.find(field => field.name === name);
+    equal(ts.file, `DesktopState.${name} type`, tsField.type, stateTypes[type] ?? type, go.file);
+    if (optional) equal(ts.file, `DesktopState.${name} optional`, tsField.optional, true, go.file);
+  }
+  for (const [name, type] of Object.entries(nativeState)) {
+    equal(ts.file, `DesktopState.${name} type`, tsState.find(field => field.name === name).type, type, engine.file);
+  }
+
+  requireMatch(policy, /#\[serde\(deny_unknown_fields\)\]\s*pub struct McpServer\b/, "McpServer denies unknown fields");
+  const rustMcp = body(policy, /pub struct McpServer\s*{/, "McpServer");
+  const rustMcpFields = [...rustMcp.code.matchAll(/((?:#\[serde\([^\n]*\)\]\s*)*)pub\s+(\w+):\s*(.*),/g)]
+    .map(([, attrs, name, type]) => ({
+      name: /rename\s*=\s*"(\w+)"/.exec(attrs)?.[1] ?? name,
+      type, optional: attrs.includes("default"),
+    }));
+  const goMcp = goFields(mcpGo, "MCPServer");
+  const tsMcp = tsFields(ts, "McpServer");
+  const mcpInput = strings(requireMatch(ts, /export type McpInput\s*=\s*Pick<McpServer,([^>]+)>/, "McpInput")[1]);
+  sameNames(ts.file, "McpInput", mcpInput, rustMcpFields.map(field => field.name), policy.file);
+  sameNames(ts.file, "McpServer", tsMcp.map(field => field.name), goMcp.map(field => field.name), mcpGo.file);
+  sameNames(mcpGo.file, "MCPServer state-only fields", goMcp.map(field => field.name).filter(name => !mcpInput.includes(name)),
+    ["enabled", "conflict", "external"]);
+  for (const { name, optional, type } of goMcp) {
+    const stateField = tsMcp.find(field => field.name === name);
+    const tsType = { bool: "boolean", "[]string": "string[]", "map[string]string": "Record<string, string>" }[type] ?? type;
+    equal(ts.file, `McpServer.${name} type`, name === "type" ? strings(stateField.type).join("|") : stateField.type,
+      name === "type" ? "stdio|http|sse" : tsType, mcpGo.file);
+    equal(ts.file, `McpServer.${name} optional`, stateField.optional, optional, mcpGo.file);
+    const input = rustMcpFields.find(field => field.name === name);
+    if (input) {
+      const rustType = { string: "String", "[]string": "Vec<String>", "map[string]string": "BTreeMap<String, String>" }[type];
+      equal(policy.file, `McpServer.${name} type`, input.type, rustType, mcpGo.file);
+      equal(policy.file, `McpServer.${name} serde default`, input.optional, optional || name === "id");
+    }
+  }
+  const transport = body(mcpGo, /switch s\.Type\s*{/, "validateMCP transport switch");
+  sameNames(mcpGo.file, "MCPServer transport cases", goCases(transport.code), ["stdio", "http", "sse"], ts.file);
+  console.log(`[contract] ${request.length} request fields, ${tsState.length} state fields and MCP request/state fields agree.`);
+}
+
+function checkLimits(nativeAction, policy, engine, go, mcp, prompts, skills, workDir, flow) {
+  function number(source, pattern, field) {
+    return Number(requireMatch(source, pattern, field)[1]);
+  }
+  function limit(source, pattern, field, expected, reference) {
+    equal(source.file, field, number(source, pattern, field), expected, reference);
+  }
+  const serve = body(go, /func \(a \*App\) ServeDesktop\([^)]*\) error\s*{/, "ServeDesktop frame");
+  const frame = number(serve, /scanner\.Buffer\(make\(\[\]byte,\s*\d+\),\s*(\d+)\s*\*\s*1024\)/, "scanner frame KiB");
+  equal(go.file, "scanner frame KiB", frame, 64);
+  requireMatch(serve, /d\.DisallowUnknownFields\(\)/, "DesktopRequest rejects unknown fields");
+  requireMatch(engine, /let mut frame\s*=\s*serde_json::to_vec\(&request\)[^;]*;\s*frame\.push\(b'\\n'\)/, "JSON Lines request framing");
+  limit(serve, /len\(r\.ID\) > (\d+)/, "request ID bytes", 64);
+  const promptKiB = number(prompts, /maxPromptContent\s*=\s*(\d+)\s*\*\s*1024/, "prompt content KiB");
+  limit(nativeAction, /content\.len\(\) > (\d+)\s*\*\s*1024/, "prompt content KiB", promptKiB, prompts.file);
+  limit(nativeAction, /name\.chars\(\)\.count\(\) > (\d+)/, "prompt name characters",
+    number(prompts, /maxPromptName\s*=\s*(\d+)/, "prompt name characters"), prompts.file);
+  requireMatch(prompts, /len\(\[\]rune\(name\)\) > maxPromptName|utf8\.RuneCountInString\(name\) > maxPromptName/, "prompt name units");
+  requireMatch(prompts, /len\(content\) > maxPromptContent/, "prompt content enforcement");
+  limit(nativeAction, /prompt_id\.len\(\) > (\d+)/, "prompt ID bytes", 64);
+  const dir = body(policy, /pub fn skill_dir_fits\([^)]*\)[^{]*{/, "skill_dir_fits");
+  const runes = number(skills, /const maxSkillDirRunes\s*=\s*(\d+)/, "maxSkillDirRunes");
+  requireMatch(skills, /utf8\.RuneCountInString\(dir\) > maxSkillDirRunes/, "skill directory length enforcement");
+  limit(dir, /dir\.chars\(\)\.count\(\) <= (\d+)/, "skill directory characters", runes, skills.file);
+  limit(dir, /dir\.len\(\) <= (\d+)/, "skill directory bytes", runes * 4, skills.file);
+  for (const [field, expected] of [["tier", 32], ["mode", 16], ["range", 16], ["work_dir", 1024]]) {
+    limit(nativeAction, new RegExp(`\\b${field}\\.len\\(\\) > (\\d+)`), `${field} bytes`, expected);
+  }
+  limit(workDir, /len\(trimmed\) > (\d+)/, "work directory bytes", 1024, nativeAction.file);
+  const model = body(policy, /pub fn model_id_fits\([^)]*\)[^{]*{/, "model_id_fits");
+  limit(model, /model\.len\(\) <= (\d+)/, "model ID bytes", 255);
+  for (const field of ["model_id_fits", "skill_dir_fits", "McpServer::too_large"]) {
+    requireMatch(nativeAction, new RegExp(`policy::${field}\\b`), `${field} enforcement`);
+  }
+  const goTicket = requireMatch(flow, /var reTicket = regexp\.MustCompile\(`\^\[A-Za-z0-9_-\]\{(\d+),(\d+)\}\$`\)/, "ticket alphabet and bytes");
+  const nativeTicket = requireMatch(policy, /!\((\d+)\.\.=(\d+)\)\.contains\(&ticket\.len\(\)\)/, "ticket bytes");
+  equal(policy.file, "ticket bytes", nativeTicket.slice(1).join("–"), goTicket.slice(1).join("–"), flow.file);
+  requireMatch(policy, /b\.is_ascii_alphanumeric\(\)\s*\|\|\s*b == b'_'\s*\|\|\s*b == b'-'/, "ticket alphabet");
+
+  const oversized = body(policy, /pub fn too_large\(&self\)[^{]*{/, "McpServer::too_large");
+  const rustMcpLimits = [...oversized.code.matchAll(/(?:self\s*\.\s*)?(\w+)\.len\(\)\s*>\s*(\d+)/g)]
+    .map(([, field, cap]) => `${field}=${cap}`);
+  const validator = body(mcp, /func validateMCP\(s MCPServer\) error\s*{/, "validateMCP");
+  const goMcpLimits = [
+    "id=64", "k=64", "k=64", // ID travels via promptId on other operations. Both key regexes cap at 64 ASCII bytes.
+    `name=${number(mcp, /reMCPName\s*=.*\{1,(\d+)\}/, "MCP name bytes")}`,
+    `a=${number(validator, /!ok\(a, (\d+)\)/, "MCP argument bytes")}`,
+    ...[...validator.code.matchAll(/!ok\(s\.(\w+), (\d+)\)/g)].map(([, field, cap]) => `${field.toLowerCase()}=${cap}`),
+    ...[...validator.code.matchAll(/len\(s\.(\w+)\) > (\d+)/g)].map(([, field, cap]) => `${field.toLowerCase()}=${cap}`),
+    ...[...validator.code.matchAll(/!ok\(v, (\d+)\)/g)].map(([, cap]) => `v=${cap}`),
+  ];
+  requireMatch(mcp, /reEnvName\s*=.*\{0,63\}/, "MCP environment key bytes");
+  requireMatch(mcp, /reHeaderName\s*=.*\{1,64\}/, "MCP header key bytes");
+  equal(policy.file, "MCP field limits", rustMcpLimits.sort().join(", "), goMcpLimits.sort().join(", "), mcp.file);
+
+  const bytes = frame * 1024;
+  const promptBytes = promptKiB * 1024;
+  const promptFrame = JSON.stringify({ id: "9".repeat(20), action: "prompt-save", agent: "claude", promptId: "p", name: "名".repeat(80), content: "a".repeat(promptBytes) }) + "\n";
+  equal(go.file, "plain maximum-size prompt fits JSON line", Buffer.byteLength(promptFrame) <= bytes, true);
+  console.log(`[contract] JSON Lines: ${frame} KiB frame, ${promptKiB} KiB prompt text; MCP, agent, ticket, skill, model and work-directory limits checked.`);
+  const escapedPrompt = JSON.stringify({ action: "prompt-save", content: "\u0000".repeat(promptBytes) });
+  const mcpArgs = JSON.stringify({ action: "mcp-save", mcp: { args: Array.from({ length: 64 }, () => "a".repeat(2048)) } });
+  if (Math.max(Buffer.byteLength(escapedPrompt), Buffer.byteLength(mcpArgs)) >= bytes) {
+    console.warn(`[contract] Existing framing gap: field-valid escaped prompts and combined MCP values can exceed ${frame} KiB; check the serialized frame before dispatch.`);
+  }
+}
+
+try {
+  const policy = source("client/desktop/src-tauri/src/policy.rs");
+  const native = source("client/desktop/src-tauri/src/lib.rs");
+  const engine = source("client/desktop/src-tauri/src/engine.rs");
+  const ts = source("client/desktop/src/lib/desktop.ts");
+  const go = source("client/runtime/desktop.go");
+  const mcp = source("client/runtime/mcp.go");
+  const nativeAction = crossCheckActions(policy, native, ts, go, source("client/runtime/app.go"));
+  crossCheckFields(policy, nativeAction, ts, go, mcp, engine);
+  checkLimits(nativeAction, policy, engine, go, mcp, source("client/runtime/prompts.go"),
+    source("client/runtime/skills.go"), source("client/runtime/workdir.go"), source("client/runtime/flow.go"));
+  console.log("[contract] PASS");
+} catch (error) {
+  console.error(`[contract] FAIL: ${error.message}`);
+  process.exitCode = 1;
+}
