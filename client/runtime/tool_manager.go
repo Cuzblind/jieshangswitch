@@ -38,30 +38,34 @@ type ToolStatus struct {
 }
 
 type toolManager struct {
-	root, goos, arch string
-	origin           string
-	download         *toolDownloader
-	mu               sync.Mutex
-	workspaceMu      sync.Mutex
-	nodeMu           sync.Mutex
-	configOnce       sync.Once
-	guiMu            sync.Mutex
+	root, goos, arch   string
+	origin             string
+	download           *toolDownloader
+	mu                 sync.Mutex
+	workspaceMu        sync.Mutex
+	inspectionMu       sync.Mutex
+	nodeMu             sync.Mutex
+	configOnce         sync.Once
+	guiMu              sync.Mutex
 	mirrorMu           sync.Mutex
 	mirrorCache        *guiMirrorConfig
 	mirrorCheckedAt    time.Time
 	mirrorCacheTTL     time.Duration
 	mirrorFailureTTL   time.Duration
 	mirrorFetchTimeout time.Duration
-	states           map[string]ToolStatus
-	entries          map[string]toolEntry
-	probed           map[string]time.Time
-	probing          map[string]chan struct{} // closed when the running CLI probe ends
-	storeUnavailable map[string]time.Time
-	node             string
-	isolate          bool                                     // Offline preparation never adopts the build machine's installs.
-	probeCLI         func(agent string) (toolEntry, cliProbe) // tests replace the --version run
-	npmRegistries    []string                                 // tests override [npmMirror, npmOfficial]
-	nodeBases        []string                                 // tests override Node.js distribution mirrors
+	states             map[string]ToolStatus
+	entries            map[string]toolEntry
+	probed             map[string]time.Time
+	guiProbed          map[string]time.Time
+	guiProbing         map[string]chan struct{}
+	probeGUI           func(context.Context, string) (guiInfo, error)
+	probing            map[string]chan struct{} // closed when the running CLI probe ends
+	storeUnavailable   map[string]time.Time
+	node               string
+	isolate            bool                                     // Offline preparation never adopts the build machine's installs.
+	probeCLI           func(agent string) (toolEntry, cliProbe) // tests replace the --version run
+	npmRegistries      []string                                 // tests override [npmMirror, npmOfficial]
+	nodeBases          []string                                 // tests override Node.js distribution mirrors
 }
 type toolEntry struct {
 	Program string   `json:"program"`
@@ -87,7 +91,7 @@ func packageName(agent string) string {
 func toolRoot() string { return filepath.Join(homeDir(), ".jieshangai", "tools") }
 func newToolManager() *toolManager {
 	root := toolRoot()
-	m := &toolManager{root: root, goos: runtime.GOOS, arch: runtime.GOARCH, states: map[string]ToolStatus{}, entries: map[string]toolEntry{}, storeUnavailable: map[string]time.Time{}}
+	m := &toolManager{root: root, goos: runtime.GOOS, arch: runtime.GOARCH, states: map[string]ToolStatus{}, entries: map[string]toolEntry{}, storeUnavailable: map[string]time.Time{}, probed: map[string]time.Time{}, guiProbed: map[string]time.Time{}}
 	m.download = &toolDownloader{client: newDownloadClient(), cache: filepath.Join(root, "cache"), allow: allowedDownloadURL, slots: make(chan struct{}, 3)}
 	for _, a := range []string{"claude", "codex"} {
 		m.states[a] = ToolStatus{Agent: a, GUIAvailable: runtime.GOOS == "windows" || runtime.GOOS == "darwin"}
@@ -118,11 +122,23 @@ func newToolManager() *toolManager {
 		var last inspection
 		if data, e := os.ReadFile(filepath.Join(root, a, "inspected.json")); e == nil && json.Unmarshal(data, &last) == nil && len(last.CLIVersion) <= 100 && len(last.GUIVersion) <= 100 {
 			st := m.states[a]
-			st.Inspected = true
+			st.Inspected = last.CLIInspected == nil || *last.CLIInspected
 			st.CLIInstalled, st.CLIVersion, st.CLIExternal = last.CLIInstalled, last.CLIVersion, last.CLIExternal
 			st.GUIInstalled, st.GUIVersion, st.GUIExternal = last.GUIInstalled, last.GUIVersion, last.GUIExternal
 			st.GUIInspected = last.GUIInspected
 			m.states[a] = st
+			if st.GUIInspected && last.GUIAt != nil && freshToolProbe(*last.GUIAt) {
+				m.guiProbed[a] = *last.GUIAt
+			}
+			if st.Inspected && last.CLIAt != nil && freshToolProbe(*last.CLIAt) {
+				if !st.CLIInstalled {
+					m.probed[a] = *last.CLIAt
+				} else if entry, ok := m.readEntry(a); ok && entry.Version != "" && entry.Version == st.CLIVersion {
+					if file, err := os.Stat(entry.Program); err == nil && !file.IsDir() {
+						m.entries[a], m.probed[a] = entry, *last.CLIAt
+					}
+				}
+			}
 		}
 		if data, e := os.ReadFile(filepath.Join(root, a, "latest.json")); e == nil && json.Unmarshal(data, &latest) == nil && len(latest.CLI) <= 100 && len(latest.GUI) <= 100 {
 			st := m.states[a]
@@ -178,7 +194,11 @@ func pathInside(root, p string) bool {
 
 // A probe result, installed or not, is reused this long. Installs and updates
 // call forgetCLIProbe so their result shows at once.
-const cliProbeTTL = 60 * time.Second
+const toolProbeTTL = 30 * time.Second
+
+func freshToolProbe(at time.Time) bool {
+	return !at.IsZero() && !at.After(time.Now()) && time.Since(at) < toolProbeTTL
+}
 
 // A probe that timed out is retried this soon; it proves nothing either way.
 const cliRetryAfter = 5 * time.Second
@@ -202,10 +222,14 @@ func (p cliProbe) String() string {
 // cliReady keeps the last result visible while a probe runs and lets
 // concurrent callers share one `--version` run.
 func (m *toolManager) cliReady(agent string) bool {
+	return m.cliReadyContext(context.Background(), agent)
+}
+
+func (m *toolManager) cliReadyContext(ctx context.Context, agent string) bool {
 	m.mu.Lock()
 	for {
 		s := m.states[agent]
-		if at, ok := m.probed[agent]; ok && time.Since(at) < cliProbeTTL {
+		if ctx.Err() != nil || freshToolProbe(m.probed[agent]) {
 			m.mu.Unlock()
 			return s.CLIInstalled
 		}
@@ -214,8 +238,12 @@ func (m *toolManager) cliReady(agent string) bool {
 			break
 		}
 		m.mu.Unlock()
-		<-wait
-		m.mu.Lock()
+		select {
+		case <-wait:
+			m.mu.Lock()
+		case <-ctx.Done():
+			return s.CLIInstalled
+		}
 	}
 	if m.probing == nil {
 		m.probing = map[string]chan struct{}{}
@@ -224,27 +252,37 @@ func (m *toolManager) cliReady(agent string) bool {
 	m.probing[agent] = done
 	m.mu.Unlock()
 
-	probe := m.probeCLI
-	if probe == nil {
-		probe = m.probeCLIProcess
-	}
 	started := time.Now()
-	e, result := probe(agent)
+	var e toolEntry
+	var result cliProbe
+	if m.probeCLI != nil {
+		e, result = m.probeCLI(agent)
+	} else {
+		e, result = m.probeCLIProcess(ctx, agent)
+	}
 	elapsed := time.Since(started)
 
 	m.mu.Lock()
-	if m.probed == nil {
-		m.probed = map[string]time.Time{}
-	}
+	defer close(done)
 	s := m.states[agent]
+	if m.probing[agent] != done {
+		m.mu.Unlock()
+		return s.CLIInstalled
+	}
+	delete(m.probing, agent)
+	if ctx.Err() != nil {
+		m.mu.Unlock()
+		return s.CLIInstalled
+	}
 	if result == cliUnknown {
-		m.probed[agent] = time.Now().Add(cliRetryAfter - cliProbeTTL)
+		m.probed[agent] = time.Now().Add(cliRetryAfter - toolProbeTTL)
 	} else {
 		m.probed[agent] = time.Now()
 		s.Inspected = true
 		s.CLIInstalled = result == cliFound
 		s.CLIVersion = ""
 		s.CLIExternal = false
+		delete(m.entries, agent)
 		if s.CLIInstalled {
 			m.entries[agent] = e
 			s.CLIVersion = e.Version
@@ -252,8 +290,6 @@ func (m *toolManager) cliReady(agent string) bool {
 		}
 	}
 	m.states[agent] = s
-	delete(m.probing, agent)
-	close(done)
 	installed := s.CLIInstalled
 	m.mu.Unlock()
 	m.diagnostic(agent, "cli", "probe", "local", fmt.Sprintf("elapsed_ms=%d result=%s", elapsed.Milliseconds(), result), nil)
@@ -264,22 +300,32 @@ func (m *toolManager) cliReady(agent string) bool {
 }
 
 type inspection struct {
-	CLIInstalled bool   `json:"cliInstalled"`
-	CLIVersion   string `json:"cliVersion,omitempty"`
-	CLIExternal  bool   `json:"cliExternal,omitempty"`
-	GUIInstalled bool   `json:"guiInstalled"`
-	GUIVersion   string `json:"guiVersion,omitempty"`
-	GUIExternal  bool   `json:"guiExternal,omitempty"`
-	GUIInspected bool   `json:"guiInspected"`
+	CLIAt        *time.Time `json:"cliAt,omitempty"`
+	GUIAt        *time.Time `json:"guiAt,omitempty"`
+	CLIInspected *bool      `json:"cliInspected,omitempty"`
+	CLIInstalled bool       `json:"cliInstalled"`
+	CLIVersion   string     `json:"cliVersion,omitempty"`
+	CLIExternal  bool       `json:"cliExternal,omitempty"`
+	GUIInstalled bool       `json:"guiInstalled"`
+	GUIVersion   string     `json:"guiVersion,omitempty"`
+	GUIExternal  bool       `json:"guiExternal,omitempty"`
+	GUIInspected bool       `json:"guiInspected"`
 }
 
 // saveInspection keeps the last finished probe so the next launch shows it at
 // once and refreshes it in the background.
 func (m *toolManager) saveInspection(agent string) {
+	m.inspectionMu.Lock()
+	defer m.inspectionMu.Unlock()
 	m.mu.Lock()
 	s := m.states[agent]
-	data, _ := json.Marshal(inspection{s.CLIInstalled, s.CLIVersion, s.CLIExternal, s.GUIInstalled, s.GUIVersion, s.GUIExternal, s.GUIInspected})
+	cliAt, guiAt := m.probed[agent], m.guiProbed[agent]
 	m.mu.Unlock()
+	data, _ := json.Marshal(inspection{
+		CLIAt: &cliAt, GUIAt: &guiAt, CLIInspected: &s.Inspected,
+		CLIInstalled: s.CLIInstalled, CLIVersion: s.CLIVersion, CLIExternal: s.CLIExternal,
+		GUIInstalled: s.GUIInstalled, GUIVersion: s.GUIVersion, GUIExternal: s.GUIExternal, GUIInspected: s.GUIInspected,
+	})
 	_ = os.MkdirAll(filepath.Join(m.root, agent), 0700)
 	_ = writePrivateFile(filepath.Join(m.root, agent, "inspected.json"), data)
 }
@@ -306,11 +352,24 @@ func (m *toolManager) recordLatest(agent, cli, gui string) {
 func (m *toolManager) forgetCLIProbe(agent string) {
 	m.mu.Lock()
 	delete(m.probed, agent)
+	delete(m.probing, agent)
+	m.mu.Unlock()
+}
+
+func (m *toolManager) invalidateProbes(agent string) {
+	m.forgetCLIProbe(agent)
+	m.forgetGUIProbe(agent)
+}
+
+func (m *toolManager) forgetGUIProbe(agent string) {
+	m.mu.Lock()
+	delete(m.guiProbed, agent)
+	delete(m.guiProbing, agent)
 	m.mu.Unlock()
 }
 
 // probeCLIProcess finds the CLI and runs `--version`; it does not touch state.
-func (m *toolManager) probeCLIProcess(agent string) (toolEntry, cliProbe) {
+func (m *toolManager) probeCLIProcess(ctx context.Context, agent string) (toolEntry, cliProbe) {
 	e, ok := m.readEntry(agent)
 	// Our own install recorded the version it verified; its program still exists.
 	if ok && e.Version != "" {
@@ -342,7 +401,7 @@ func (m *toolManager) probeCLIProcess(agent string) (toolEntry, cliProbe) {
 	if e.Program == "" {
 		return e, cliMissing
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), cliVersionTimeout)
+	ctx, cancel := context.WithTimeout(ctx, cliVersionTimeout)
 	defer cancel()
 	out, err := runToolCommand(ctx, e.Program, append(append([]string{}, e.Args...), "--version"), m.environment(), false)
 	if err != nil {
@@ -631,7 +690,7 @@ func (m *toolManager) ensureNode(ctx context.Context, progress func(string)) (st
 func (m *toolManager) installCLI(ctx context.Context, agent string, update bool, progress func(string)) error {
 	// The user may have installed or removed the CLI elsewhere since the last probe.
 	m.forgetCLIProbe(agent)
-	if !update && m.cliReady(agent) {
+	if !update && m.cliReadyContext(ctx, agent) {
 		progress("正在设置命令行全局 PATH……")
 		if err := ensurePersistentToolPath(); err != nil {
 			return fmt.Errorf("写入命令行 PATH 失败：%w", err)
@@ -652,7 +711,7 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 		return nil
 	}
 	if update {
-		if _, owned := m.readEntry(agent); !owned && m.cliReady(agent) {
+		if _, owned := m.readEntry(agent); !owned && m.cliReadyContext(ctx, agent) {
 			return errors.New("这个命令行由其他安装器管理，请使用原渠道更新")
 		}
 	}
@@ -742,6 +801,7 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 		return err
 	}
 	m.mu.Lock()
+	delete(m.probing, agent) // an inspection started during installation predates this receipt
 	m.entries[agent] = entry
 	s := m.states[agent]
 	s.CLIInstalled = true
@@ -754,6 +814,7 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	}
 	m.probed[agent] = time.Now()
 	m.mu.Unlock()
+	m.saveInspection(agent)
 	if err := m.writeLauncher(agent, entry); err != nil {
 		return err
 	}

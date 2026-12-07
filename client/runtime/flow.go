@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"jieshangai/client/core"
@@ -28,28 +29,31 @@ type Env struct {
 	GOOS, OSLabel, Origin, Web string
 	HTTP                       *http.Client
 
-	Write              func(agent, origin, secret string) error
-	WriteStamp         func(agent, cli string) error
-	Restore            func(confirm bool) (usedBackup bool, err error)
-	Edited             func() bool
-	Configured         func(agent, origin string) (secret string, ok bool)
-	FindCLI            func(agent string) bool
-	InstallCLI         func(agent string) error
-	InstallDesktop     func(context.Context, string, string, func(string)) error
-	ToolSnapshot       func() []ToolStatus
-	InspectTools       func()
-	WorkspaceCheck     func(context.Context, bool, bool) error
-	CheckToolUpdates   func(context.Context) error
-	InstallDiagnostics func(agent string) string
-	SyncGUIModels      func(agent, origin, secret string, cat *DesktopCatalogPayload) error
-	LaunchGUI          func(agent, secret, origin string) error
-	Running            func(agent string) bool
-	Kill               func(agent string) error
-	Launch             func(agent, secret string) error
-	OfficialLogin      func(agent string) bool
-	Logout             func(agent string) error
-	Open               func(target string) error // URL or a folder
-	OpenDir            func(which string) error
+	Write               func(agent, origin, secret string) error
+	WriteStamp          func(agent, cli string) error
+	Restore             func(confirm bool) (usedBackup bool, err error)
+	Edited              func() bool
+	Configured          func(agent, origin string) (secret string, ok bool)
+	FindCLI             func(agent string) bool
+	FindCLIContext      func(context.Context, string) bool
+	InstallCLI          func(agent string) error
+	InstallDesktop      func(context.Context, string, string, func(string)) error
+	ToolSnapshot        func() []ToolStatus
+	InspectTools        func()
+	InspectToolsContext func(context.Context)
+	InvalidateTools     func(string)
+	WorkspaceCheck      func(context.Context, bool, bool) error
+	CheckToolUpdates    func(context.Context) error
+	InstallDiagnostics  func(agent string) string
+	SyncGUIModels       func(agent, origin, secret string, cat *DesktopCatalogPayload) error
+	LaunchGUI           func(agent, secret, origin string) error
+	Running             func(agent string) bool
+	Kill                func(agent string) error
+	Launch              func(agent, secret string) error
+	OfficialLogin       func(agent string) bool
+	Logout              func(agent string) error
+	Open                func(target string) error // URL or a folder
+	OpenDir             func(which string) error
 }
 
 var (
@@ -67,6 +71,7 @@ func (a *App) post(path string, body any) (*http.Response, error) {
 func (a *App) postAuth(path string, body any, auth string) (*http.Response, error) {
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequest(http.MethodPost, a.origin+path, bytes.NewReader(b))
+	req.GetBody = nil // Do not replay a POST across a 307/308 redirect.
 	req.Header.Set("Content-Type", "application/json")
 	if auth != "" {
 		req.Header.Set("Authorization", "Bearer "+auth)
@@ -193,14 +198,27 @@ func (a *App) progress(ticket string, beat int, status, code string) {
 }
 
 func (a *App) checkConnection(agent, secret string) error {
+	return a.checkConnectionContext(context.Background(), agent, secret)
+}
+
+func (a *App) checkConnectionContext(ctx context.Context, agent, secret string) error {
 	if secret == "" {
 		return errExpired
 	}
-	err := a.check(secret)
-	if a.desktop {
+	start := time.Now()
+	a.mu.Lock()
+	epoch := a.catalogEpoch[agent]
+	a.mu.Unlock()
+	err := a.checkContext(ctx, secret)
+	if a.desktop && ctx.Err() == nil {
 		a.mu.Lock()
-		a.desktopChecks[agent] = desktopConnectionCheck{secret: secret, err: err}
+		if epoch == a.catalogEpoch[agent] && !a.desktopChecks[agent].started.After(start) {
+			a.desktopChecks[agent] = desktopConnectionCheck{secret: secret, err: err, started: start}
+		}
 		a.mu.Unlock()
+		if errors.Is(err, errExpired) {
+			a.revokeDesktopCatalog(agent, secret, epoch)
+		}
 	}
 	return err
 }
@@ -209,17 +227,17 @@ func (a *App) checkConnection(agent, secret string) error {
 // Validates JSON response body so empty bodies, empty/null catalogs, or business
 // errors are never treated as a healthy connection.
 func (a *App) check(secret string) error {
-	req, _ := http.NewRequest(http.MethodGet, a.origin+"/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer "+secret)
-	resp, err := a.env.HTTP.Do(req)
-	if err != nil {
-		return errNetwork
+	return a.checkContext(context.Background(), secret)
+}
+
+func (a *App) checkContext(ctx context.Context, secret string) error {
+	resp, failure := a.gatewayGet(ctx, "/v1/models", secret, 1<<20)
+	if resp.status == 0 || (resp.status == http.StatusOK && failure != nil) {
+		return errors.Join(errNetwork, failure)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	switch {
-	case resp.StatusCode == http.StatusOK:
-		trimmed := bytes.TrimSpace(body)
+	case resp.status == http.StatusOK:
+		trimmed := bytes.TrimSpace(resp.body)
 		if len(trimmed) == 0 {
 			return errOther
 		}
@@ -245,45 +263,58 @@ func (a *App) check(secret string) error {
 			}
 		}
 		return errOther
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case resp.status == http.StatusUnauthorized || resp.status == http.StatusForbidden:
 		return errExpired
-	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
-		return errNetwork
+	case resp.status >= 500 || resp.status == http.StatusTooManyRequests:
+		return errors.Join(errNetwork, failure)
 	}
-	return errOther
+	return errors.Join(errOther, failure)
 }
 
 // fetchDesktopCatalog retrieves the authorized multi-brand desktop model catalog
 // for a connected assistant without treating empty/failed payloads as valid.
 func (a *App) fetchDesktopCatalog(secret string) (*DesktopCatalogPayload, error) {
-	req, _ := http.NewRequest(http.MethodGet, a.origin+"/api/install/catalog", nil)
-	req.Header.Set("Authorization", "Bearer "+secret)
-	resp, err := a.env.HTTP.Do(req)
-	if err != nil {
-		return nil, errNetwork
+	return a.fetchDesktopCatalogContext(context.Background(), secret, gatewayReadAttempts)
+}
+
+func (a *App) fetchDesktopCatalogContext(ctx context.Context, secret string, attempts int) (*DesktopCatalogPayload, error) {
+	resp, failure := a.gatewayGetAttempts(ctx, "/api/install/catalog", secret, 1<<18, attempts)
+	if failure != nil && failure.kind == gatewayResponse {
+		return nil, errors.Join(errOther, failure)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if resp.status == 0 || (resp.status == http.StatusOK && failure != nil) {
+		return nil, errors.Join(errNetwork, failure)
+	}
+	if resp.status == http.StatusUnauthorized || resp.status == http.StatusForbidden {
 		return nil, errExpired
 	}
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+	if resp.status == http.StatusTooManyRequests || resp.status >= 500 {
 		return nil, errNetwork
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.status != http.StatusOK {
 		return nil, errOther
 	}
 	var out struct {
-		Success bool                  `json:"success"`
-		Data    DesktopCatalogPayload `json:"data"`
+		Success bool `json:"success"`
+		Data    struct {
+			DesktopCatalogPayload
+			Enabled *bool `json:"enabled"`
+		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<18)).Decode(&out); err != nil || !out.Success {
+	if err := json.Unmarshal(resp.body, &out); err != nil || !out.Success || out.Data.Enabled == nil {
 		return nil, errOther
 	}
-	// Distinguish valid zero-authorized catalog ("models": []) from malformed/missing field ("models": null).
-	if out.Data.Enabled && out.Data.Models == nil {
+	cat := out.Data.DesktopCatalogPayload
+	cat.Enabled = *out.Data.Enabled
+	// A valid empty array replaces the authorized set; a missing array is
+	// malformed and must not invalidate a previously authorized catalog.
+	if cat.Enabled && cat.Models == nil {
 		return nil, errOther
 	}
-	return &out.Data, nil
+	if !cat.Enabled {
+		cat = DesktopCatalogPayload{Tier: cat.Tier, Agent: cat.Agent, Version: cat.Version, Source: cat.Source}
+	}
+	return &cat, nil
 }
 
 // syncDesktopCatalog fetches the authorized desktop catalog and writes native
@@ -609,8 +640,9 @@ func configuredCodexModel() string {
 // testChat sends a minimal real inference request (max_tokens=8) to verify the user can
 // actually send their first message, not just list /v1/models.
 func (a *App) testChat(agent string) (string, time.Duration, error) {
-	secret, ok := a.env.Configured(agent, a.origin)
-	if !ok || secret == "" {
+	r := a.beginDesktopRead(a.reserveDesktopRead(agent, false), "")
+	secret := r.secret
+	if secret == "" {
 		return "", 0, errors.New("请先接上这个助手再测试对话")
 	}
 	model := "claude-sonnet-4-5"
@@ -620,7 +652,18 @@ func (a *App) testChat(agent string) (string, time.Duration, error) {
 			model = core.DefaultCodexModel
 		}
 	}
-	if cat, err := a.fetchDesktopCatalog(secret); err == nil && cat != nil && cat.Enabled {
+	cat, err := a.fetchDesktopCatalog(secret)
+	a.connectionMu.Lock()
+	current := a.applyDesktopRead(r, true, func(bool) {})
+	recorded := a.recordCatalogResultLocked(r, cat, err)
+	a.connectionMu.Unlock()
+	if !current {
+		return "", 0, errors.New("线路或账号已变化，请刷新后再测试")
+	}
+	if errors.Is(err, errExpired) {
+		return "", 0, errors.New("连接凭证已失效，请点「一键修复」或重新接上")
+	}
+	if recorded && cat != nil && cat.Enabled {
 		if len(cat.Models) == 0 {
 			return "", 0, errors.New("当前线路暂无授权模型，请切换线路或联系管理员")
 		}
@@ -633,87 +676,56 @@ func (a *App) testChat(agent string) (string, time.Duration, error) {
 			model = cat.Models[0].ID
 		}
 	}
-	client := a.env.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 25 * time.Second}
-	} else {
-		copied := *client
-		if copied.Timeout == 0 || copied.Timeout < 25*time.Second {
-			copied.Timeout = 25 * time.Second
-		}
-		client = &copied
-	}
-	start := time.Now()
-	if agent == "claude" {
-		payload, _ := json.Marshal(map[string]any{
-			"model":      model,
-			"max_tokens": 8,
-			"messages": []map[string]string{
-				{"role": "user", "content": "Reply OK"},
-			},
-		})
-		req, _ := http.NewRequest(http.MethodPost, a.origin+"/v1/messages", bytes.NewReader(payload))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("x-api-key", secret)
-		req.Header.Set("Authorization", "Bearer "+secret)
-		req.Header.Set("anthropic-version", "2023-06-01")
-		resp, err := client.Do(req)
-		if err != nil {
-			return "", 0, errors.New("暂时连不上服务器，请检查网络后再试")
-		}
-		defer resp.Body.Close()
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-		if err := classifyChatProbeFailure(resp.StatusCode, raw); err != nil {
-			return "", 0, err
-		}
-		var out struct {
-			Model   string `json:"model"`
-			Content []any  `json:"content"`
-		}
-		if err := json.Unmarshal(raw, &out); err != nil || len(out.Content) == 0 {
-			return "", 0, errors.New("服务器返回了异常响应，可切换其他线路后再试")
-		}
-		if out.Model != "" {
-			model = out.Model
-		}
-		return model, time.Since(start), nil
-	}
 
-	// Codex is configured with wire_api = "responses"; probe /v1/responses strictly so
-	// test-chat never reports green when the Responses endpoint itself is unavailable.
-	responsesPayload, _ := json.Marshal(map[string]any{
-		"model":             model,
-		"max_output_tokens": 16,
-		"input":             "Reply OK",
-	})
-	req, _ := http.NewRequest(http.MethodPost, a.origin+"/v1/responses", bytes.NewReader(responsesPayload))
+	path := "/v1/responses"
+	payload := map[string]any{"model": model, "max_output_tokens": 16, "input": "Reply OK"}
+	if agent == "claude" {
+		path = "/v1/messages"
+		payload = map[string]any{
+			"model": model, "max_tokens": 8,
+			"messages": []map[string]string{{"role": "user", "content": "Reply OK"}},
+		}
+	}
+	client := *a.gatewayClient()
+	client.Timeout = max(client.Timeout, 25*time.Second)
+	data, _ := json.Marshal(payload)
+	req, _ := http.NewRequest(http.MethodPost, a.origin+path, bytes.NewReader(data))
+	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+secret)
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", 0, errors.New("暂时连不上服务器，请检查网络后再试")
+	if agent == "claude" {
+		req.Header.Set("x-api-key", secret)
+		req.Header.Set("anthropic-version", "2023-06-01")
 	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	statusCode := resp.StatusCode
-	resp.Body.Close()
-	if statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed {
+	start := time.Now()
+	resp, failure := gatewayAttempt(&client, req, 1<<16)
+	a.recordGatewayHealth(path, start, resp, failure, 1)
+	if failure != nil && (resp.status == 0 || resp.status == http.StatusOK || failure.kind == gatewayProxy) {
+		return "", 0, errors.New(failure.hint())
+	}
+	// Codex uses wire_api="responses". A failed request is never replayed
+	// or sent to a different inference endpoint.
+	if agent == "codex" && (resp.status == http.StatusNotFound || resp.status == http.StatusMethodNotAllowed) {
 		return "", 0, errors.New("当前线路不支持 Codex Responses 接口，请切换其他线路或联系客服")
 	}
-	if err := classifyChatProbeFailure(statusCode, raw); err != nil {
+	if err := classifyChatProbeFailure(resp.status, resp.body); err != nil {
 		return "", 0, err
 	}
 	var out struct {
 		Model      string `json:"model"`
+		Content    []any  `json:"content"`
 		Output     []any  `json:"output"`
 		OutputText string `json:"output_text"`
 	}
-	if err := json.Unmarshal(raw, &out); err != nil || (len(out.Output) == 0 && strings.TrimSpace(out.OutputText) == "") {
+	if err := json.Unmarshal(resp.body, &out); err != nil ||
+		(agent == "claude" && len(out.Content) == 0) ||
+		(agent == "codex" && len(out.Output) == 0 && strings.TrimSpace(out.OutputText) == "") {
 		return "", 0, errors.New("服务器返回了异常响应，可切换其他线路后再试")
 	}
 	if out.Model != "" {
 		model = out.Model
 	}
-	return model, time.Since(start), nil
+	return model, resp.timing.total, nil
 }
 
 func classifyChatProbeFailure(status int, raw []byte) error {
@@ -790,13 +802,11 @@ func (a *App) fetchBalance(secret string) (*Balance, *balanceMeta, connState) {
 }
 
 func (a *App) fetchBalanceAndTier(secret string) (*Balance, *balanceMeta, tierMeta, connState) {
-	req, _ := http.NewRequest(http.MethodGet, a.origin+"/api/install/balance", nil)
-	req.Header.Set("Authorization", "Bearer "+secret)
-	resp, err := a.env.HTTP.Do(req)
-	if err != nil {
-		return nil, nil, tierMeta{}, connNetwork
-	}
-	defer resp.Body.Close()
+	return a.fetchBalanceAndTierContext(context.Background(), secret, gatewayReadAttempts)
+}
+
+func (a *App) fetchBalanceAndTierContext(ctx context.Context, secret string, attempts int) (*Balance, *balanceMeta, tierMeta, connState) {
+	resp, _ := a.gatewayGetAttempts(ctx, "/api/install/balance", secret, 1<<16, attempts)
 	var out struct {
 		Success         bool
 		Stopped         bool `json:"stopped"`
@@ -820,7 +830,7 @@ func (a *App) fetchBalanceAndTier(secret string) (*Balance, *balanceMeta, tierMe
 			TodayTokens   int64  `json:"today_tokens"`
 		}
 	}
-	decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out)
+	decErr := json.Unmarshal(resp.body, &out)
 	tm := tierMeta{
 		tier:       out.Data.Tier,
 		tiers:      out.Data.Tiers,
@@ -828,20 +838,20 @@ func (a *App) fetchBalanceAndTier(secret string) (*Balance, *balanceMeta, tierMe
 		lockReason: strings.TrimSpace(out.Data.TierLockReason),
 	}
 	switch {
-	case resp.StatusCode == http.StatusUnauthorized && out.Stopped:
+	case resp.status == http.StatusUnauthorized && out.Stopped:
 		return nil, nil, tierMeta{}, connStopped
-	case resp.StatusCode == http.StatusForbidden && out.AccountDisabled:
+	case resp.status == http.StatusForbidden && out.AccountDisabled:
 		return nil, nil, tierMeta{}, connDisabled
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case resp.status == http.StatusUnauthorized || resp.status == http.StatusForbidden:
 		return nil, nil, tierMeta{}, connExpired
-	case resp.StatusCode == http.StatusServiceUnavailable:
+	case resp.status == http.StatusServiceUnavailable:
 		// Hi-fi: keep「能用了」, show soft balance line.
 		msg := strings.TrimSpace(out.Message)
 		if msg == "" {
 			msg = "暂时读不到余额，过一会儿再试。"
 		}
 		return &Balance{Text: msg}, nil, tm, connOK
-	case resp.StatusCode != http.StatusOK || decErr != nil || !out.Success:
+	case resp.status != http.StatusOK || decErr != nil || !out.Success:
 		return nil, nil, tierMeta{}, connNetwork
 	}
 	meta := &balanceMeta{
@@ -923,17 +933,14 @@ func (a *App) fetchReservedUsage(rangeKey string, r desktopRead) (snap *UsageSna
 	if secret == "" {
 		return nil, nil
 	}
-	req, _ := http.NewRequest(http.MethodGet, a.origin+"/api/install/usage?range="+rangeKey, nil)
-	req.Header.Set("Authorization", "Bearer "+secret)
-	resp, err := a.env.HTTP.Do(req)
-	if err != nil {
+	resp, failure := a.gatewayGet(context.Background(), "/api/install/usage?range="+rangeKey, secret, 1<<20)
+	if resp.status == 0 || (resp.status == http.StatusOK && failure != nil) {
 		return nil, errors.New("暂时连不上服务器，没能读取用量记录")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if resp.status == http.StatusUnauthorized || resp.status == http.StatusForbidden {
 		return nil, errors.New("连接凭证已失效，请回首页重新接上后再看用量")
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.status != http.StatusOK {
 		return nil, errors.New("暂时读不到用量记录，请稍后再试")
 	}
 	var out struct {
@@ -963,7 +970,7 @@ func (a *App) fetchReservedUsage(rangeKey string, r desktopRead) (snap *UsageSna
 			} `json:"logs"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil || !out.Success {
+	if err := json.Unmarshal(resp.body, &out); err != nil || !out.Success {
 		return nil, errors.New("用量数据格式异常，请稍后再试")
 	}
 	heatmap := make([]UsageHeatmapDay, 0, len(out.Data.Heatmap))
@@ -1028,7 +1035,10 @@ func (a *App) switchTier(agent, group string) (string, error) {
 			if p.ClaudeSyncedTier != "" && !p.ClaudeGUIPending && !p.ClaudeTierUnconfirmed {
 				p.setDesktopModel(p.ClaudeSyncedTier, p.ClaudeDesktopModel)
 			} else {
-				current, err := a.fetchDesktopCatalog(secret)
+				r := a.reserveDesktopRead(agent, false)
+				r.secret = secret
+				current, err := a.fetchDesktopCatalogContext(context.Background(), secret, 1)
+				a.recordCatalogResultLocked(r, current, err)
 				if err != nil {
 					return "", err
 				}
@@ -1060,6 +1070,7 @@ func (a *App) switchTier(agent, group string) (string, error) {
 func (a *App) requestDesktopTier(secret, group string) (tierMeta, error) {
 	payload, _ := json.Marshal(map[string]string{"group": group})
 	req, _ := http.NewRequest(http.MethodPut, a.origin+"/api/install/tier", bytes.NewReader(payload))
+	req.GetBody = nil
 	req.Header.Set("Authorization", "Bearer "+secret)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.env.HTTP.Do(req)
@@ -1106,6 +1117,7 @@ func (a *App) applyDesktopTierLocked(agent string, tm tierMeta) string {
 	// assistant's published catalog and the current wallet's balance.
 	a.mu.Lock()
 	a.walletEpoch++
+	a.catalogEpoch[agent]++
 	a.usage = nil
 	a.skillCatalog = nil
 	delete(a.catalogs, agent)
@@ -1123,6 +1135,10 @@ func (a *App) applyDesktopTierLocked(agent string, tm tierMeta) string {
 		}
 	}
 	a.mu.Unlock()
+	if secret, ok := a.env.Configured(agent, a.origin); ok {
+		cached := readCatalogCache(a.origin, agent, secret)
+		writeCatalogCache(a.origin, agent, secret, catalogCacheEntry{Tier: tm.tier, Withdrawn: cached.Withdrawn})
+	}
 	label := tm.tier
 	for _, t := range tm.tiers {
 		if t.Name == tm.tier && t.Label != "" {
@@ -1297,7 +1313,12 @@ func (a *App) fail(agent string, err error, code, ticket string) {
 	if kind == "network" && n >= 2 {
 		kind = "network-again"
 	}
-	a.setView(errorView(kind, agent))
+	v := errorView(kind, agent)
+	var failure *gatewayError
+	if a.desktop && errors.As(err, &failure) {
+		v.Extra = failure.hint()
+	}
+	a.setView(v)
 	if !a.desktop {
 		go a.refreshStatus(false)
 	}
@@ -1573,16 +1594,12 @@ func (a *App) recheck(agent string) {
 // fetchSiteStatus reads GET /api/status and applies relay_support_email (U2).
 // On failure or a missing field, keep the previous / build-time fallback.
 func (a *App) fetchSiteStatus() {
-	req, err := http.NewRequest(http.MethodGet, a.origin+"/api/status", nil)
-	if err != nil {
-		return
-	}
-	resp, err := a.env.HTTP.Do(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	a.fetchSiteStatusContext(context.Background())
+}
+
+func (a *App) fetchSiteStatusContext(ctx context.Context) {
+	resp, failure := a.gatewayGet(ctx, "/api/status", "", 1<<16)
+	if failure != nil || resp.status != http.StatusOK {
 		return
 	}
 	var out struct {
@@ -1591,7 +1608,7 @@ func (a *App) fetchSiteStatus() {
 			RelaySupportEmail *string `json:"relay_support_email"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil || !out.Success {
+	if err := json.Unmarshal(resp.body, &out); err != nil || !out.Success {
 		return
 	}
 	if out.Data.RelaySupportEmail == nil {
@@ -1611,25 +1628,54 @@ const (
 // Also refreshes runtime support email so admin RelaySupportEmail takes effect
 // without a client rebuild (U2: open + manual refresh).
 func (a *App) refreshStatus(withBalance bool) {
-	a.fetchSiteStatus()
-	var out []AgentStatus
-	var bal *Balance
-	var meta *balanceMeta
-	var walletAgent string
-	expired := ""
-	for _, ag := range []string{"claude", "codex"} {
-		n := agentName(ag)
-		st := AgentStatus{Agent: ag, Name: n}
-		secret, configured := a.env.Configured(ag, a.origin)
-		st.Installed, st.Configured, st.Running = a.env.FindCLI(ag), configured, a.env.Running(ag)
+	a.refreshStatusContext(context.Background(), withBalance, false)
+}
+
+func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration bool) {
+	a.mu.Lock()
+	if ctx.Err() != nil {
+		a.mu.Unlock()
+		return
+	}
+	a.statusRequest++
+	request := a.statusRequest
+	agents := [2]string{"claude", "codex"}
+	epochs := [2]uint64{a.catalogEpoch[agents[0]], a.catalogEpoch[agents[1]]}
+	a.mu.Unlock()
+	type card struct {
+		status          AgentStatus
+		balance         *Balance
+		meta            *balanceMeta
+		active, expired bool
+		secret          string
+	}
+	var cards [2]card
+	// The legacy adapter publishes balance 503 responses immediately as its
+	// soft-balance line. Desktop hydration can await bounded retries.
+	balanceAttempts := 1
+	if a.desktop {
+		balanceAttempts = gatewayReadAttempts
+	}
+	fetch := func(i int, agent string) {
+		c := &cards[i]
+		n := agentName(agent)
+		st := AgentStatus{Agent: agent, Name: n}
+		secret, configured := a.env.Configured(agent, a.origin)
+		c.secret = secret
+		if hydration && configured {
+			// CLI detection and the connectivity check can overlap.
+			var wg sync.WaitGroup
+			wg.Go(func() { _ = a.checkConnectionContext(ctx, agent, secret) })
+			defer wg.Wait()
+		}
+		st.Installed, st.Configured, st.Running = a.findDesktopCLI(ctx, agent), configured, a.env.Running(agent)
 		switch {
 		case !st.Installed:
 			st.State, st.Badge, st.Button, st.Action = "nocli", badgeNoCLI, "帮我装上", "install-cli"
 		case !configured:
 			st.State, st.Badge, st.Button, st.Action = "none", badgeUnconnected, "帮我接上 "+n, "connect"
 		default:
-			// one call per assistant: balance + tier + stopped/expired (boss: on open + manual refresh)
-			b, m, tm, cs := a.fetchBalanceAndTier(secret)
+			b, m, tm, cs := a.fetchBalanceAndTierContext(ctx, secret, balanceAttempts)
 			switch cs {
 			case connStopped:
 				st.State, st.Badge, st.Button, st.Action = "stopped", "已停用", "重新接上 "+n, "connect"
@@ -1639,21 +1685,13 @@ func (a *App) refreshStatus(withBalance bool) {
 			case connOK:
 				st.State, st.Badge, st.Button, st.Action = "ok", "能用了", "恢复成原来的样子", "restore"
 				st.Tier, st.Tiers, st.TierLocked, st.TierLockReason = tm.tier, tm.tiers, tm.locked, tm.lockReason
-				// Bind balance, workspace, accountLabel, today summary, and usage logs
-				// atomically to the same single selected wallet connection.
-				if walletAgent == "" {
-					walletAgent = ag
-					if withBalance {
-						bal = b
-						meta = m
-					}
-				}
-			case connExpired: // D36: 401 → straight to error-expired (button 「重新接上」)
+				c.active, c.balance, c.meta = true, b, m
+			case connExpired:
 				st.State, st.Badge, st.Button, st.Action = "broken", "暂时用不了", "重新接上", "connect"
 				if a.desktop {
 					st.State = "expired"
 				}
-				expired = ag
+				c.expired = true
 			default:
 				st.State, st.Badge, st.Button, st.Action = "broken", "暂时用不了", "一键修好", "fix"
 				if a.desktop {
@@ -1661,58 +1699,111 @@ func (a *App) refreshStatus(withBalance bool) {
 				}
 			}
 		}
+		if a.desktop && (st.State == "expired" || st.State == "disabled" || st.State == "stopped") && ctx.Err() == nil {
+			a.revokeDesktopCatalog(agent, secret, epochs[i])
+		}
+		c.status = st
+	}
+	if hydration {
+		var wg sync.WaitGroup
+		for i, agent := range agents {
+			wg.Go(func() { fetch(i, agent) })
+		}
+		wg.Wait()
+	} else {
+		a.fetchSiteStatusContext(ctx)
+		for i, agent := range agents {
+			fetch(i, agent)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	var out []AgentStatus
+	var bal *Balance
+	var meta *balanceMeta
+	var walletAgent, expired string
+	configured := false
+	for _, c := range cards {
+		st := c.status
 		if a.desktop {
-			a.applyDesktopCheck(&st, secret)
+			a.applyDesktopCheck(&st, c.secret)
 		}
 		out = append(out, st)
-	}
-	// After a restore no assistant holds a key; the desktop authorization still
-	// reads the account balance, so the home screen keeps showing it.
-	if withBalance && walletAgent == "" && expired == "" {
-		configured := false
-		for _, st := range out {
-			configured = configured || st.Configured
+		configured = configured || st.Configured
+		if c.active && walletAgent == "" {
+			walletAgent, bal, meta = st.Agent, c.balance, c.meta
 		}
-		if auth := a.clientAuth(); auth != "" && !configured {
-			if b, m, cs := a.fetchBalance(auth); cs == connOK {
-				bal = b
-				meta = m
+		if c.expired {
+			expired = st.Agent
+		}
+	}
+	// After a restore, desktop authorization still reads the account balance.
+	if withBalance && !configured {
+		if auth := a.clientAuth(); auth != "" {
+			if b, m, _, cs := a.fetchBalanceAndTierContext(ctx, auth, balanceAttempts); cs == connOK {
+				bal, meta = b, m
 			}
 		}
 	}
+	if a.desktop {
+		a.connectionMu.Lock()
+		defer a.connectionMu.Unlock()
+	}
 	a.mu.Lock()
+	if ctx.Err() != nil || request != a.statusRequest {
+		a.mu.Unlock()
+		return
+	}
+	for i, st := range out {
+		if !st.Configured {
+			delete(a.catalogs, st.Agent)
+		}
+		// An unavailable balance endpoint doesn't invalidate the known tier.
+		if st.Configured && (st.Tier == "" || epochs[i] != a.catalogEpoch[st.Agent]) {
+			for _, previous := range a.statuses {
+				if previous.Agent == st.Agent {
+					out[i].Tier, out[i].Tiers = previous.Tier, previous.Tiers
+					out[i].TierLocked, out[i].TierLockReason = previous.TierLocked, previous.TierLockReason
+				}
+			}
+		}
+		if cat := a.catalogs[st.Agent]; out[i].Tier != "" && cat != nil && cat.Tier != "" && cat.Tier != out[i].Tier {
+			delete(a.catalogs, st.Agent)
+		}
+	}
 	a.statuses = out
-	prevAgent := a.walletAgent
-	prevKey := a.walletKey
+	prevAgent, prevKey := a.walletAgent, a.walletKey
 	a.walletAgent = walletAgent
 	if withBalance {
 		nextKey := walletIdentityKey(walletAgent, meta)
 		walletChanged := prevAgent != walletAgent || (prevKey != "" && prevKey != nextKey) || (walletAgent == "" && meta == nil)
-		a.balance = bal
-		a.walletKey = nextKey
+		a.balance, a.walletKey = bal, nextKey
 		if meta != nil {
-			a.accountLabel = meta.accountLabel
-			a.workspace = meta.workspace
-			a.today = meta.today
+			a.accountLabel, a.workspace, a.today = meta.accountLabel, meta.workspace, meta.today
 		} else {
-			a.accountLabel = ""
-			a.workspace = nil
-			a.today = nil
+			a.accountLabel, a.workspace, a.today = "", nil, nil
 		}
 		if walletChanged {
 			a.walletEpoch++
 			a.usage = nil
-			if walletAgent == "" {
-				a.catalogs = nil
-			}
 		}
 	} else if prevAgent != walletAgent {
 		a.walletEpoch++
-		a.usage = nil
-		a.today = nil
+		a.usage, a.today = nil, nil
 	}
 	a.mu.Unlock()
-	// The desktop card already says "需要重新接上"; only the legacy client opens a dialog.
+	if a.desktop {
+		for i, st := range out {
+			if cards[i].status.Tier == st.Tier && st.Tier != "" && cards[i].secret != "" {
+				cached := readCatalogCache(a.origin, st.Agent, cards[i].secret)
+				if cached.Catalog != nil && cached.Tier != st.Tier {
+					writeCatalogCache(a.origin, st.Agent, cards[i].secret, catalogCacheEntry{Tier: st.Tier})
+				}
+			}
+		}
+	}
 	if expired != "" && !a.desktop && a.getView().Screen == "home" {
 		a.setView(errorView("expired", expired))
 	}
@@ -1735,6 +1826,11 @@ func (a *App) diagLocked() []string {
 			line += "（线路：" + s.Tier + "）"
 		}
 		d = append(d, line)
+	}
+	for _, endpoint := range []string{"/v1/models", "/v1/messages", "/v1/responses", "/api/status", "/api/install/balance", "/api/install/usage", "/api/install/catalog"} {
+		if health, ok := a.gatewayHealth[endpoint]; ok {
+			d = append(d, endpoint+" · "+health.String())
+		}
 	}
 	if a.workspace != nil {
 		wsType := "个人工作区"

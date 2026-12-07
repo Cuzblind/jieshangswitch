@@ -388,11 +388,51 @@ func newerVersion(a, b string) bool {
 const guiProbeTimeout = 30 * time.Second
 
 func (m *toolManager) refreshGUI(ctx context.Context, agent string) {
+	m.mu.Lock()
+	for {
+		if ctx.Err() != nil || freshToolProbe(m.guiProbed[agent]) {
+			m.mu.Unlock()
+			return
+		}
+		wait := m.guiProbing[agent]
+		if wait == nil {
+			break
+		}
+		m.mu.Unlock()
+		select {
+		case <-wait:
+			m.mu.Lock()
+		case <-ctx.Done():
+			return
+		}
+	}
+	if m.guiProbing == nil {
+		m.guiProbing = make(map[string]chan struct{})
+	}
+	done := make(chan struct{})
+	m.guiProbing[agent] = done
+	m.mu.Unlock()
+	defer close(done)
+
+	probe := m.probeGUI
+	if probe == nil {
+		probe = inspectGUI
+	}
 	started := time.Now()
-	info, err := inspectGUI(ctx, agent)
+	info, err := probe(ctx, agent)
+	m.mu.Lock()
+	if m.guiProbing[agent] != done {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.guiProbing, agent)
+	if err == nil && ctx.Err() == nil {
+		m.recordGUILocked(agent, info)
+	}
+	m.mu.Unlock()
 	m.diagnostic(agent, "gui", "probe", "local", fmt.Sprintf("elapsed_ms=%d", time.Since(started).Milliseconds()), err)
-	if err == nil {
-		m.recordGUI(agent, info)
+	if err == nil && ctx.Err() == nil {
+		m.saveInspection(agent)
 		if agent == "claude" && m.goos == "windows" && info.Path != "" {
 			_ = m.checkWorkspace(ctx, false, false)
 		}
@@ -411,6 +451,17 @@ func isManagedGUIPath(goos, p string) bool {
 
 func (m *toolManager) recordGUI(agent string, info guiInfo) {
 	m.mu.Lock()
+	delete(m.guiProbing, agent)
+	m.recordGUILocked(agent, info)
+	m.mu.Unlock()
+	m.saveInspection(agent)
+}
+
+func (m *toolManager) recordGUILocked(agent string, info guiInfo) {
+	if m.guiProbed == nil {
+		m.guiProbed = make(map[string]time.Time)
+	}
+	m.guiProbed[agent] = time.Now()
 	s := m.states[agent]
 	s.GUIInstalled = info.Path != ""
 	s.GUIExternal = s.GUIInstalled && !isManagedGUIPath(m.goos, info.Path)
@@ -420,31 +471,32 @@ func (m *toolManager) recordGUI(agent string, info guiInfo) {
 		s.Note = ""
 	}
 	m.states[agent] = s
-	m.mu.Unlock()
-	m.saveInspection(agent)
 }
 
 // inspect probes both assistants at once; each probe spawns processes that
 // take seconds, and running them in turn doubled the wait before cards settled.
 func (m *toolManager) inspect() {
+	m.inspectContext(context.Background())
+}
+
+func (m *toolManager) inspectContext(ctx context.Context) {
 	var wg sync.WaitGroup
-	for _, a := range []string{"claude", "codex"} {
-		a := a
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			m.cliReady(a)
-			ctx, cancel := context.WithTimeout(context.Background(), guiProbeTimeout)
-			m.refreshGUI(ctx, a)
-			cancel()
-		}()
+	for _, agent := range []string{"claude", "codex"} {
+		wg.Go(func() { m.cliReadyContext(ctx, agent) })
+		wg.Go(func() {
+			probeCtx, cancel := context.WithTimeout(ctx, guiProbeTimeout)
+			defer cancel()
+			m.refreshGUI(probeCtx, agent)
+		})
 	}
 	wg.Wait()
 }
+
 func (m *toolManager) install(ctx context.Context, agent, component string, progress func(string)) error {
 	if !validAgent(agent) {
 		return errors.New("unsupported application")
 	}
+	m.invalidateProbes(agent)
 	update := component == "update"
 	if component == "cli" {
 		return m.installCLI(ctx, agent, false, progress)
@@ -696,8 +748,9 @@ func (m *toolManager) verifyGUIInstallState(agent string, update bool, targetVer
 func (m *toolManager) installGUI(ctx context.Context, agent string, update bool, progress func(string)) error {
 	m.guiMu.Lock()
 	defer m.guiMu.Unlock() // Windows deployments and application replacement are serialized.
+	m.forgetGUIProbe(agent)
 	if info, e := inspectGUI(ctx, agent); e == nil && info.Path != "" && !update {
-		m.refreshGUI(ctx, agent)
+		m.recordGUI(agent, info)
 		m.repairWorkspaceAfterInstall(ctx, agent, progress)
 		return nil
 	}
@@ -717,6 +770,7 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 	if err := m.installGUIPlatform(ctx, agent, update, targetVersion, progress); err != nil {
 		return err
 	}
+	m.forgetGUIProbe(agent)
 	m.refreshGUI(ctx, agent)
 	if err := m.verifyGUIInstallState(agent, update, targetVersion); err != nil {
 		return err

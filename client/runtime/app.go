@@ -135,16 +135,18 @@ type UsageSnapshot struct {
 }
 
 type App struct {
-	appVersion    string
-	current       session
-	desktop       bool
-	desktopChecks map[string]desktopConnectionCheck
-	seenTickets   map[string]bool
-	installMu     sync.Mutex
-	installations map[string]*desktopInstallation
-	updateMu      sync.Mutex
-	toolUpdates   UpdateCheckState
-	connectionMu  sync.Mutex // config writes/restores and admission of remote data; never held during HTTP
+	appVersion            string
+	current               session
+	desktop               bool
+	desktopChecks         map[string]desktopConnectionCheck
+	gatewayHealth         map[string]gatewayHealth
+	gatewayHealthRevision uint64
+	seenTickets           map[string]bool
+	installMu             sync.Mutex
+	installations         map[string]*desktopInstallation
+	updateMu              sync.Mutex
+	toolUpdates           UpdateCheckState
+	connectionMu          sync.Mutex // serializes connection changes and admission of remote results
 
 	mu               sync.Mutex
 	secret           string
@@ -158,6 +160,9 @@ type App struct {
 	connectionEpoch  uint64
 	usageRequest     uint64
 	catalogRequests  map[string]uint64
+	catalogObserved  map[string]uint64
+	catalogEpoch     map[string]uint64
+	statusRequest    uint64
 	skillCatalogReq  uint64
 	accountLabel     string
 	workspace        *WorkspaceInfo
@@ -181,9 +186,11 @@ func randHex(n int) string {
 }
 
 func newApp(env Env) *App {
-	a := &App{appVersion: version, desktopChecks: make(map[string]desktopConnectionCheck), seenTickets: make(map[string]bool), secret: randHex(16), origin: env.Origin, env: env, retries: map[string]int{}}
-	a.view = View{Screen: "home"}
-	return a
+	return &App{
+		appVersion: version, view: View{Screen: "home"}, secret: randHex(16), origin: env.Origin, env: env,
+		desktopChecks: make(map[string]desktopConnectionCheck), seenTickets: make(map[string]bool), retries: make(map[string]int),
+		catalogObserved: make(map[string]uint64), catalogEpoch: make(map[string]uint64),
+	}
 }
 
 func agentName(agent string) string {

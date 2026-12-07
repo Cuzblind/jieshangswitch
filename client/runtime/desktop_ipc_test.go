@@ -1,0 +1,310 @@
+package clientruntime
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type runtimePipe struct {
+	input   *io.PipeWriter
+	replies chan desktopReply
+	done    chan struct{}
+}
+
+func startRuntimePipe(t *testing.T, app *App) runtimePipe {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	p := runtimePipe{input: inW, replies: make(chan desktopReply, 32), done: make(chan struct{})}
+	stopReading := make(chan struct{})
+	served := make(chan error, 1)
+	readErr := make(chan error, 1)
+	go func() {
+		served <- app.ServeDesktop(inR, outW)
+		_ = outW.Close()
+		close(p.done)
+	}()
+	go func() {
+		defer close(p.replies)
+		scanner := bufio.NewScanner(outR)
+		scanner.Buffer(make([]byte, 4096), 512<<10)
+		for scanner.Scan() {
+			var reply desktopReply
+			if err := json.Unmarshal(scanner.Bytes(), &reply); err != nil {
+				readErr <- err
+				return
+			}
+			select {
+			case p.replies <- reply:
+			case <-stopReading:
+				return
+			}
+		}
+		readErr <- scanner.Err()
+	}()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		close(stopReading)
+		_ = outR.Close()
+		waitDesktopRead(t, p.done)
+		if err := <-served; err != nil {
+			t.Errorf("ServeDesktop: %v", err)
+		}
+		select {
+		case err := <-readErr:
+			if err != nil && err != io.ErrClosedPipe {
+				t.Errorf("reading desktop stdout: %v", err)
+			}
+		default:
+		}
+	})
+	return p
+}
+
+func (p runtimePipe) send(t *testing.T, line string) {
+	t.Helper()
+	sent := make(chan error, 1)
+	go func() { _, err := io.WriteString(p.input, line+"\n"); sent <- err }()
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("desktop stopped reading input")
+	}
+}
+
+func (p runtimePipe) receive(t *testing.T, id string) desktopReply {
+	t.Helper()
+	timeout := time.After(3 * time.Second)
+	for {
+		select {
+		case reply, ok := <-p.replies:
+			if !ok {
+				t.Fatal("desktop closed stdout")
+			}
+			if reply.ID == id {
+				return reply
+			}
+		case <-timeout:
+			t.Fatalf("no desktop reply for %q", id)
+		}
+	}
+}
+
+func TestDesktopRequestFramesDrainAndRecover(t *testing.T) {
+	gw := httptest.NewServer((&fakeGW{models: 200}).handler())
+	defer gw.Close()
+	app, _ := testDesktopApp(t, gw)
+	p := startRuntimePipe(t, app)
+	prefix, suffix := `{"id":"large","action":"state","content":"`, `"}`
+	payload := strings.Repeat("字", 32<<10)
+	p.send(t, prefix+payload+suffix)
+	if r := p.receive(t, "large"); r.Error != "" || r.State == nil {
+		t.Fatalf("valid request of %d bytes: %+v", len(payload), r)
+	}
+	p.send(t, prefix+strings.Repeat("x", desktopRequestLimit-len(prefix)-len(suffix))+suffix)
+	if r := p.receive(t, "large"); r.Error != "" || r.State == nil {
+		t.Fatalf("request at exact limit: %+v", r)
+	}
+	p.send(t, `{"id":"oversized","action":"state","content":"`+strings.Repeat("x", 3*desktopRequestLimit)+suffix)
+	if r := p.receive(t, "oversized"); r.Error != errDesktopRequestTooLarge.Error() || r.State != nil {
+		t.Fatalf("oversized request: %+v", r)
+	}
+	p.send(t, `{"id":"recovered","action":"home"}`)
+	if r := p.receive(t, "recovered"); r.Error != "" || r.State == nil || r.State.View.Screen != "home" {
+		t.Fatalf("engine did not recover: %+v", r)
+	}
+}
+
+func TestDesktopReplyFrameCompactsWithoutMutatingState(t *testing.T) {
+	logs := make([]UsageLogRow, 5000)
+	for i := range logs {
+		logs[i] = UsageLogRow{ID: i + 1, Model: strings.Repeat("large log ", 25)}
+	}
+	state := DesktopState{
+		View:   View{Screen: "home", Notice: "连接检查通过。"},
+		Usage:  &UsageSnapshot{Logs: logs, Requests: len(logs)},
+		Report: strings.Repeat("<诊断>", 70000),
+	}
+	frame, ok := desktopReplyFrame(desktopReply{ID: "compact", State: &state})
+	var reply desktopReply
+	if !ok || len(frame) > desktopReplyLimit || frame[len(frame)-1] != '\n' || json.Unmarshal(frame, &reply) != nil {
+		t.Fatalf("invalid compact frame (%d bytes)", len(frame))
+	}
+	if reply.ID != "compact" || reply.State.View.Notice != state.View.Notice || reply.State.Usage.Requests != len(logs) ||
+		len(reply.State.Usage.Logs) != 24 || !strings.Contains(reply.State.Report, "已截断") || len(state.Usage.Logs) != len(logs) {
+		t.Fatal("compaction lost state or changed the original snapshot")
+	}
+	state.View.Line = strings.Repeat("x", 512<<10)
+	frame, ok = desktopReplyFrame(desktopReply{ID: "unfit", State: &state})
+	if ok || len(frame) >= desktopReplyLimit || json.Unmarshal(frame, &reply) != nil || reply.ID != "unfit" || reply.Error == "" {
+		t.Fatal("an unfit required frame did not receive a bounded error")
+	}
+}
+
+func TestDesktopPublisherKeepsCaptureAndWireOrder(t *testing.T) {
+	gw := httptest.NewServer((&fakeGW{models: 200}).handler())
+	defer gw.Close()
+	app, _ := testDesktopApp(t, gw)
+	var output bytes.Buffer
+	publisher := desktopPublisher{app: app, output: &output, ctx: context.Background()}
+	captured, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	app.env.InstallDiagnostics = func(string) string {
+		if calls.Add(1) == 1 {
+			close(captured)
+			<-release
+		}
+		return ""
+	}
+	app.setView(View{Screen: "home", Notice: "older"})
+	olderDone, newerDone := make(chan struct{}), make(chan struct{})
+	go func() { publisher.emitState("", "", true); close(olderDone) }()
+	waitDesktopRead(t, captured)
+	app.setView(View{Screen: "home", Notice: "newer"})
+	go func() { publisher.emitState("action", "", false); close(newerDone) }()
+	select {
+	case <-newerDone:
+		close(release)
+		t.Fatal("a newer frame passed the older capture")
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(release)
+	waitDesktopRead(t, olderDone)
+	waitDesktopRead(t, newerDone)
+	scanner := bufio.NewScanner(&output)
+	for _, want := range []string{"older", "newer"} {
+		var r desktopReply
+		if !scanner.Scan() || json.Unmarshal(scanner.Bytes(), &r) != nil || r.State.View.Notice != want {
+			t.Fatalf("wire order: frame %+v, want %q", r, want)
+		}
+	}
+}
+
+func TestDesktopIdleSkipsFullSnapshotsAndPublishesProgress(t *testing.T) {
+	gw := httptest.NewServer((&fakeGW{models: 200}).handler())
+	defer gw.Close()
+	app, _ := testDesktopApp(t, gw)
+	var reportReads atomic.Int32
+	app.env.InstallDiagnostics = func(string) string { reportReads.Add(1); return "" }
+	p := startRuntimePipe(t, app)
+	p.send(t, `{"id":"hydrated","action":"refresh"}`)
+	_ = p.receive(t, "hydrated")
+	before := reportReads.Load()
+	select {
+	case r := <-p.replies:
+		t.Fatalf("idle sent a redundant progress frame: %+v", r)
+	case <-time.After(650 * time.Millisecond):
+	}
+	if after := reportReads.Load(); after != before {
+		t.Fatalf("idle kept building full state: %d diagnostic reads", after-before)
+	}
+	ctx, op, err := app.beginInstall("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.finishInstall(op, "cli", context.Canceled)
+	app.taskProgress(op, "install progress")
+	r := p.receive(t, "")
+	if len(r.State.InstallTasks) != 1 || r.State.InstallTasks[0].Line != "install progress" || ctx.Err() != nil {
+		t.Fatalf("install progress was not emitted: %+v", r)
+	}
+}
+
+func TestDesktopStartupDoesNotBlockMutationsAndCancelsHTTPOnEOF(t *testing.T) {
+	started, cancelled := make(chan struct{}), make(chan struct{})
+	var release sync.Once
+	stop := make(chan struct{})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			close(started)
+			select {
+			case <-r.Context().Done():
+				close(cancelled)
+			case <-stop:
+			}
+		case "/api/install/tier":
+			_, _ = io.WriteString(w, `{"success":true,"data":{"tier":"stable"}}`)
+		case "/api/install/catalog":
+			_, _ = io.WriteString(w, `{"success":true,"data":{"enabled":true,"tier":"stable","default_model":"gpt-test","models":[{"id":"gpt-test"}]}}`)
+		case "/api/install/balance":
+			_, _ = io.WriteString(w, `{"success":true,"data":{"tier":"stable","balance_cny":"12"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer func() { release.Do(func() { close(stop) }); gw.Close() }()
+	app, _ := testDesktopApp(t, gw)
+	if err := app.env.Write("codex", gw.URL, fakeKey); err != nil {
+		t.Fatal(err)
+	}
+	probing := make(chan struct{})
+	app.env.InspectToolsContext = func(ctx context.Context) {
+		close(probing)
+		<-ctx.Done()
+	}
+	p := startRuntimePipe(t, app)
+	waitDesktopRead(t, started)
+	waitDesktopRead(t, probing)
+	for _, action := range []string{"home", "switch-tier", "select-model", "prompts-list", "mcp-list", "cancel-install"} {
+		data, _ := json.Marshal(DesktopRequest{ID: action, Action: action, Agent: "codex", Tier: "stable", Model: "gpt-test"})
+		p.send(t, string(data))
+		if r := p.receive(t, action); r.Error != "" || r.State == nil {
+			t.Fatalf("%s while startup HTTP is stalled: %+v", action, r)
+		}
+	}
+	_ = p.input.Close()
+	waitDesktopRead(t, p.done)
+	waitDesktopRead(t, cancelled)
+}
+
+func TestDesktopRefreshCoalescesRequests(t *testing.T) {
+	gw := httptest.NewServer((&fakeGW{models: 200}).handler())
+	defer gw.Close()
+	app, _ := testDesktopApp(t, gw)
+	startupStarted, startupCanceled := make(chan struct{}), make(chan struct{})
+	manualStarted, release := make(chan struct{}), make(chan struct{})
+	var inspect, invalidated atomic.Int32
+	app.env.InspectToolsContext = func(ctx context.Context) {
+		switch inspect.Add(1) {
+		case 1:
+			close(startupStarted)
+			<-ctx.Done()
+			close(startupCanceled)
+		case 2:
+			close(manualStarted)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	}
+	app.env.InvalidateTools = func(string) { invalidated.Add(1) }
+	p := startRuntimePipe(t, app)
+	waitDesktopRead(t, startupStarted)
+	p.send(t, `{"id":"manual-1","action":"refresh"}`)
+	waitDesktopRead(t, manualStarted)
+	waitDesktopRead(t, startupCanceled)
+	p.send(t, `{"id":"manual-2","action":"refresh"}`)
+	p.send(t, `{"id":"barrier","action":"state"}`)
+	_ = p.receive(t, "barrier")
+	close(release)
+	_ = p.receive(t, "manual-1")
+	_ = p.receive(t, "manual-2")
+	if inspect.Load() != 2 || invalidated.Load() != 2 {
+		t.Fatalf("duplicate refresh: inspections=%d invalidations=%d", inspect.Load(), invalidated.Load())
+	}
+}

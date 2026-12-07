@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -110,7 +109,8 @@ func DesktopEnv() (Env, error) {
 	e.Origin, e.Web = origin, origin
 	tools := newToolManager()
 	tools.origin = origin
-	e.FindCLI = tools.cliReady
+	e.FindCLI, e.FindCLIContext = tools.cliReady, tools.cliReadyContext
+	e.InspectToolsContext, e.InvalidateTools = tools.inspectContext, tools.invalidateProbes
 	e.InstallDesktop = tools.install
 	e.InstallCLI = func(agent string) error { return tools.installCLI(context.Background(), agent, false, func(string) {}) }
 	e.ToolSnapshot, e.InspectTools, e.CheckToolUpdates = tools.snapshot, tools.inspect, tools.checkUpdates
@@ -134,7 +134,7 @@ func DesktopEnv() (Env, error) {
 		}
 		return used, err
 	}
-	e.HTTP = &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	e.HTTP = &http.Client{Timeout: 8 * time.Second, Transport: newGatewayTransport(), CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || req.URL.Scheme+"://"+req.URL.Host != origin {
 			return errors.New("redirect rejected")
 		}
@@ -183,41 +183,64 @@ func NewDesktop(env Env, appVersion string) *App {
 	return a
 }
 
-func (a *App) DesktopState() DesktopState {
-	s := a.snapshot()
-	var tools []ToolStatus
-	if a.env.ToolSnapshot != nil {
-		tools = a.env.ToolSnapshot()
-	}
+// desktopProgress captures only in-memory fields that may change without a
+// direct action reply. Polling it does not read files or build a full state.
+type desktopProgress struct {
+	view                                         View
+	statuses                                     []AgentStatus
+	balance                                      *Balance
+	accountLabel                                 string
+	workspace                                    *WorkspaceInfo
+	today                                        *TodayUsageSummary
+	usage                                        *UsageSnapshot
+	catalogs                                     [2]*DesktopCatalogPayload
+	skillCatalog                                 *RemoteSkillsCatalog
+	walletEpoch, connectionEpoch, healthRevision uint64
+	tools                                        []ToolStatus
+	tasks                                        []InstallTask
+	updates                                      UpdateCheckState
+	email                                        string
+}
+
+func (a *App) desktopProgress() desktopProgress {
 	a.mu.Lock()
-	accountLabel := a.accountLabel
-	var workspace *WorkspaceInfo
-	if a.workspace != nil {
-		cp := *a.workspace
-		workspace = &cp
+	p := desktopProgress{
+		view: a.view, statuses: append([]AgentStatus(nil), a.statuses...), balance: a.balance,
+		accountLabel: a.accountLabel, workspace: a.workspace, today: a.today, usage: a.usage,
+		catalogs:     [2]*DesktopCatalogPayload{a.catalogs["claude"], a.catalogs["codex"]},
+		skillCatalog: a.skillCatalog, walletEpoch: a.walletEpoch, connectionEpoch: a.connectionEpoch,
+		healthRevision: a.gatewayHealthRevision,
 	}
-	var today *TodayUsageSummary
-	if a.today != nil {
-		cp := *a.today
-		today = &cp
+	a.mu.Unlock()
+	if a.env.ToolSnapshot != nil {
+		p.tools = a.env.ToolSnapshot()
 	}
-	usage := a.usage
-	walletEpoch, connectionEpoch := a.walletEpoch, a.connectionEpoch
+	p.tasks, p.updates, p.email = a.installTaskSnapshot(), a.updateSnapshot(), supportEmail()
+	return p
+}
+
+func (a *App) DesktopState() DesktopState {
+	return a.desktopState(a.desktopProgress())
+}
+
+func (a *App) desktopState(p desktopProgress) DesktopState {
 	var catalogs map[string]*DesktopCatalogPayload
-	if len(a.catalogs) > 0 {
-		catalogs = make(map[string]*DesktopCatalogPayload, len(a.catalogs))
-		for k, v := range a.catalogs {
-			catalogs[k] = v
+	if p.catalogs[0] != nil || p.catalogs[1] != nil {
+		catalogs = make(map[string]*DesktopCatalogPayload, 2)
+		for i, agent := range []string{"claude", "codex"} {
+			if p.catalogs[i] != nil {
+				catalogs[agent] = p.catalogs[i]
+			}
 		}
 	}
-	skillCatalog := a.skillCatalog
-	a.mu.Unlock()
 	workDir, recentDirs := workDirSnapshot()
 	return DesktopState{
-		View: s.View, Statuses: s.Statuses, Balance: s.Balance,
-		AccountLabel: accountLabel, Workspace: workspace, WorkDir: workDir, RecentDirs: recentDirs, Today: today, Usage: usage, WalletEpoch: walletEpoch, ConnectionEpoch: connectionEpoch, Catalogs: catalogs,
-		Version: s.Version, OS: s.OS, Authorized: s.Authorized, Support: s.Support,
-		QQ: supportQQ(), Email: supportEmail(), Report: a.supportReport(), Tools: tools, InstallTasks: a.installTaskSnapshot(), ToolUpdates: a.updateSnapshot(), Prompts: promptSnapshot(), MCP: mcpSnapshot(), Skills: skillSnapshot(), SkillCatalog: skillCatalog,
+		View: p.view, Statuses: p.statuses, Balance: p.balance,
+		AccountLabel: p.accountLabel, Workspace: p.workspace, WorkDir: workDir, RecentDirs: recentDirs, Today: p.today,
+		Usage: p.usage, WalletEpoch: p.walletEpoch, ConnectionEpoch: p.connectionEpoch, Catalogs: catalogs,
+		Version: a.appVersion, OS: a.env.OSLabel, Authorized: a.hasClientAuth(), Support: hasSupport(),
+		QQ: supportQQ(), Email: p.email, Report: a.supportReport(), Tools: p.tools, InstallTasks: p.tasks,
+		ToolUpdates: p.updates, Prompts: promptSnapshot(), MCP: mcpSnapshot(), Skills: skillSnapshot(), SkillCatalog: p.skillCatalog,
 	}
 }
 
@@ -277,17 +300,16 @@ func (a *App) refreshDesktopBalance() error {
 	return nil
 }
 func (a *App) desktopRefresh() {
-	if a.env.InspectTools != nil {
-		a.env.InspectTools()
-	}
+	a.inspectDesktopTools(context.Background())
 	a.refreshStatus(true)
 }
 
 // Cache only the remote check, bound to the credential it tested. Local facts,
 // login conflicts and card actions are always derived again during refresh.
 type desktopConnectionCheck struct {
-	secret string
-	err    error
+	secret  string
+	err     error
+	started time.Time
 }
 
 func (a *App) applyDesktopCheck(st *AgentStatus, secret string) {
@@ -360,19 +382,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 	r = a.reserveDesktopRequest(r)
 	switch r.Action {
 	case "refresh":
-		// Runs behind the cards: they keep their last state until the new one is in.
-		for _, agent := range []string{"claude", "codex"} {
-			if secret, configured := a.env.Configured(agent, a.origin); configured {
-				_ = a.checkConnection(agent, secret)
-				a.mu.Lock()
-				hasCatalog := a.catalogs[agent] != nil
-				a.mu.Unlock()
-				if !hasCatalog {
-					_ = a.loadDesktopCatalog(agent, secret, false)
-				}
-			}
-		}
-		a.desktopRefresh()
+		a.desktopHydrate(context.Background(), true)
 	case "home":
 		a.setView(View{Screen: "home"})
 	case "cancel-install":
@@ -613,7 +623,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			a.mu.Unlock()
 			if err != nil {
 				cached := offlineClaudeDesktopModel(a.origin, secret)
-				if cached == "" || prefs.ClaudeSyncedTier == "" {
+				if cached == "" || prefs.ClaudeSyncedTier == "" || readCatalogCache(a.origin, r.Agent, secret).Withdrawn {
 					return errors.New("无法确认桌面模型，请联网刷新后再打开")
 				}
 				if catalog != nil {
@@ -678,14 +688,10 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			a.setView(View{Screen: "home"})
 			return err
 		}
-		sec := elapsed.Seconds()
-		if sec < 0.1 {
-			sec = 0.1
-		}
 		a.setView(View{
 			Screen: "home",
 			Agent:  r.Agent,
-			Notice: fmt.Sprintf("对话已通（%s · %.1fs），打开 %s 就能直接发话。", usedModel, sec, agentName(r.Agent)),
+			Notice: fmt.Sprintf("对话已通（%s · 耗时 %dms），打开 %s 就能直接发话。", usedModel, elapsed.Milliseconds(), agentName(r.Agent)),
 		})
 		a.desktopRefresh()
 	case "switch-tier", "check-tier", "sync-catalog":
@@ -707,14 +713,20 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			}
 			notice = "已切到「" + label + "」线路。"
 		case "check-tier":
-			_, meta, tm, cs := a.fetchBalanceAndTier(secret)
+			_, meta, tm, cs := a.fetchBalanceAndTierContext(context.Background(), secret, 1)
 			if cs != connOK || meta == nil || tm.tier == "" {
 				return errors.New("仍未确认当前线路，请稍后重新检查。")
 			}
 			notice = "已确认当前线路为「" + a.applyDesktopTier(r.Agent, tm) + "」。"
 		}
 		status := "done"
-		syncNote, err := a.loadReservedDesktopCatalogWithNotice(a.reserveDesktopRead(r.Agent, false), secret, true)
+		// The tier controls report partial success promptly. The separate sync
+		// action uses the resilient read budget to recover the model menu.
+		attempts := 1
+		if r.Action == "sync-catalog" {
+			attempts = gatewayReadAttempts
+		}
+		syncNote, err := a.loadDesktopCatalogContext(context.Background(), a.reserveDesktopRead(r.Agent, false), secret, true, attempts)
 		if err != nil {
 			status = "sync-catalog"
 			notice += syncNote
@@ -732,27 +744,26 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: status, Notice: notice})
 	case "select-model":
-		secret, ok := a.env.Configured(r.Agent, a.origin)
-		if !ok || secret == "" {
+		read := a.beginDesktopRead(a.reserveDesktopRead(r.Agent, false), "")
+		secret := read.secret
+		if secret == "" {
 			return errors.New("请先接上 " + agentName(r.Agent) + " 再切换默认模型")
 		}
-		a.mu.Lock()
-		epoch := a.walletEpoch
-		a.mu.Unlock()
 		cat, err := a.fetchDesktopCatalog(secret)
-		if err != nil || cat == nil || !cat.Enabled || len(cat.Models) == 0 {
-			return errors.New("暂时读不到当前线路的模型列表，请稍后再试")
-		}
 		a.connectionMu.Lock()
 		defer a.connectionMu.Unlock()
 		if current, ok := a.env.Configured(r.Agent, a.origin); !ok || current != secret {
 			return errors.New("接入账号已变更，请刷新模型列表后再试")
 		}
-		a.mu.Lock()
-		currentEpoch := a.walletEpoch
-		a.mu.Unlock()
-		if epoch != currentEpoch {
+		if !a.applyDesktopRead(read, true, func(bool) {}) {
 			return errors.New("线路或账号已变化，请刷新模型清单再选择")
+		}
+		recorded := a.recordCatalogResultLocked(read, cat, err)
+		if err != nil || cat == nil || !cat.Enabled || len(cat.Models) == 0 {
+			return errors.New("暂时读不到当前线路的模型列表，请稍后再试")
+		}
+		if !recorded {
+			return errors.New("模型清单已变化，请刷新后再选择")
 		}
 		prefs := loadConnectionModelPrefs(r.Agent, a.origin, secret)
 		mode := strings.ToLower(strings.TrimSpace(r.Mode))
@@ -837,6 +848,9 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: "done", Notice: "新会话将使用 " + summary + "。" + desktopRestartHint})
 		}
 	case "repair", "logout-confirm":
+		if a.env.InvalidateTools != nil {
+			a.env.InvalidateTools(r.Agent)
+		}
 		previous := a.getView()
 		a.setView(working(r.Agent, "正在修复 "+agentName(r.Agent)+"……"))
 		if a.env.OfficialLogin(r.Agent) {
@@ -931,23 +945,17 @@ func listOnly(action string) bool {
 // EOF terminates the process; writes are serialized, snapshots remain readable
 // while the worker installs a CLI or waits on the gateway.
 func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
-	var outputMu sync.Mutex
-	write := func(reply desktopReply) {
-		outputMu.Lock()
-		defer outputMu.Unlock()
-		_ = json.NewEncoder(output).Encode(reply)
-	}
-	emit := func(id, message string) {
-		s := a.DesktopState()
-		write(desktopReply{ID: id, State: &s, Error: message})
-	}
+	ctx, cancel := context.WithCancel(context.Background())
+	publisher := desktopPublisher{ctx: ctx, output: output, app: a}
+	emit := func(id, message string) { publisher.emitState(id, message, false) }
 	jobs := make(chan DesktopRequest, 8)
-	done := make(chan struct{})
-	defer close(done)
+	refreshJobs := make(chan string, 8)
+	refreshDone := make(chan struct{})
 	defer func() {
+		cancel()
 		a.cancelDesktopInstall()
 		a.installMu.Lock()
-		var pending []chan struct{}
+		pending := []chan struct{}{refreshDone}
 		for _, op := range a.installations {
 			if op.state.Busy {
 				pending = append(pending, op.done)
@@ -967,7 +975,7 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 	go func() {
 		for {
 			select {
-			case <-done:
+			case <-ctx.Done():
 				return
 			case r := <-jobs:
 				err := a.DesktopAction(r)
@@ -985,24 +993,6 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 			}
 		}
 	}()
-	go func() {
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		var previous []byte
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				s := a.DesktopState()
-				raw, _ := json.Marshal(s)
-				if !bytes.Equal(raw, previous) {
-					write(desktopReply{State: &s})
-					previous = raw
-				}
-			}
-		}
-	}()
 	var cachedTools map[string]ToolStatus
 	if a.env.ToolSnapshot != nil {
 		cachedTools = make(map[string]ToolStatus)
@@ -1012,13 +1002,11 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 	}
 	for _, agent := range []string{"claude", "codex"} {
 		_, configured := a.env.Configured(agent, a.origin)
-		installed, inspected := false, true
+		installed, inspected := false, false
 		if cachedTools != nil {
 			// A cold --version process can take seconds. Publish cached facts and
 			// start reading the pipe before the serial worker performs any probes.
 			installed, inspected = cachedTools[agent].CLIInstalled, cachedTools[agent].Inspected
-		} else {
-			installed = a.env.FindCLI(agent)
 		}
 		st := AgentStatus{Agent: agent, Name: agentName(agent), Installed: installed, Configured: configured, State: "none", Badge: badgeUnconnected}
 		if !inspected {
@@ -1032,38 +1020,74 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 		a.statuses = append(a.statuses, st)
 		a.mu.Unlock()
 	}
+	a.hydrateOfflineCatalogs()
 	emit("", "")
-	jobs <- DesktopRequest{Action: "refresh"}
-	scanner := bufio.NewScanner(input)
-	scanner.Buffer(make([]byte, 4096), 64*1024)
-	for scanner.Scan() {
+	go func() {
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				publisher.emitState("", "", true)
+			}
+		}
+	}()
+	go func() {
+		defer close(refreshDone)
+		a.serveDesktopRefreshes(ctx, refreshJobs, emit)
+	}()
+	reader := bufio.NewReader(input)
+	line := make([]byte, 0, 4096)
+	for {
+		var readErr error
+		line, readErr = readDesktopLine(reader, line)
+		if errors.Is(readErr, errDesktopRequestTooLarge) {
+			publisher.writeReply(desktopReply{ID: desktopRequestID(line), Error: readErr.Error()})
+			continue
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
 		var r DesktopRequest
-		d := json.NewDecoder(bytes.NewReader(scanner.Bytes()))
+		d := json.NewDecoder(bytes.NewReader(line))
 		d.DisallowUnknownFields()
 		if err := d.Decode(&r); err != nil {
-			write(desktopReply{Error: "请求格式无效"})
+			publisher.writeReply(desktopReply{Error: "请求格式无效"})
 			continue
 		}
 		var extra any
 		if err := d.Decode(&extra); err != io.EOF || len(r.ID) == 0 || len(r.ID) > 64 {
-			write(desktopReply{Error: "请求格式无效"})
+			publisher.writeReply(desktopReply{Error: "请求格式无效"})
 			continue
 		}
 		if r.Action == "state" {
 			emit(r.ID, "")
 			continue
 		}
+		if r.Action == "refresh" {
+			select {
+			case refreshJobs <- r.ID:
+			default:
+				publisher.writeReply(desktopReply{ID: r.ID, Error: "刷新正在进行，请稍后再试"})
+			}
+			continue
+		}
 		if r.Action == "cancel-install" {
 			if r.Agent != "" && !validAgent(r.Agent) {
-				write(desktopReply{ID: r.ID, Error: "应用无效"})
+				publisher.writeReply(desktopReply{ID: r.ID, Error: "应用无效"})
 				continue
 			}
 			a.cancelDesktopInstall(r.Agent)
 			emit(r.ID, "")
 			continue
 		}
-		// List reads never wait behind the serial worker (the startup refresh
-		// can take seconds); their own locks keep them consistent with writes.
+		// List reads bypass the mutation worker. Their own admission rules
+		// keep results consistent with reconnects and other writes.
 		if listOnly(r.Action) {
 			// Scheduling may reverse goroutine start order. Reserve sequence and
 			// wallet epoch here; configuration reads still run off the scanner.
@@ -1080,8 +1104,7 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 		select {
 		case jobs <- r:
 		default:
-			write(desktopReply{ID: r.ID, Error: "操作正在进行，请稍后再试"})
+			publisher.writeReply(desktopReply{ID: r.ID, Error: "操作正在进行，请稍后再试"})
 		}
 	}
-	return scanner.Err()
 }
