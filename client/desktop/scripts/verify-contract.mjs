@@ -88,11 +88,103 @@ function goFields(source, field) {
 }
 
 function tsFields(source, field) {
-  const { code } = body(source, new RegExp(`\\bexport\\s+interface\\s+${field}\\s*{`), field);
-  return [...topLevel(code).matchAll(/^[ \t]*(\w+)(\?)?[ \t]*:\s*([^;]+);/gm)]
-    .map(([, name, optional, type]) => ({
-      name, type: type.trim().replace(/\{\s*}/g, "{}"), optional: Boolean(optional),
+  return tsObjectFields(body(source, new RegExp(`\\bexport\\s+interface\\s+${field}\\s*{`), field));
+}
+
+function tsObjectFields({ code }) {
+  return [...topLevel(code).matchAll(/(?:^|;)\s*(\w+)(\?)?\s*:\s*([^;]+)(?=;|$)/gd)]
+    .map(match => ({
+      name: match[1], type: code.slice(...match.indices[3]).trim(), optional: Boolean(match[2]),
     }));
+}
+
+function crossCheckReply(go, engine) {
+  const reply = goFields(go, "desktopReply");
+  const readers = [...engine.code.matchAll(/\breply\s*(?:\.get\(\s*"([\w]+)"\s*\)|\[\s*"([\w]+)"\s*])/g)]
+    .map(([, getKey, indexKey]) => getKey ?? indexKey);
+  sameNames(engine.file, "desktopReply readers", [...new Set(readers)], reply.map(field => field.name), go.file);
+  sameNames(go.file, "desktopReply JSON fields", reply.map(field => field.name), ["id", "state", "error"]);
+  for (const { name, type, optional } of reply) {
+    equal(go.file, `desktopReply.${name} type`, type, name === "state" ? "*DesktopState" : "string", engine.file);
+    equal(go.file, `desktopReply.${name} optional`, optional, true, engine.file);
+  }
+  requireMatch(engine, /let Some\(state\)\s*=\s*reply\.get\("state"\)\.filter\(\|s\| s\.is_object\(\)\)/, "desktopReply.state object reader");
+  requireMatch(engine, /let Some\(id\)\s*=\s*reply\.get\("id"\)\.and_then\(Value::as_str\)/, "desktopReply.id string reader");
+  requireMatch(engine, /let error\s*=\s*reply\.get\("error"\)\.and_then\(Value::as_str\)/, "desktopReply.error string reader");
+}
+
+function goWireType(rawType) {
+  const type = rawType.replace(/^\*/, "");
+  if (type.startsWith("[]")) return `${goWireType(type.slice(2))}[]`;
+  if (/^(?:u?int(?:8|16|32|64)?|float(?:32|64))$/.test(type)) return "number";
+  return {
+    bool: "boolean",
+    DesktopCatalogModel: "CatalogModel",
+    DesktopClaudeSlots: "ClaudeSlots",
+    UsageBilling: "{}",
+    workspaceStatus: "{}",
+    ComponentStatus: "{}",
+    InstallFailure: "{}",
+  }[type] ?? type;
+}
+
+function tsWireType(type) {
+  const shape = topLevel(type).replace(/\{\s*}/g, "{}");
+  return /^(?:"[^"]+"\s*\|\s*)+string$/.test(shape) ? "string" : shape;
+}
+
+function crossCheckDto(go, goName, ts, tsName, fields, { refinements = {}, rendererOptional = [], wireOnly = [] } = {}) {
+  const dto = goFields(go, goName);
+  sameNames(ts.file, tsName, [...fields.map(field => field.name), ...wireOnly], dto.map(field => field.name), go.file);
+  for (const { name, type, optional } of dto) {
+    if (wireOnly.includes(name)) continue;
+    const tsField = fields.find(field => field.name === name);
+    const wireType = goWireType(type);
+    equal(ts.file, `${tsName}.${name} type`, tsWireType(tsField.type),
+      wireType === "string" ? refinements[name] ?? wireType : wireType, go.file);
+    equal(ts.file, `${tsName}.${name} optional`, tsField.optional, optional || rendererOptional.includes(name), go.file);
+  }
+}
+
+function crossCheckNestedDtos(ts, tsState) {
+  const runtime = name => source("client/runtime", name);
+  const app = runtime("app.go");
+  const catalog = runtime("tool_gui_config.go");
+  const toolFailure = runtime("tool_failure.go");
+  const getObject = (fields, name) => {
+    const type = fields.find(field => field.name === name)?.type ?? "";
+    return tsObjectFields(body({ file: ts.file, code: type }, /{/, name));
+  };
+  const checkInterface = (go, goName, tsName = goName, options) =>
+    crossCheckDto(go, goName, ts, tsName, tsFields(ts, tsName), options);
+  const checkObject = (go, goName, parent, name, options) => {
+    const fields = getObject(parent, name);
+    crossCheckDto(go, goName, ts, goName, fields, options);
+    return fields;
+  };
+
+  checkInterface(app, "UsageSnapshot", "UsageSnapshot", { refinements: { range: "UsageRange" } });
+  checkInterface(app, "UsageHeatmapDay");
+  checkInterface(app, "UsageLogRow");
+  checkObject(app, "UsageBilling", tsFields(ts, "UsageLogRow"), "billing");
+  checkInterface(catalog, "DesktopCatalogPayload", "CatalogSnapshot");
+  checkInterface(catalog, "DesktopCatalogModel", "CatalogModel");
+  checkInterface(catalog, "DesktopClaudeSlots", "ClaudeSlots");
+  checkInterface(runtime("prompts.go"), "Prompt");
+  // Source records install provenance for the engine. The renderer does not consume it.
+  checkInterface(runtime("skills.go"), "Skill", "Skill", { refinements: { origin: "Agent" }, wireOnly: ["source"] });
+
+  const tools = getObject(tsState, "tools");
+  crossCheckDto(runtime("tool_manager.go"), "ToolStatus", ts, "ToolStatus", tools, {
+    refinements: { agent: "Agent" }, rendererOptional: ["inspected", "guiInspected"],
+  });
+  checkObject(runtime("workspace.go"), "workspaceStatus", tools, "workspace");
+  for (const component of ["cliInstall", "guiInstall"]) {
+    const status = checkObject(toolFailure, "ComponentStatus", tools, component, {
+      rendererOptional: ["phase", "message"], wireOnly: ["updatedAt"],
+    });
+    checkObject(toolFailure, "InstallFailure", status, "failure", { rendererOptional: ["retryable"], wireOnly: ["stage", "source", "detail"] });
+  }
 }
 
 function crossCheckActions(policy, native, ts, go, goApp) {
@@ -192,12 +284,14 @@ function crossCheckFields(policy, nativeAction, ts, go, mcpGo, engine) {
   };
   for (const { name, optional, type } of state) {
     const tsField = tsState.find(field => field.name === name);
-    equal(ts.file, `DesktopState.${name} type`, tsField.type, stateTypes[type] ?? type, go.file);
+    equal(ts.file, `DesktopState.${name} type`, tsWireType(tsField.type), stateTypes[type] ?? type, go.file);
     if (optional) equal(ts.file, `DesktopState.${name} optional`, tsField.optional, true, go.file);
   }
   for (const [name, type] of Object.entries(nativeState)) {
     equal(ts.file, `DesktopState.${name} type`, tsState.find(field => field.name === name).type, type, engine.file);
   }
+  crossCheckReply(go, engine);
+  crossCheckNestedDtos(ts, tsState);
 
   requireMatch(policy, /#\[serde\(deny_unknown_fields\)\]\s*pub struct McpServer\b/, "McpServer denies unknown fields");
   const rustMcp = body(policy, /pub struct McpServer\s*{/, "McpServer");
@@ -228,7 +322,7 @@ function crossCheckFields(policy, nativeAction, ts, go, mcpGo, engine) {
   }
   const transport = body(mcpGo, /switch s\.Type\s*{/, "validateMCP transport switch");
   sameNames(mcpGo.file, "MCPServer transport cases", goCases(transport.code), ["stdio", "http", "sse"], ts.file);
-  console.log(`[contract] ${request.length} request fields, ${tsState.length} state fields and MCP request/state fields agree.`);
+  console.log(`[contract] ${request.length} request fields, ${tsState.length} state fields, the reply envelope and nested DTOs agree.`);
 }
 
 function checkLimits(nativeAction, policy, engine, go, ipc, mcp, prompts, skills, workDir, flow) {
@@ -239,10 +333,17 @@ function checkLimits(nativeAction, policy, engine, go, ipc, mcp, prompts, skills
     equal(source.file, field, number(source, pattern, field), expected, reference);
   }
   const serve = body(go, /func \(a \*App\) ServeDesktop\([^)]*\) error\s*{/, "ServeDesktop frame");
-  const frame = number(ipc, /desktopRequestLimit\s*=\s*(\d+)\s*<<\s*10/, "desktopRequestLimit KiB");
+  const frame = number(ipc, /^[ \t]*desktopRequestLimit\s*=\s*(\d+)\s*<<\s*10[ \t]*$/m, "desktopRequestLimit KiB");
   equal(ipc.file, "desktopRequestLimit KiB", frame, 256);
-  const replyFrame = number(ipc, /desktopReplyLimit\s*=\s*(\d+)\s*<<\s*10/, "desktopReplyLimit KiB");
-  equal(ipc.file, "desktopReplyLimit KiB <= 512", replyFrame <= 512, true);
+  const replyFrame = number(ipc, /^[ \t]*desktopReplyLimit\s*=\s*(\d+)\s*<<\s*10[ \t]*$/m, "desktopReplyLimit KiB");
+  requireMatch(engine, /let mut reader\s*=\s*BufReader::new\(stdout\)/, "Rust stdout reply reader");
+  const [, count, multiplier = "1"] = requireMatch(engine,
+    /reader\s*\.by_ref\(\)\s*\.take\(\s*(\d+)(?:\s*\*\s*(\d+))?\s*\)\s*\.read_until\(b'\\n', &mut bytes\)/,
+    "Rust stdout reply read cap");
+  const rustReplyCap = Number(count) * Number(multiplier);
+  if (replyFrame * 1024 > rustReplyCap) {
+    throw new Error(`${ipc.file} · desktopReplyLimit: ${replyFrame * 1024} bytes exceeds ${engine.file} stdout cap of ${rustReplyCap} bytes`);
+  }
   requireMatch(serve, /readDesktopLine\(reader, line\)/, "bounded request line reader");
   requireMatch(serve, /d\.DisallowUnknownFields\(\)/, "DesktopRequest rejects unknown fields");
   requireMatch(engine, /let mut frame\s*=\s*serde_json::to_vec\(&request\)[^;]*;\s*frame\.push\(b'\\n'\)/, "JSON Lines request framing");
@@ -291,13 +392,38 @@ function checkLimits(nativeAction, policy, engine, go, ipc, mcp, prompts, skills
 
   const bytes = frame * 1024;
   const promptBytes = promptKiB * 1024;
-  const promptFrame = JSON.stringify({ id: "9".repeat(20), action: "prompt-save", agent: "claude", promptId: "p", name: "名".repeat(80), content: "a".repeat(promptBytes) }) + "\n";
-  equal(go.file, "plain maximum-size prompt fits JSON line", Buffer.byteLength(promptFrame) <= bytes, true);
-  console.log(`[contract] JSON Lines: ${frame} KiB frame, ${promptKiB} KiB prompt text; MCP, agent, ticket, skill, model and work-directory limits checked.`);
-  const escapedPrompt = JSON.stringify({ action: "prompt-save", content: "\u0000".repeat(promptBytes) });
-  const mcpArgs = JSON.stringify({ action: "mcp-save", mcp: { args: Array.from({ length: 64 }, () => "a".repeat(2048)) } });
-  if (Math.max(Buffer.byteLength(escapedPrompt), Buffer.byteLength(mcpArgs)) >= bytes) {
-    console.warn(`[contract] Existing framing gap: field-valid escaped prompts and combined MCP values can exceed ${frame} KiB; check the serialized frame before dispatch.`);
+  console.log(`[contract] JSON Lines: ${frame} KiB request, ${replyFrame} KiB Go reply, ${rustReplyCap / 1024} KiB Rust read cap.`);
+  const outbound = requireMatch(nativeAction, /\.request\(json!\(\s*{([^]*?)}\s*\)\)/, "Rust request payload")[1];
+  const envelope = Object.fromEntries([...outbound.matchAll(/"(\w+)"\s*:/g)].map(([, key]) => [key, null]));
+  const wireBytes = fields => Buffer.byteLength(JSON.stringify({
+    ...envelope, id: "9".repeat(20), agent: "claude", confirm: false, ...fields,
+  }));
+  const promptFrame = char => wireBytes({
+    action: "prompt-save", promptId: "p".repeat(64), name: "名".repeat(80), content: char.repeat(promptBytes),
+  });
+  equal(go.file, "plain maximum-size prompt fits JSON line", promptFrame("a") <= bytes, true);
+  const mcpLimit = Object.fromEntries(goMcpLimits.map(entry => {
+    const [name, cap] = entry.split("=");
+    return [name, Number(cap)];
+  }));
+  const mcpFrame = char => wireBytes({
+    action: "mcp-save",
+    mcp: {
+      id: "m".repeat(mcpLimit.id), name: "m".repeat(mcpLimit.name), type: "stdio",
+      command: "c".repeat(mcpLimit.command), cwd: "d".repeat(mcpLimit.cwd), url: "", headers: {},
+      args: Array(mcpLimit.args).fill(char.repeat(mcpLimit.a)),
+      env: Object.fromEntries(Array.from({ length: mcpLimit.env }, (_, i) => [
+        `V${i}`.padEnd(mcpLimit.k, "_"), char.repeat(mcpLimit.v),
+      ])),
+    },
+  });
+  const maximums = [
+    ["plain stdio MCP with args and env", mcpFrame("a")],
+    ["escaped stdio MCP with args and env", mcpFrame("\u0001")],
+    ["escaped prompt", promptFrame("\u0001")],
+  ];
+  for (const [label, size] of maximums) {
+    if (size > bytes) console.warn(`[contract] Framing gap: field-valid ${label} can use ${size} serialized bytes (request cap ${bytes}).`);
   }
 }
 

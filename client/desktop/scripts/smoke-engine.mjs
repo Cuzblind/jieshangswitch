@@ -44,6 +44,8 @@ const state = {
   tierSwitches: 0,
   dropTierReply: false,
   failNextCatalog: false,
+  catalogOffline: false,
+  offlineCatalogKeys: new Set(),
 };
 
 function readBody(req) {
@@ -202,6 +204,10 @@ const server = createServer(async (req, res) => {
     });
   }
   if (req.method === "GET" && url.pathname === "/api/install/catalog") {
+    if (state.catalogOffline) {
+      state.offlineCatalogKeys.add(auth);
+      return sendJson(res, 503, { success: false });
+    }
     if (state.failNextCatalog) {
       state.failNextCatalog = false;
       return sendJson(res, 503, { success: false });
@@ -346,6 +352,27 @@ function sandboxEnvironment(origin) {
   return env;
 }
 
+function requestFrame(id, payload) {
+  return JSON.stringify({ id, ...payload }) + "\n";
+}
+
+async function withCleanup(run, cleanup) {
+  let failed = false;
+  try {
+    await run();
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    try {
+      await cleanup();
+    } catch (error) {
+      if (!failed) throw error;
+      console.error("[smoke] Additional cleanup failure:", error);
+    }
+  }
+}
+
 function startEngine(engineBin, env) {
   // macOS probes /usr/bin/security by absolute path. Block the host keychain
   // lookup and permit only loopback connections at the process boundary.
@@ -353,7 +380,7 @@ function startEngine(engineBin, env) {
     '(deny network-outbound) (allow network-outbound (remote ip "localhost:*"))';
   const program = isMac ? "/usr/bin/sandbox-exec" : engineBin;
   const args = isMac ? ["-p", profile, engineBin] : [];
-  const child = spawn(program, args, { cwd: sandbox, stdio: ["pipe", "pipe", "pipe"], env });
+  const child = spawn(program, args, { cwd: sandbox, stdio: ["pipe", "pipe", "pipe"], env, detached: !isWin });
   const pending = new Map();
   let seq = 0;
   let lastView = "";
@@ -378,8 +405,8 @@ function startEngine(engineBin, env) {
   });
   child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
   function fail(error) {
-    failure = error;
-    for (const waiting of pending.values()) waiting.reject(error);
+    failure ??= error;
+    for (const waiting of pending.values()) waiting.reject(failure);
   }
   child.on("error", fail);
   child.stdin.on("error", fail);
@@ -390,6 +417,28 @@ function startEngine(engineBin, env) {
       resolveExit();
     });
   });
+
+  const waitForClose = async ms => {
+    await Promise.race([exitPromise, delay(ms, null, { ref: false })]);
+    return closed;
+  };
+  const signalUnixGroup = signal => {
+    if (!child.pid) return;
+    try {
+      process.kill(-child.pid, signal);
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    }
+  };
+  const killWindowsTree = () => {
+    if (!child.pid) return;
+    try {
+      execFileSync(join(env.SMOKE_WINDOWS_ROOT, "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"],
+        { stdio: "ignore", timeout: 5000, windowsHide: true });
+    } catch {
+      child.kill("SIGKILL");
+    }
+  };
 
   const requestTimeoutMs = isWin ? 180_000 : 45_000;
   return {
@@ -409,15 +458,27 @@ function startEngine(engineBin, env) {
           resolve: value => finish(resolveRequest, value),
           reject: error => finish(rejectRequest, error),
         });
-        child.stdin.write(JSON.stringify({ id, ...payload }) + "\n");
+        child.stdin.write(requestFrame(id, payload));
       });
     },
     async stop() {
       child.stdin.end();
-      await Promise.race([exitPromise, delay(3000, null, { ref: false })]);
-      if (!closed) {
-        child.kill();
-        await exitPromise;
+      if (!await waitForClose(3000)) {
+        if (isWin) {
+          killWindowsTree();
+        } else {
+          signalUnixGroup("SIGTERM");
+          await waitForClose(1000);
+        }
+      }
+      // Reap any Unix descendants even if the engine itself closed its pipes.
+      if (!isWin) signalUnixGroup("SIGKILL");
+      if (!await waitForClose(5000)) {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        throw new Error(`engine process tree did not close after termination (PID ${child.pid})`);
       }
     },
   };
@@ -490,7 +551,7 @@ async function main() {
     return restored;
   }
 
-  try {
+  await withCleanup(async () => {
     // Refresh runs and awaits tool inspection (home no longer blocks on startup hydration).
     // Fail before any connection if a native platform did not detect the sandbox fixtures.
     assertInstallIsolation(await request({ action: "refresh" }));
@@ -511,7 +572,7 @@ async function main() {
     assert.equal(writtenClaude.env.ANTHROPIC_AUTH_TOKEN, "sk-smoke-claude");
     const claudeJson = JSON.parse(readFileSync(join(sandbox, ".claude.json"), "utf8"));
     assert.equal(claudeJson.hasCompletedOnboarding, true, "must mark Claude onboarding complete");
-    console.log("[smoke] PASS 1/10: Claude Code connected, onboarding bypassed, balance & 3 tiers loaded");
+    console.log("[smoke] PASS 1/13: Claude Code connected, onboarding bypassed, balance & 3 tiers loaded");
 
     const stCodex = await connect("codex");
     const codexStatus = stCodex.statuses.find((s) => s.agent === "codex");
@@ -521,7 +582,7 @@ async function main() {
     assert.ok(writtenCodex.includes("[profiles.work]"), "must preserve existing Codex profiles");
     assert.ok(writtenCodex.includes(`${origin}/v1`), "must write gateway base_url");
     assert.ok(writtenCodex.includes("model_catalog_json"), "must sync Codex catalog on connect");
-    console.log("[smoke] PASS 2/10: Codex connected, catalog synced & existing [profiles.work] preserved");
+    console.log("[smoke] PASS 2/13: Codex connected, catalog synced & existing [profiles.work] preserved");
 
     // Switch Claude tier inline -> economy; Codex must remain balanced
     const stSwitched = await request({ action: "switch-tier", agent: "claude", tier: "economy" });
@@ -540,7 +601,7 @@ async function main() {
     assert.equal(synced.view.switchStatus, "done");
     assert.equal(synced.catalogs.claude.tier, "balanced");
     assert.equal(state.tierSwitches, 2, "neither recovery action may repeat the tier PUT");
-    console.log("[smoke] PASS 3/10: Tier change and lost reply recovered without repeating PUT");
+    console.log("[smoke] PASS 3/13: Tier change and lost reply recovered without repeating PUT");
 
     // Strict /v1/models check + real test-chat message probe
     const stCheck = await request({ action: "check", agent: "claude" });
@@ -557,11 +618,11 @@ async function main() {
     assert.equal(stUsage.usage?.logs?.length, 1);
     const stCatalog = await request({ action: "catalog-load", agent: "claude" });
     assert.equal(stCatalog.catalogs?.claude?.models?.length, 3);
-    console.log("[smoke] PASS 4/10: /v1/models check, real test-chat probe, usage-load & catalog-load passed");
+    console.log("[smoke] PASS 4/13: /v1/models check, real test-chat probe, usage-load & catalog-load passed");
 
     await restore();
     assert.equal(existsSync(claudeJSONPath), false, "connection-only restore must remove the onboarding file");
-    console.log("[smoke] PASS 5/10: Full restore reverted both assistants and onboarding state");
+    console.log("[smoke] PASS 5/13: Full restore reverted both assistants and onboarding state");
 
     for (const agent of agents) await connect(agent);
     const native = await call("select-model", "claude", { mode: "native" });
@@ -581,8 +642,24 @@ async function main() {
     assert.ok(catalog.models.some(model => model.slug === models.codexAlternative));
     const catalogBytes = readFileSync(codexCatalogPath);
     await engine.stop();
+    state.catalogOffline = true;
     engine = startEngine(engineBin, env);
+    const startup = await request({ action: "state" });
+    for (const agent of agents) {
+      const cached = startup.catalogs?.[agent];
+      assert.equal(startup.statuses.find(status => status.agent === agent)?.configured, true);
+      assert.equal(cached?.enabled, true, `${agent} must hydrate its authorized catalog at startup`);
+      assert.equal(cached.tier, "balanced");
+      const expected = agent === "claude"
+        ? [models.native, "claude-opus-4-5", models.cn]
+        : [models.codex, models.codexAlternative];
+      assert.deepEqual(cached.models.map(model => model.id).sort(), expected.sort());
+    }
     assertInstallIsolation(await request({ action: "refresh" }));
+    assert.deepEqual([...state.offlineCatalogKeys].sort(), ["sk-smoke-claude", "sk-smoke-codex"]);
+    state.catalogOffline = false;
+    console.log("[smoke] PASS 6/13: Startup hydrated both authorized model catalogs while the catalog API returned HTTP 503");
+
     const persistedClaude = await call("catalog-load", "claude");
     assert.equal(persistedClaude.catalogs.claude.claude_mode, "cn");
     assert.equal(persistedClaude.catalogs.claude.active_model, models.cn);
@@ -590,7 +667,7 @@ async function main() {
     assert.equal(persistedCodex.catalogs.codex.default_model, models.codex);
     assert.equal(persistedCodex.catalogs.codex.active_model, models.codexAlternative);
     assert.deepEqual(readFileSync(codexCatalogPath), catalogBytes);
-    console.log("[smoke] PASS 6/10: Claude native/CN modes and Codex model persisted across engine restart");
+    console.log("[smoke] PASS 7/13: Claude native/CN modes and Codex model persisted across engine restart");
 
     const mcpInputs = [
       { name: "smoke_stdio", type: "stdio", command: "smoke-mcp", args: ["--test"], cwd: sandbox, env: { MCP_TOKEN: "stdio-secret" } },
@@ -647,7 +724,43 @@ async function main() {
         assert.ok(!afterDelete.mcp?.[agent]?.some(item => item.id === id));
       }
     }
-    console.log("[smoke] PASS 7/10: stdio, HTTP and SSE MCP lifecycles passed for both assistants");
+    console.log("[smoke] PASS 8/13: stdio, HTTP and SSE MCP lifecycles passed for both assistants");
+
+    const largeMcp = {
+      name: "smoke_large", type: "stdio", command: "smoke-mcp", cwd: sandbox,
+      args: Array.from({ length: 64 }, (_, i) => `arg${i}:${'a"\\value'.repeat(170)}`),
+      env: Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`MCP_TEST_${i}`, "fixture-value".repeat(100)])),
+    };
+    const mcpPayload = mcp => ({ action: "mcp-save", agent: "claude", mcp });
+    const frameSize = mcp => Buffer.byteLength(requestFrame("req-000", mcpPayload(mcp))) - 1;
+    const largeSize = frameSize(largeMcp);
+    assert.ok(largeSize > 64 * 1024 && largeSize < 256 * 1024);
+    const largeId = await saveMcp("claude", largeMcp);
+    function assertLargeMcp(desktop) {
+      const saved = desktop.mcp?.claude?.find(item => item.id === largeId);
+      assert.ok(saved);
+      const { env: secrets, ...fields } = largeMcp;
+      assert.deepEqual(saved, {
+        ...fields, id: largeId, enabled: false,
+        env: Object.fromEntries(Object.keys(secrets).map(key => [key, ""])),
+      });
+    }
+    assertLargeMcp(await call("mcp-list", "claude"));
+    await call("mcp-enable", "claude", { promptId: largeId });
+    assertMcpProjection("claude", largeMcp);
+    await call("mcp-disable", "claude", { promptId: largeId });
+    console.log(`[smoke] PASS 9/13: Saved and retrieved a ${largeSize}-byte MCP configuration over the engine pipe`);
+
+    const oversizedMcp = { ...largeMcp, name: "smoke_oversized", args: Array(64).fill("\\".repeat(2048)) };
+    assert.ok(frameSize(oversizedMcp) > 256 * 1024);
+    const [, recovered] = await Promise.all([
+      assert.rejects(request(mcpPayload(oversizedMcp)), /请求过大.*256 KiB/),
+      call("mcp-list", "claude"),
+    ]);
+    assertLargeMcp(recovered);
+    assert.ok(!recovered.mcp.claude.some(item => item.name === oversizedMcp.name));
+    await call("mcp-delete", "claude", { promptId: largeId });
+    console.log("[smoke] PASS 10/13: Oversized request received its error and the immediately following request succeeded");
 
     const promptFiles = {
       claude: join(sandbox, ".claude", "CLAUDE.md"),
@@ -672,7 +785,7 @@ async function main() {
       const listed = await call("prompts-list", agent);
       assert.ok(!listed.prompts?.[agent]?.some(item => item.id === id));
     }
-    console.log("[smoke] PASS 8/10: Both prompt projections track save, enable, edit, deactivate and delete");
+    console.log("[smoke] PASS 11/13: Both prompt projections track save, enable, edit, deactivate and delete");
 
     const workDir = join(sandbox, "project");
     mkdirSync(workDir);
@@ -708,7 +821,7 @@ async function main() {
     const deleted = await skillAction("skill-delete", "claude");
     assert.equal(skillState(deleted, "claude"), undefined);
     assert.equal(existsSync(join(sandbox, ".jieshangai", "skills", "files", "smoke-skill")), false);
-    console.log("[smoke] PASS 9/10: Work directory updates, rejection and reset plus local skill lifecycle passed");
+    console.log("[smoke] PASS 12/13: Work directory updates, rejection and reset plus local skill lifecycle passed");
 
     // Leave managed projections in place so restore must actually remove them.
     for (const agent of agents) {
@@ -737,16 +850,13 @@ async function main() {
     assert.equal(readText(skillFile("claude")), skillSource, "restore must preserve the pre-existing skill");
     assert.equal(existsSync(join(sandbox, ".jieshangai", "desktop-gui-backup.json")), false);
     assert.deepEqual(blockedRequests, [], "engine must never attempt an external request or GUI install");
-    console.log("[smoke] PASS 10/10: Full restore cleared active projections and preserved original config bytes");
-  } finally {
-    await engine.stop();
-  }
+    console.log("[smoke] PASS 13/13: Full restore cleared active projections and preserved original config bytes");
+  }, () => engine.stop());
 }
 
-try {
-  await main();
-  console.log("[smoke] ALL 10 REAL-ENGINE E2E CHECKS PASSED");
-} finally {
+await withCleanup(main, () => {
   server.close();
+  server.closeAllConnections();
   rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-}
+});
+console.log("[smoke] ALL 13 REAL-ENGINE E2E CHECKS PASSED");

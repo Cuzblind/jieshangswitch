@@ -16,11 +16,27 @@ on:
         type: boolean
         default: false
   pull_request:
-    paths: ['client/**', 'install/**', 'web-app/src/lib/shared-copy.json', 'scripts/bump-client-version.mjs', 'scripts/publish-client-dist.mjs', '.github/workflows/desktop.yml']
+    paths:
+      - 'client/**'
+      - 'install/**'
+      - 'web-app/src/lib/shared-copy.json'
+      - 'scripts/bump-client-version.mjs'
+      - 'scripts/publish-client-dist.mjs'
+      - 'scripts/sync-gui-mirrors.mjs'
+      - 'scripts/release-scripts.test.mjs'
+      - '.github/workflows/desktop.yml'
   push:
     branches: [main]
     tags: ['client-v*']
-    paths: ['client/**', 'install/**', 'web-app/src/lib/shared-copy.json', 'scripts/bump-client-version.mjs', 'scripts/publish-client-dist.mjs', '.github/workflows/desktop.yml']
+    paths:
+      - 'client/**'
+      - 'install/**'
+      - 'web-app/src/lib/shared-copy.json'
+      - 'scripts/bump-client-version.mjs'
+      - 'scripts/publish-client-dist.mjs'
+      - 'scripts/sync-gui-mirrors.mjs'
+      - 'scripts/release-scripts.test.mjs'
+      - '.github/workflows/desktop.yml'
 
 permissions:
   contents: read
@@ -64,6 +80,8 @@ jobs:
           fi
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify:source
+      - run: pnpm verify:contract
+      - run: pnpm test:release
       - run: pnpm typecheck
       - run: pnpm test
 

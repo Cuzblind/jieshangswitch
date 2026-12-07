@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -13,7 +13,8 @@ import { assertAllowedURL, buildMirrorManifest, downloadAndVerify, fetchWithRedi
 const version = "0.2.0-beta.20";
 const origin = "https://jieshangai.com";
 const publishedAt = "2026-12-07T00:00:00.000Z";
-const publishScript = fileURLToPath(new URL("./publish-client-dist.mjs", import.meta.url));
+const scriptPath = name => fileURLToPath(new URL(`./${name}.mjs`, import.meta.url));
+const publishScript = scriptPath("publish-client-dist");
 const sha256 = data => createHash("sha256").update(data).digest("hex");
 
 function tempRoot(t) {
@@ -94,6 +95,52 @@ test("accepts a versioned raw installer and updater without collector metadata",
   assert.throws(() => selectArtifacts(root, version), /Incomplete release artifacts/);
 });
 
+test("reads the version of an unversioned raw macOS updater from its app Info.plist", t => {
+  const root = tempRoot(t);
+  const raw = join(root, "raw");
+  const app = "接上AI.app";
+  const payload = join("aarch64-apple-darwin", `${app}.tar.gz`);
+  const appDir = join(root, "staging");
+  const archive = join(raw, payload);
+  fixture(raw, `aarch64-apple-darwin/接上AI_${version}_aarch64.dmg`, "installer");
+  fixture(raw, `${payload}.sig`, "raw signature");
+  function pack(plist) {
+    fixture(appDir, `${app}/Contents/Info.plist`, `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>${plist}</dict></plist>`);
+    execFileSync("tar", ["-czf", archive, "-C", appDir, app]);
+  }
+  pack(`<key>CFBundleVersion</key><string>1</string>
+        <key>CFBundleShortVersionString</key>\n<string>${version}</string>`);
+  const { updaters } = selectArtifacts(raw, version, { allowPartial: true });
+  assert.equal(updaters.length, 1);
+  assert.equal(updaters[0].src, archive);
+  assert.equal(updaters[0].spec.key, "darwin-aarch64");
+
+  pack(`<key>CFBundleShortVersionString</key><string>${version}0</string>`);
+  assert.throws(() => selectArtifacts(raw, version, { allowPartial: true }),
+    /Version mismatch in .*Info\.plist: found 0\.2\.0-beta\.200, expected 0\.2\.0-beta\.20/);
+  pack("<key>CFBundleVersion</key><string>1</string>");
+  assert.throws(() => selectArtifacts(raw, version, { allowPartial: true }), /expected one CFBundleShortVersionString/);
+});
+
+test("partial publish skips an unsigned updater when another platform is signed", t => {
+  const root = tempRoot(t);
+  const input = join(root, "input");
+  const output = join(root, "output");
+  const mac = collected(input, "mac", "arm64", "darwin-aarch64");
+  const win = collected(input, "win", "x64", "windows-x86_64", { light: true });
+  rmSync(join(input, "darwin-aarch64", `${mac.payload}.sig`));
+
+  assert.throws(() => selectArtifacts(input, version), /missing updater: darwin-aarch64 \(missing signature/);
+  execFileSync(process.execPath, [publishScript, "--version", version, "--in", input, "--out", output, "--allow-partial"]);
+  const updates = join(output, "updates/stable");
+  const manifest = JSON.parse(readFileSync(join(updates, "latest.json"), "utf8"));
+  assert.deepEqual(Object.keys(manifest.platforms), ["windows-x86_64"]);
+  assert.equal(manifest.platforms["windows-x86_64"].signature, win.signature);
+  assert.ok(readdirSync(updates).every(file => !file.includes("darwin")));
+  rmSync(join(input, "windows-x86_64", `${win.payload}.sig`));
+  assert.throws(() => selectArtifacts(input, version, { allowPartial: true }), /Incomplete release artifacts/);
+});
+
 test("rejects missing or blank signatures, mismatched metadata and zero-byte payloads", t => {
   const root = tempRoot(t);
   const platform = "darwin-aarch64";
@@ -103,7 +150,7 @@ test("rejects missing or blank signatures, mismatched metadata and zero-byte pay
   const select = () => selectArtifacts(root, version, { allowPartial: true });
 
   rmSync(join(root, sig));
-  assert.throws(select, /Missing signature/);
+  assert.throws(select, /missing signature/);
   fixture(root, sig, " \n\t");
   assert.throws(select, /Empty signature/);
   fixture(root, sig, "different signature");
@@ -123,8 +170,15 @@ test("generates all four manifest entries, lightweight downloads and SHA-256 inv
   const root = tempRoot(t);
   const input = join(root, "artifacts");
   const output = join(root, "out");
-  collected(input, "mac", "arm64", "darwin-aarch64");
-  collected(input, "mac", "x64", "darwin-x86_64");
+  const macArm = collected(input, "mac", "arm64", "darwin-aarch64");
+  const macX64 = collected(input, "mac", "x64", "darwin-x86_64");
+  const signatureFixtures = new Map([
+    ["darwin-aarch64", { bytes: Buffer.from(macArm.signature), payload: macArm.payload }],
+    ["darwin-x86_64", { bytes: Buffer.from(` ${macX64.signature}\r\n`), payload: macX64.payload }],
+  ]);
+  for (const [platform, { bytes, payload }] of signatureFixtures) {
+    fixture(input, join(platform, `${payload}.sig`), bytes);
+  }
   collected(input, "win", "x64", "windows-x86_64", { light: true });
   collected(input, "win", "arm64", "windows-aarch64");
 
@@ -148,6 +202,9 @@ test("generates all four manifest entries, lightweight downloads and SHA-256 inv
   assert.deepEqual({ ...actual, pub_date: publishedAt }, expected);
   assert.equal(readFileSync(join(output, `downloads/jieshangai-${version}-win-x64.exe`), "utf8"), "updater bytes for windows-x86_64");
   assert.equal(readFileSync(join(output, `downloads/jieshangai-${version}-win-x64-offline.exe`), "utf8"), "full installer bytes");
+  for (const [platform, { bytes }] of signatureFixtures) {
+    assert.deepEqual(readFileSync(join(output, `updates/stable/jieshangai-${version}-${platform}.app.tar.gz.sig`)), bytes);
+  }
   const hashes = readFileSync(join(output, "SHA256SUMS.txt"), "utf8").trimEnd().split("\n");
   assert.equal(hashes.length, 13);
   for (const line of hashes) {
@@ -218,6 +275,56 @@ test("validates each redirect before the next request, including download redire
   }), /Too many redirects/);
 });
 
+test("--verify-live follows up to four HTTPS CDN hops and rejects unsafe destinations", t => {
+  const root = tempRoot(t);
+  const live = "https://mirror.example/gui-mirrors.json";
+  const first = "https://mirror.example/install.zip";
+  const cdn = "https://edge.cdn.example";
+  const manifest = JSON.stringify({ claude: { mac: first }, codex: {} });
+  const manifestPath = fixture(root, "gui-mirrors.json", manifest);
+  const preload = fixture(root, "fetch-fixture.mjs", `
+    import assert from "node:assert/strict";
+    const live = ${JSON.stringify(live)};
+    const first = ${JSON.stringify(first)};
+    const cdn = ${JSON.stringify(cdn)};
+    const redirectTo = location => new Response(null, { status: 302, headers: { location } });
+    globalThis.fetch = async (url, { redirect, headers }) => {
+      assert.equal(redirect, "manual");
+      if (url === live) return new Response(${JSON.stringify(manifest)});
+      assert.equal(headers.Range, "bytes=0-0");
+      if (url === first) return redirectTo(process.env.SMOKE_MIRROR_DESTINATION);
+      if (url === cdn + "/one") return redirectTo("/two");
+      if (url === cdn + "/two") return redirectTo("/three");
+      if (url === cdn + "/three") return redirectTo("/four");
+      if (url === cdn + "/four") {
+        if (process.env.SMOKE_MIRROR_LOOP === "true") return redirectTo("/five");
+        return new Response("P", { status: 206 });
+      }
+      throw new Error("Unexpected URL was requested: " + url);
+    };
+  `);
+  const verify = (destination, loop = false) => spawnSync(process.execPath,
+    ["--import", preload, scriptPath("sync-gui-mirrors"), "--verify-live", live, "--manifest", manifestPath],
+    {
+      env: { ...process.env, SMOKE_MIRROR_DESTINATION: destination, SMOKE_MIRROR_LOOP: String(loop) },
+      encoding: "utf8",
+    });
+  const allowed = verify(`${cdn}/one`);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.match(allowed.stdout, /线上清单已核对/);
+  const loop = verify(`${cdn}/one`, true);
+  assert.equal(loop.status, 1);
+  assert.match(loop.stderr, /Too many redirects/);
+  for (const destination of [
+    "http://edge.cdn.example/one", "https://user:pass@edge.cdn.example/one", "//@edge.cdn.example/one",
+    "https://edge.cdn.example:443/one", "https://127.0.0.1/package",
+  ]) {
+    const result = verify(destination);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Invalid HTTPS mirror URL|Disallowed published package URL/);
+  }
+});
+
 test("verifies mirror size and digest while streaming the exact downloaded bytes", async t => {
   const root = tempRoot(t);
   const bytes = Buffer.from("PK\x03\x04example bundle");
@@ -280,5 +387,20 @@ test("version bump prepares and verifies all five sources while preserving unrel
   assert.ok(prepareVersionBump(read, next).every(change => change.text === change.nextText));
   for (const invalid of ["1.2", "01.2.3", "1.2.3-beta..1", "1.2.3-beta.01", "../1.2.3"]) {
     assert.throws(() => normalizeVersion(invalid), /Invalid client version/);
+  }
+});
+
+test("all release CLIs execute when invoked through a symlink", t => {
+  const root = tempRoot(t);
+  for (const [script, args, expectedStatus, output] of [
+    ["publish-client-dist", ["--version", "invalid"], 1, /Invalid client version/],
+    ["sync-gui-mirrors", ["--verify-live"], 1, /Missing value for --verify-live/],
+    ["bump-client-version", ["--check"], 0, /All 5 client version files match/],
+  ]) {
+    const link = join(root, `${script}-linked.mjs`);
+    symlinkSync(scriptPath(script), link, "file");
+    const result = spawnSync(process.execPath, [link, ...args], { encoding: "utf8" });
+    assert.equal(result.status, expectedStatus, result.stderr);
+    assert.match(result.stdout + result.stderr, output);
   }
 });

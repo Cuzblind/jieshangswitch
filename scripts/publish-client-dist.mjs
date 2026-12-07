@@ -7,7 +7,7 @@
  * CI collector names from `client/desktop/scripts/collect-installer.mjs`
  * (`jieshangai-win-x64.exe`, `jieshangai-win-arm64.exe`, `jieshangai-mac-arm64.app.tar.gz`,
  * `jieshangai-mac-x64.app.tar.gz`, plus matching `.sig` files).
- * Unversioned names require a sibling latest.fragment.json from the same build.
+ * Unversioned names use a sibling latest.fragment.json or the raw macOS app's Info.plist.
  *
  * Fail-closed by default: refuses to overwrite `latest.json` if any required platform
  * (darwin-aarch64, darwin-x86_64, windows-x86_64, windows-aarch64) is missing unless
@@ -22,10 +22,11 @@
  *     [--notes "本次更新说明"] \
  *     [--allow-partial]
  */
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { normalizeVersion } from "./bump-client-version.mjs";
 
 const SPECS = [
@@ -84,10 +85,10 @@ function copyFile(src, dst) {
   fs.renameSync(tmp, dst);
 }
 
-function atomicWriteUTF8(dst, content) {
+function atomicWrite(dst, content) {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   const tmp = `${dst}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, content, "utf8");
+  fs.writeFileSync(tmp, content);
   fs.renameSync(tmp, dst);
 }
 
@@ -103,6 +104,21 @@ function requirePayload(file) {
   if (!stat.isFile() || stat.size === 0) throw new Error(`Empty or invalid payload: ${file}`);
 }
 
+function macBundleVersion(file) {
+  try {
+    const tar = args => execFileSync("tar", args, { encoding: "utf8", stdio: "pipe", timeout: 30_000 });
+    const entries = tar(["-tzf", file]).split(/\r?\n/);
+    const plists = entries.filter(entry => /^(?:\.\/)?[^/]+\.app\/Contents\/Info\.plist$/.test(entry));
+    if (plists.length !== 1) throw new Error("expected one top-level app Info.plist");
+    const plist = tar(["-xOzf", file, "--", plists[0]]).replace(/<!--[\s\S]*?-->/g, "");
+    const versions = [...plist.matchAll(/<key>\s*CFBundleShortVersionString\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/g)];
+    if (versions.length !== 1) throw new Error("expected one CFBundleShortVersionString");
+    return versions[0][1];
+  } catch (error) {
+    throw new Error(`Cannot read macOS bundle version in ${file}: ${error.message}`, { cause: error });
+  }
+}
+
 function validateVersion(file, spec, version, signature) {
   const name = path.basename(file);
   const stem = name.replace(/(?:\.app\.tar\.gz|\.nsis\.zip|\.msi\.zip|\.dmg|\.exe)$/i, "");
@@ -116,7 +132,14 @@ function validateVersion(file, spec, version, signature) {
 
   const fragmentPath = path.join(path.dirname(file), "latest.fragment.json");
   if (!fs.existsSync(fragmentPath)) {
-    if (!namedVersion) throw new Error(`Missing version in filename or metadata: ${file}`);
+    if (namedVersion) return;
+    if (spec.os !== "mac" || !name.toLowerCase().endsWith(".app.tar.gz")) {
+      throw new Error(`Missing version in filename or metadata: ${file}`);
+    }
+    const bundleVersion = macBundleVersion(file);
+    if (bundleVersion !== version) {
+      throw new Error(`Version mismatch in ${file} Info.plist: found ${bundleVersion}, expected ${version}`);
+    }
     return;
   }
 
@@ -186,20 +209,20 @@ export function selectArtifacts(inDir, version, { allowPartial = false } = {}) {
       missing.push(`missing updater: ${spec.key} (missing payload)`);
       continue;
     }
-    requirePayload(bundle.src);
     const sigSrc = `${bundle.src}.sig`;
-    if (!fs.existsSync(sigSrc) && bundle === installer) {
+    const sigStat = fs.statSync(sigSrc, { throwIfNoEntry: false });
+    if (!sigStat) {
       missing.push(`missing updater: ${spec.key} (missing signature ${sigSrc})`);
       continue;
     }
-    if (!fs.existsSync(sigSrc) || !fs.statSync(sigSrc).isFile()) {
-      throw new Error(`Missing signature: ${sigSrc}`);
-    }
-    const signature = fs.readFileSync(sigSrc, "utf8").trim();
+    if (!sigStat.isFile()) throw new Error(`Invalid signature file: ${sigSrc}`);
+    requirePayload(bundle.src);
+    const signatureBytes = fs.readFileSync(sigSrc);
+    const signature = signatureBytes.toString("utf8").trim();
     if (!signature) throw new Error(`Empty signature: ${sigSrc}`);
     validateVersion(bundle.src, spec, version, signature);
     const extension = extensions.find(ext => bundle.name.endsWith(ext));
-    updaters.push({ spec, src: bundle.src, signature, fileName: `jieshangai-${version}-${spec.key}${extension}` });
+    updaters.push({ spec, src: bundle.src, signature, signatureBytes, fileName: `jieshangai-${version}-${spec.key}${extension}` });
   }
 
   if (updaters.length === 0 || (!allowPartial && missing.length > 0)) {
@@ -247,26 +270,35 @@ async function main() {
     console.log(`[ok] installer ${spec.env} -> ${fileName}`);
   }
 
-  for (const { spec, src, signature, fileName } of updaters) {
+  for (const { spec, src, signatureBytes, fileName } of updaters) {
     const relative = `updates/stable/${fileName}`;
     copyFile(src, path.join(outDir, relative));
-    atomicWriteUTF8(path.join(outDir, `${relative}.sig`), `${signature}\n`);
+    atomicWrite(path.join(outDir, `${relative}.sig`), signatureBytes);
     publishedFiles.push(relative, `${relative}.sig`);
     console.log(`[ok] updater ${spec.key} -> ${fileName}`);
   }
-  atomicWriteUTF8(path.join(outDir, "SHA256SUMS.txt"), await buildChecksums(outDir, publishedFiles));
+  atomicWrite(path.join(outDir, "SHA256SUMS.txt"), await buildChecksums(outDir, publishedFiles));
 
   const manifest = buildManifest({
     version, notes, origin, updaters, offlineInstallers, publishedAt: new Date().toISOString(),
   });
   const manifestPath = path.join(outDir, "updates", "stable", "latest.json");
-  atomicWriteUTF8(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  atomicWrite(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   console.log(`[done] Atomically wrote ${manifestPath} (${updaters.length} platform(s))`);
 
   for (const line of envLines) console.log(line);
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+function isMain() {
+  try {
+    return import.meta.main ?? (process.argv[1] &&
+      fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url)));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   main().catch(error => {
     console.error(`Error: ${error.message}`);
     process.exitCode = 1;

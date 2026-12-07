@@ -30,7 +30,7 @@ import os from "node:os";
 import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const ALLOWED_UPSTREAM_HOSTS = new Set([
   "formulae.brew.sh",
@@ -45,6 +45,8 @@ const USER_AGENT = "JieshangAI-MirrorSync/1.0";
 const MAX_PACKAGE_BYTES = 2 * 1024 ** 3;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
+// Go's CheckRedirect rejects len(via) >= 5, counting the initial request.
+const MIRROR_MAX_REDIRECTS = 4;
 
 const MSIX_RULES = {
   claude: {
@@ -60,25 +62,37 @@ const MSIX_RULES = {
   },
 };
 
-function assertHttpsURL(raw) {
-  const url = URL.parse(raw);
-  if (!url || url.protocol !== "https:" || url.username || url.password || url.port || url.hash) {
+function assertHttpsURL(raw, base) {
+  const url = URL.parse(raw, base);
+  // URL normalizes away an empty userinfo and an explicit default port.
+  const authority = /^(?:https:)?\/\/([^/?#]*)/i.exec(raw)?.[1] ?? "";
+  if (!url || url.protocol !== "https:" || url.username || url.password || url.port || url.hash ||
+      authority.includes("@") || /:\d+$/.test(authority)) {
     throw new Error(`Invalid HTTPS mirror URL: ${raw}`);
   }
   return url;
 }
 
-export function assertAllowedURL(raw) {
-  const url = assertHttpsURL(raw);
+export function assertAllowedURL(raw, base) {
+  const url = assertHttpsURL(raw, base);
   if (!ALLOWED_UPSTREAM_HOSTS.has(url.hostname)) {
     throw new Error(`Disallowed upstream URL: ${raw}`);
   }
   return url;
 }
 
-export async function fetchWithRedirects(raw, { headers, allowURL = assertAllowedURL, fetchImpl = fetch } = {}) {
+function assertPublishedPackageURL(raw, base) {
+  const url = assertHttpsURL(raw, base);
+  const { hostname } = url;
+  if (hostname === "localhost" || hostname.startsWith("127.") || hostname === "[::1]") {
+    throw new Error(`Disallowed published package URL: ${raw}`);
+  }
+  return url;
+}
+
+export async function fetchWithRedirects(raw, { headers, allowURL = assertAllowedURL, fetchImpl = fetch, maxRedirects = 5 } = {}) {
   let url = allowURL(raw);
-  for (let hop = 0; hop <= 5; hop++) {
+  for (let hop = 0; ; hop++) {
     const response = await fetchImpl(url.href, {
       redirect: "manual",
       headers: { "User-Agent": USER_AGENT, "Accept-Encoding": "identity", ...headers },
@@ -87,9 +101,9 @@ export async function fetchWithRedirects(raw, { headers, allowURL = assertAllowe
     const location = response.headers.get("location");
     await response.body?.cancel();
     if (!location) throw new Error(`Missing redirect Location from ${url.href}`);
-    if (hop === 5) throw new Error(`Too many redirects from ${raw}`);
+    if (hop === maxRedirects) throw new Error(`Too many redirects from ${raw}`);
     // Validate the resolved destination before issuing any request to it.
-    url = allowURL(new URL(location, url).href);
+    url = allowURL(location, url);
   }
 }
 
@@ -378,15 +392,12 @@ async function verifyLiveManifest(liveUrl, localPath, skipUrlProbe) {
     throw new Error("Live gui-mirrors.json contains no mirror URLs");
   }
   for (const url of urls) {
-    const allowedOrigin = assertHttpsURL(url).origin;
+    assertPublishedPackageURL(url);
     if (!skipUrlProbe) {
       const { response } = await fetchWithRedirects(url, {
         headers: { Range: "bytes=0-0" },
-        allowURL(raw) {
-          const destination = assertHttpsURL(raw);
-          if (destination.origin !== allowedOrigin) throw new Error(`Disallowed published package redirect: ${raw}`);
-          return destination;
-        },
+        allowURL: assertPublishedPackageURL,
+        maxRedirects: MIRROR_MAX_REDIRECTS,
       });
       await response.body?.cancel();
       if (!response.ok) throw new Error(`Published package unreachable (${response.status}): ${url}`);
@@ -504,7 +515,16 @@ async function main(argv, env) {
   }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+function isMain() {
+  try {
+    return import.meta.main ?? (process.argv[1] &&
+      fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url)));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   main(process.argv.slice(2), process.env).catch(error => {
     console.error(error);
     process.exitCode = 1;
