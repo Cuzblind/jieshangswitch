@@ -208,6 +208,25 @@ describe("ModelsPage comparison", () => {
     expect(estimateModelCost(bravo, -1, 0)).toBeNull();
     expect(estimateModelCost(bravo, 0, Infinity)).toBeNull();
   });
+
+  it("shows an em dash for blank or invalid token fields and estimates explicit zeros", async () => {
+    const user = userEvent.setup();
+    render(<ModelsPage {...baseProps} agent="claude" catalog={catalog} />);
+    await user.click(compareButton(bravo));
+    const estimate = () => comparisonValues("预计费用（CNY）");
+    const input = comparison().getByRole("spinbutton", { name: "输入（K token）" });
+    const output = comparison().getByRole("spinbutton", { name: "输出（K token）" });
+    await user.clear(input);
+    expect(estimate()).toEqual(["—"]);
+    await user.type(input, "-1");
+    expect(estimate()).toEqual(["—"]);
+    await user.clear(input);
+    await user.type(input, "0");
+    await user.clear(output);
+    expect(estimate()).toEqual(["—"]);
+    await user.type(output, "0");
+    expect(estimate()).toEqual(["¥0.00"]);
+  });
 });
 
 describe("ModelsPage clipboard actions", () => {

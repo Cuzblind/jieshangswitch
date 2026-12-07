@@ -719,16 +719,18 @@ function ModelComparison({
 }) {
   const headingId = useId();
   const [volumes, setVolumes] = useState({ input: TOKEN_PRESETS[0].input, output: TOKEN_PRESETS[0].output });
+  const [inputTokens, outputTokens] = [volumes.input, volumes.output].map((value) => value.trim() ? Number(value) * 1000 : NaN);
+  const validVolumes = [inputTokens, outputTokens].every((value) => Number.isFinite(value) && value >= 0);
   const columns = models.map((model) => ({
     model,
     rates: getModelTokenRates(model),
-    cost: estimateModelCost(model, Number(volumes.input) * 1000, Number(volumes.output) * 1000),
+    estimate: validVolumes ? formatEstimatedCost(estimateModelCost(model, inputTokens, outputTokens)) : "—",
   }));
   const rows = [
     { label: "上下文窗口", values: columns.map(({ model }) => formatContextWindow(model.context_window) || "未提供") },
     { label: "输入单价 / 百万 token", values: columns.map(({ rates }) => formatTokenRate(rates.input)) },
     { label: "输出单价 / 百万 token", values: columns.map(({ rates }) => formatTokenRate(rates.output)) },
-    { label: "预计费用（CNY）", values: columns.map(({ cost }) => formatEstimatedCost(cost)), isEstimate: true },
+    { label: "预计费用（CNY）", values: columns.map(({ estimate }) => estimate), isEstimate: true },
   ];
 
   return (

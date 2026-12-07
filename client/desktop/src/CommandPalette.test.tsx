@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { CommandPalette } from "./components/CommandPalette";
 import { buildCommands } from "./lib/command-palette";
 import type { DesktopState } from "./lib/desktop";
 
@@ -74,6 +75,37 @@ describe("global command palette", () => {
     await palette();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(settings).toHaveFocus());
+  });
+
+  it.each(["input", "textarea", "contenteditable"])("preserves macOS Ctrl+K in a %s", async (kind) => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      render(<>
+        {kind === "input" && <input aria-label="编辑区" />}
+        {kind === "textarea" && <textarea aria-label="编辑区" />}
+        {kind === "contenteditable" && <div contentEditable="plaintext-only" suppressContentEditableWarning><span aria-label="编辑区">正文</span></div>}
+        <CommandPalette commands={[]} blocked={false} onExecute={vi.fn()} />
+      </>);
+      const editor = screen.getByLabelText("编辑区");
+      expect(fireEvent.keyDown(editor, { key: "k", ctrlKey: true })).toBe(true);
+      expect(fireEvent.keyDown(editor, { key: "k", ctrlKey: true, metaKey: true })).toBe(true);
+      expect(screen.queryByRole("dialog", { name: "命令面板" })).not.toBeInTheDocument();
+      expect(fireEvent.keyDown(editor, { key: "k", metaKey: true })).toBe(false);
+      await palette();
+      expect(fireEvent.keyDown(search(), { key: "k", ctrlKey: true })).toBe(true);
+      expect(screen.getByRole("dialog", { name: "命令面板" })).toBeVisible();
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("opens with Ctrl+K inside a Windows text field", async () => {
+    render(<>
+      <input aria-label="编辑区" />
+      <CommandPalette commands={[]} blocked={false} os="Windows" onExecute={vi.fn()} />
+    </>);
+    expect(fireEvent.keyDown(screen.getByLabelText("编辑区"), { key: "k", ctrlKey: true })).toBe(false);
+    await palette();
   });
 
   it("filters Chinese and English commands and performs zero IPC or preference mutations on dismiss", async () => {

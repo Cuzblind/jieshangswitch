@@ -127,6 +127,19 @@ describe("usage analytics", () => {
     });
   });
 
+  it("tracks legacy zero durations and recognizes a rounded-zero sample with positive period cost", () => {
+    const rows = [
+      log(1, { costCny: "0.00", useTimeMs: 0 }), log(2, { costCny: "0.00", useTimeMs: 0 }),
+      log(3, { costCny: "0.00", useTimeMs: -1 }), log(4, { costCny: "0.00", useTimeMs: 150 }),
+    ];
+    expect(analyzeUsage(snapshot(rows, { costCny: "0.01" }))).toMatchObject({
+      legacyLatencyRows: 2, latency: { sampleCount: 1, p50: 150 }, sampleCostCny: "0.00", sampleCostRoundsToZero: true,
+    });
+    expect(analyzeUsage(snapshot(rows, { costCny: "0.00" })).sampleCostRoundsToZero).toBe(false);
+    expect(analyzeUsage(snapshot([])).sampleCostRoundsToZero).toBe(false);
+    expect(analyzeUsage(snapshot([log(5, { costCny: "unknown" })])).sampleCostRoundsToZero).toBe(false);
+  });
+
   it("combines search and filters and breaks sort ties by newest time and ID", () => {
     const sameTime = 1796135405;
     const rows = [
@@ -187,6 +200,19 @@ describe("usage serialization", () => {
 });
 
 describe("UsagePage", () => {
+  it("explains excluded zero durations and why a rounded-zero sample can have a positive period total", () => {
+    showUsage({ usage: snapshot([
+      log(1, { costCny: "0.00", useTimeMs: 0 }), log(2, { costCny: "0.00", useTimeMs: 150 }),
+    ], { requests: 100, costCny: "0.01" }) });
+
+    expect(insights().getByText("基于最近 2 条 / 周期共 100 条")).toBeVisible();
+    expect(insights().getByText("P50 150ms")).toBeVisible();
+    expect(insights().getByText("1 条旧记录耗时为 0 ms，已从耗时统计中排除。")).toBeVisible();
+    expect(insights().getByText("样本合计 ¥0.00")).toBeVisible();
+    expect(insights().getByText("单条按分四舍五入，低于半分的消费仍计入周期总额。周期总额还包含样本之外的请求。")).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "用量统计" })).getByText("¥0.01")).toBeVisible();
+  });
+
   it("shows period totals and clearly scopes the insights and logs to the recent 30 rows", () => {
     const logs = Array.from({ length: 30 }, (_, index) => log(index + 1, {
       billing: index < 2 ? billing({ cache_tokens: 50 }) : undefined,

@@ -145,6 +145,34 @@ describe("PromptsPanel", () => {
     expect(run).not.toHaveBeenCalled();
   });
 
+  it("skips the saved-prompt diff when the active content exceeds 64 KiB in UTF-8", async () => {
+    const user = userEvent.setup();
+    render(<PromptsPanel agent="claude" prompts={[
+      { ...prompts[0], content: "文".repeat(21_846) }, prompts[1],
+    ]} busy={false} run={vi.fn()} />);
+    const candidate = within(screen.getByText("代码审查").closest("li")!);
+    await user.click(candidate.getByRole("button", { name: "对比当前生效" }));
+    const comparison = candidate.getByRole("region", { name: "提示词逐行差异" });
+    expect(comparison).toHaveTextContent("内容超出实时对比上限（64 KiB / 1000 行），精简后可查看逐行差异");
+    expect(comparison.querySelector("pre")).toBeNull();
+  });
+
+  it("compares a 1000-line draft and skips a 1001-line draft", async () => {
+    const user = userEvent.setup();
+    render(<PromptsPanel agent="claude" prompts={prompts} busy={false} run={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "新建提示词" }));
+    const views = within(screen.getByRole("group", { name: "提示词编辑视图" }));
+    const limit = /内容超出实时对比上限/;
+    fireEvent.change(screen.getByLabelText("提示词内容"), { target: { value: "line\n".repeat(1000) } });
+    await user.click(views.getByRole("button", { name: "对比当前生效" }));
+    expect(screen.queryByText(limit)).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "提示词逐行差异" }).querySelector("pre")).not.toBeNull();
+    await user.click(views.getByRole("button", { name: "编辑内容" }));
+    fireEvent.change(screen.getByLabelText("提示词内容"), { target: { value: "line\n".repeat(1000) + "line" } });
+    await user.click(views.getByRole("button", { name: "对比当前生效" }));
+    expect(screen.getByText(limit)).toBeVisible();
+  });
+
   it("duplicates the active prompt into a fresh draft without changing the original", async () => {
     const user = userEvent.setup();
     const run = vi.fn().mockResolvedValue(true);
@@ -260,6 +288,32 @@ describe("PromptsPanel", () => {
     unmount();
     await act(async () => complete(true));
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a new assistant's import running when a cancelled batch finishes", async () => {
+    const user = userEvent.setup();
+    let finishOld!: (saved: boolean) => void;
+    let finishNew!: (saved: boolean) => void;
+    const oldRun = vi.fn().mockImplementation(() => new Promise<boolean>((resolve) => { finishOld = resolve; }));
+    const newRun = vi.fn().mockImplementation(() => new Promise<boolean>((resolve) => { finishNew = resolve; }));
+    const { rerender } = render(<PromptsPanel agent="claude" prompts={[]} busy={false} run={oldRun} />);
+    await user.click(screen.getByRole("button", { name: "导入 JSON" }));
+    const json = screen.getByLabelText("提示词库 JSON");
+    fireEvent.change(json, { target: { value: JSON.stringify({ schemaVersion: 1, prompts }) } });
+    const start = screen.getByRole("button", { name: "开始导入" });
+    await user.click(start);
+    expect(oldRun).toHaveBeenCalledTimes(1);
+
+    rerender(<PromptsPanel agent="codex" prompts={[]} busy={false} run={newRun} />);
+    fireEvent.change(json, { target: { value: JSON.stringify({ schemaVersion: 1, prompts: [prompts[1]] }) } });
+    await user.click(start);
+    expect(newRun).toHaveBeenCalledTimes(1);
+    await act(async () => finishOld(false));
+    expect(oldRun).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("正在逐条保存…")).toBeVisible();
+    expect(screen.queryByText(/保存失败/)).not.toBeInTheDocument();
+    await act(async () => finishNew(true));
+    expect(screen.getByText("已导入 1 条 · 无效 0 条 · 保存失败 0 条")).toBeVisible();
   });
 });
 

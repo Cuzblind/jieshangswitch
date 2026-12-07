@@ -427,6 +427,32 @@ describe("desktop assistant flow", () => {
     expect(api.switchTier).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["check-tier", "重新检查"],
+    ["sync-catalog", "重试同步"],
+  ] as const)("shows %s recovery on Home after a palette tier switch from Settings", async (operation, label) => {
+    const user = userEvent.setup();
+    const initial = fixture();
+    initial.statuses[0].tier = "balanced";
+    initial.statuses[0].tiers = [{ name: "balanced", label: "均衡" }, { name: "economy", label: "省钱" }];
+    api.state.mockResolvedValue(initial);
+    api.switchTier.mockResolvedValue({ ...initial, view: { screen: "home", switchStatus: operation, notice: "切换仍需确认。" } });
+    api.action.mockResolvedValue({ ...initial, view: { screen: "home", switchStatus: "done", notice: "已恢复切换。" } });
+
+    render(<App />);
+    await screen.findByText("余额 ¥12.30");
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "快捷命令" }));
+    await user.type(screen.getByRole("combobox", { name: "搜索命令" }), "claude economy");
+    await user.click(screen.getByRole("option", { name: "切换线路 · Claude Code · 省钱" }));
+
+    expect(screen.getByRole("button", { name: "首页" })).toHaveAttribute("aria-current", "page");
+    expect(api.switchTier).toHaveBeenCalledWith("claude", "economy");
+    await user.click(await screen.findByRole("button", { name: label }));
+    expect(api.action).toHaveBeenCalledWith(operation, "claude");
+    expect(api.switchTier).toHaveBeenCalledTimes(1);
+  });
+
   it("runs a real test-chat probe from the connected assistant card", async () => {
     api.action.mockResolvedValue({
       ...fixture(),
@@ -724,6 +750,40 @@ describe("desktop assistant flow", () => {
       writeText.mockRestore();
       download.mockRestore();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["clipboard", "manual fallback"])("offers only the structured redacted palette diagnostics through %s", async (destination) => {
+    const user = userEvent.setup();
+    api.state.mockResolvedValue({
+      ...fixture(),
+      accountLabel: "private-account@example.invalid",
+      workDir: "/Users/private-directory/project",
+      report: "上次检查：能用了\nAuthorization: Bearer private-report-secret",
+    });
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    if (destination === "manual fallback") writeText.mockRejectedValue(new Error("clipboard unavailable"));
+    try {
+      render(<App />);
+      await screen.findByText("余额 ¥12.30");
+      await user.click(screen.getByRole("button", { name: "快捷命令" }));
+      await user.type(screen.getByRole("combobox", { name: "搜索命令" }), "copy diagnostic");
+      await user.click(screen.getByRole("option", { name: "复制诊断信息" }));
+
+      expect(writeText).toHaveBeenCalledTimes(1);
+      const json = writeText.mock.calls[0][0];
+      expect(JSON.parse(json)).toMatchObject({ schemaVersion: 1, workDir: "custom", report: { lastCheck: "能用了" } });
+      expect(json).not.toMatch(/private-account|private-directory|private-report-secret/);
+      expect(api.action).not.toHaveBeenCalled();
+      if (destination === "manual fallback") {
+        const fallback = within(await screen.findByRole("dialog", { name: "脱敏诊断信息" })).getByRole("textbox", { name: "脱敏诊断 JSON" });
+        expect(fallback).toHaveAttribute("readonly");
+        expect(fallback).toHaveValue(json);
+      } else {
+        expect(await screen.findByText("已复制脱敏诊断信息")).toBeVisible();
+      }
+    } finally {
+      writeText.mockRestore();
     }
   });
 

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Check, Copy, Download, FileArchive, Flame, Lock, RefreshCw, Search, Sparkles, Terminal } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -138,10 +138,24 @@ export function SkillsPanel({
   const [detailSlug, setDetailSlug] = useState("");
   const [selectedDirs, setSelectedDirs] = useState(() => new Set<string>());
   const [batch, setBatch] = useState<SkillBatch | null>(null);
+  const mountedRef = useRef(false);
+  const agentRef = useRef(agent);
   const batchController = useRef<AbortController | null>(null);
   const statusName = useId();
 
-  useEffect(() => () => batchController.current?.abort(), [agent]);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    if (agentRef.current !== agent) {
+      agentRef.current = agent;
+      setSelectedDirs(new Set());
+      setBatch(null);
+    }
+    return () => {
+      mountedRef.current = false;
+      batchController.current?.abort();
+      batchController.current = null;
+    };
+  }, [agent]);
 
   const installedDirs = useMemo(() => new Set(skills.map((s) => s.dir)), [skills]);
   const query = searchQuery.trim().toLowerCase();
@@ -192,16 +206,18 @@ export function SkillsPanel({
   }
 
   async function runBatch(action: BatchAction) {
-    if (locked || batchController.current) return;
+    if (locked || batchController.current || !mountedRef.current || agentRef.current !== agent) return;
     const queued = selectedSkills.filter((skill) => skill.enabled === (action === "skill-disable"));
     if (queued.length === 0) return;
     const controller = new AbortController();
     batchController.current = controller;
+    const isCurrent = () => mountedRef.current && agentRef.current === agent && batchController.current === controller;
     setConfirmDeleteDir("");
     const total = queued.length;
     const results: BatchResult[] = [];
     try {
       for (const { dir, name } of queued) {
+        if (!isCurrent()) return;
         if (controller.signal.aborted) break;
         setBatch({ action, phase: "running", total, current: name, results: [...results] });
         let succeeded = false;
@@ -211,6 +227,7 @@ export function SkillsPanel({
         } catch (reason) {
           if (reason instanceof Error) error = reason.message;
         }
+        if (!isCurrent()) return;
         results.push({ dir, name, status: succeeded ? "success" : "failed", error });
         if (succeeded) {
           setSelectedDirs((previous) => {
@@ -225,10 +242,11 @@ export function SkillsPanel({
           await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         }
       }
+      if (!isCurrent()) return;
       const skipped = queued.slice(results.length).map(({ dir, name }): BatchResult => ({ dir, name, status: "skipped" }));
       setBatch({ action, phase: skipped.length ? "stopped" : "complete", total, results: [...results, ...skipped] });
     } finally {
-      batchController.current = null;
+      if (isCurrent()) batchController.current = null;
     }
   }
 

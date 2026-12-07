@@ -27,6 +27,7 @@ import { Badge } from "@/components/ui/badge";
 import { Banner, BannerAction, BannerActions, BannerDescription, BannerTitle } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownContent,
   DropdownLabel,
@@ -35,6 +36,7 @@ import {
   DropdownTrigger,
 } from "@/components/ui/dropdown";
 import { MenuItem } from "@/components/ui/menu-item";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { FluidHoverHighlight } from "@/components/fluid-hover-highlight";
 import { AssistantCard } from "@/components/AssistantCard";
@@ -57,7 +59,7 @@ import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
 import { buildCommands, type CommandIntent, type Page } from "@/lib/command-palette";
-import { workDirKind } from "@/lib/diagnostics";
+import { buildDiagnosticJsonBundle, workDirKind } from "@/lib/diagnostics";
 import { useTranslation } from "react-i18next";
 import {
   desktopAction,
@@ -199,6 +201,7 @@ function DesktopShell() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
+  const [diagnosticFallback, setDiagnosticFallback] = useState("");
   const [dismissedView, setDismissedView] = useState("");
   const [launchFeedback, setLaunchFeedback] = useState<{
     action: "launch" | "launch-gui"; agent: Agent; error?: string;
@@ -603,6 +606,16 @@ function DesktopShell() {
       setError("没能复制，请手动选中并复制。");
     }
   }
+  async function copyPaletteDiagnostics() {
+    const json = JSON.stringify(buildDiagnosticJsonBundle(stateRef.current), null, 2);
+    try {
+      await navigator.clipboard.writeText(json);
+      setCopied("脱敏诊断信息");
+    } catch {
+      setDiagnosticFallback(json);
+    }
+  }
+
   async function selectWorkDir(dir: string) {
     if (busy || unavailable) return;
     setPending(true);
@@ -625,12 +638,15 @@ function DesktopShell() {
     switch (intent.kind) {
       case "page": return go(intent.page);
       case "action": return void act(intent.action, intent.agent);
-      case "tier": return void switches.run(intent.agent, { kind: "tier", tier: intent.tier });
+      case "tier": {
+        if (page !== "home") go("home");
+        return void switches.run(intent.agent, { kind: "tier", tier: intent.tier });
+      }
       case "directory": return void selectWorkDir(intent.path);
       case "theme": return setMode(intent.mode);
       case "balance": return void refreshBalance();
       case "update": return void checkClientUpdate();
-      case "copy-report": return void copy("copy-report", "诊断信息");
+      case "copy-report": return void copyPaletteDiagnostics();
     }
   }
 
@@ -652,6 +668,8 @@ function DesktopShell() {
   // Success notices fade on their own; only errors and confirmations ask for a click.
   const noticeKey = `${viewKey}#${noticeSeq}`;
   const notice = !view?.switchStatus && view?.notice && goneNotice !== noticeKey ? view.notice : "";
+  const diagnosticCopied = copied === "脱敏诊断信息";
+  const toastMessage = launchFeedback?.error || (launchFeedback && "正在打开助手…") || (diagnosticCopied ? "已复制脱敏诊断信息" : notice);
   useEffect(() => {
     if (!view?.notice) return;
     const key = noticeKey;
@@ -878,7 +896,7 @@ function DesktopShell() {
           )}
           <CommandPalette
             commands={buildCommands({ state, busy, switching, unavailable, installing, balanceLoading, clientChecking })}
-            blocked={modal || !!clientUpdate}
+            blocked={modal || !!clientUpdate || !!diagnosticFallback}
             os={state?.os}
             onExecute={executeCommand}
           />
@@ -1352,18 +1370,21 @@ function DesktopShell() {
         </div>
       </main>
 
-      {(launchFeedback || notice) && (
+      {toastMessage && (
         <div className="desktop-toast fixed right-5 bottom-5 z-40 w-[min(26rem,calc(100vw-2.5rem))]">
           <Banner
-            status={launchFeedback?.error ? "error" : launchFeedback ? "info" : view?.noticeTone ?? "success"}
+            status={launchFeedback?.error ? "error" : launchFeedback ? "info" : diagnosticCopied ? "success" : view?.noticeTone ?? "success"}
             icon={launchFeedback && !launchFeedback.error ? Loader2 : undefined}
             contrast="high"
             size="compact"
             dismissible={!launchFeedback || !!launchFeedback.error}
             dismissLabel="关闭提示"
-            onDismiss={() => { setLaunchFeedback(undefined); setGoneNotice(noticeKey); }}
+            onDismiss={() => {
+              if (!launchFeedback && diagnosticCopied) setCopied("");
+              else { setLaunchFeedback(undefined); setGoneNotice(noticeKey); }
+            }}
           >
-            <BannerTitle>{launchFeedback?.error || (launchFeedback ? "正在打开助手…" : notice)}</BannerTitle>
+            <BannerTitle>{toastMessage}</BannerTitle>
             {launchFeedback?.error && (
               <BannerActions>
                 <BannerAction onClick={() => void act(launchFeedback.action, launchFeedback.agent)} disabled={busy || unavailable}>重试</BannerAction>
@@ -1372,6 +1393,13 @@ function DesktopShell() {
           </Banner>
         </div>
       )}
+      <Dialog open={!!diagnosticFallback} onOpenChange={(open) => { if (!open) setDiagnosticFallback(""); }}>
+        <DialogContent size="lg">
+          <DialogTitle>脱敏诊断信息</DialogTitle>
+          <DialogDescription>无法访问剪贴板，请选中下方内容并手动复制。</DialogDescription>
+          <Textarea aria-label="脱敏诊断 JSON" readOnly rows={12} value={diagnosticFallback} />
+        </DialogContent>
+      </Dialog>
       <OperationDialog
         open={modal}
         view={view}

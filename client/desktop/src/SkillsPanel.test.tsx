@@ -328,4 +328,25 @@ describe("SkillsPanel", () => {
     await act(async () => complete(true));
     expect(run).toHaveBeenCalledTimes(1);
   });
+
+  it("does not resume an old batch or publish its results after switching away and back", async () => {
+    const user = userEvent.setup();
+    const oldSkills: Skill[] = [...skills, { dir: "charts", name: "绘图", enabled: true, managed: true }];
+    let complete!: (success: boolean) => void;
+    const run = vi.fn().mockImplementationOnce(() => new Promise<boolean>((resolve) => { complete = resolve; }));
+    const props = { skills: oldSkills, busy: false, run };
+    const { rerender } = render(<SkillsPanel agent="claude" {...props} />);
+    await user.click(screen.getByRole("checkbox", { name: "选择 论文写作" }));
+    await user.click(screen.getByRole("checkbox", { name: "选择 绘图" }));
+    await user.click(screen.getByRole("button", { name: "批量停用" }));
+    expect(run.mock.calls).toEqual([["skill-disable", "paper"]]);
+
+    rerender(<SkillsPanel agent="codex" {...props} />);
+    rerender(<SkillsPanel agent="claude" {...props} />);
+    await user.click(screen.getByRole("checkbox", { name: "选择 论文写作" }));
+    await act(async () => complete(true));
+    expect(run.mock.calls).toEqual([["skill-disable", "paper"]]);
+    expect(screen.getByRole("checkbox", { name: "选择 论文写作" })).toBeChecked();
+    expect(screen.queryByRole("region", { name: "Skill 批量操作结果" })).not.toBeInTheDocument();
+  });
 });

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, Code2, Copy, Globe, Plus, Sparkles, SquareTerminal } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Banner, BannerDescription, BannerTitle } from "@/components/ui/banner";
@@ -18,6 +18,7 @@ import {
   parseMcpValues,
   redactMcpArgs,
   redactMcpUrl,
+  validateMcpSaveSize,
   type McpExportTarget,
 } from "@/lib/mcp-import";
 import { MCP_PRESETS } from "@/lib/mcp-presets";
@@ -161,6 +162,7 @@ const exportFormats: Array<{ target: McpExportTarget; label: string }> = [
 ];
 
 function McpImportPanel({
+  agent,
   servers,
   busy,
   importing,
@@ -169,6 +171,7 @@ function McpImportPanel({
   onPrefill,
   onSave,
 }: {
+  agent: Agent;
   servers: McpServer[];
   busy: boolean;
   importing: boolean;
@@ -181,7 +184,24 @@ function McpImportPanel({
   const [reviewing, setReviewing] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [results, setResults] = useState<Record<number, "saved" | "failed">>({});
-  const inFlight = useRef(false);
+  const mountedRef = useRef(false);
+  const agentRef = useRef(agent);
+  const importRun = useRef<symbol | null>(null);
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    if (agentRef.current !== agent) {
+      agentRef.current = agent;
+      setReviewing(false);
+      setSelected(new Set());
+      setResults({});
+      setImporting(false);
+    }
+    return () => {
+      mountedRef.current = false;
+      importRun.current = null;
+    };
+  }, [agent, setImporting]);
   const parsed = useMemo(() => parseMcpImportJson(raw), [raw]);
   const existingNames = new Set(servers.map((server) => server.name));
   const candidates = parsed.items.flatMap(({ input }, index) =>
@@ -196,22 +216,28 @@ function McpImportPanel({
   const blocked = busy || importing;
 
   async function importSelected() {
-    if (inFlight.current || blocked || !checked.length) return;
-    inFlight.current = true;
+    if (importRun.current || blocked || !checked.length || !mountedRef.current || agentRef.current !== agent) return;
+    const token = Symbol();
+    importRun.current = token;
+    const isCurrent = () => mountedRef.current && agentRef.current === agent && importRun.current === token;
     setImporting(true);
     try {
       for (const { index, input } of checked) {
+        if (!isCurrent()) return;
         let saved = false;
         try {
           saved = await onSave(input);
         } catch {
           // A rejected save is reported on its own row, just like a false result.
         }
+        if (!isCurrent()) return;
         setResults((previous) => ({ ...previous, [index]: saved ? "saved" : "failed" }));
       }
     } finally {
-      inFlight.current = false;
-      setImporting(false);
+      if (isCurrent()) {
+        importRun.current = null;
+        setImporting(false);
+      }
     }
   }
 
@@ -392,6 +418,11 @@ export function McpPanel({
       setFormError(input);
       return;
     }
+    const sizeError = validateMcpSaveSize(input);
+    if (sizeError) {
+      setFormError(sizeError);
+      return;
+    }
     setFormError("");
     if (await saveMcp(input)) setDraft(null);
   };
@@ -443,7 +474,7 @@ export function McpPanel({
                     variant="tertiary"
                     size="compact"
                     leadingIcon={Copy}
-                    title="复制当前助手的全部可用配置，环境变量和请求头的值使用占位符"
+                    title="复制当前助手的脱敏配置，私密参数、路径和凭据使用占位符"
                     disabled={copying}
                     onClick={() => void copyExport(format)}
                   >
@@ -624,6 +655,7 @@ export function McpPanel({
 
           {jsonImportOpen && (
             <McpImportPanel
+              agent={agent}
               servers={servers}
               busy={busy}
               importing={importing}

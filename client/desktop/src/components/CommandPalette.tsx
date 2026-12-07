@@ -10,6 +10,13 @@ function composing(event: KeyboardEvent) {
   return event.isComposing || event.keyCode === 229;
 }
 
+function isEditable(target: EventTarget | null) {
+  if (!(target instanceof Element)) return false;
+  if (target.matches("input, textarea")) return true;
+  const editor = target.closest('[contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i], [contenteditable="false" i]');
+  return editor !== null && editor.getAttribute("contenteditable")?.toLowerCase() !== "false";
+}
+
 export function CommandPalette({
   commands,
   blocked,
@@ -43,7 +50,8 @@ export function CommandPalette({
     if (group) group.push(command);
     else groups.set(command.group, [command]);
   }
-  const shortcut = /mac/i.test(os || navigator.platform) ? "⌘K" : "Ctrl+K";
+  const isMac = os ? /mac/i.test(os) : /mac/i.test(navigator.platform) || /Macintosh|Mac OS X/i.test(navigator.userAgent);
+  const shortcut = isMac ? "⌘K" : "Ctrl+K";
 
   function changeOpen(next: boolean) {
     if (next && blockedRef.current) return;
@@ -62,12 +70,13 @@ export function CommandPalette({
     function onShortcut(event: KeyboardEvent) {
       if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey ||
           event.key.toLowerCase() !== "k" || composingRef.current || composing(event) || blockedRef.current) return;
+      if (isMac && isEditable(event.composedPath()[0] ?? event.target) && !(event.metaKey && !event.ctrlKey)) return;
       event.preventDefault();
       if (!event.repeat) changeOpen(!openRef.current);
     }
     window.addEventListener("keydown", onShortcut);
     return () => window.removeEventListener("keydown", onShortcut);
-  }, []);
+  }, [isMac]);
 
   useEffect(() => {
     if (blocked && openRef.current) changeOpen(false);

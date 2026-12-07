@@ -127,30 +127,33 @@ it("prefills a name-only draft for an external server whose connection details a
   expect(run).not.toHaveBeenCalled();
 });
 
-it("escapes TOML and masks credentials carried in common URL and argument forms", () => {
+it("escapes TOML and masks credentials and local paths in exported snippets", () => {
   const configs: McpServer[] = [
     {
       id: "db", name: "db.tools", type: "stdio", command: "C:\\Tools\\mcp.exe", cwd: "C:\\projects",
-      args: ["", "a\nb\u007f", "--token", "test-token", "postgres://user:test-password@example.com/db"],
+      args: ["", "a\nb\u007f", "-y", "@modelcontextprotocol/server-memory", "--token", "test-token", "postgres://user:test-password@example.com/db"],
       enabled: true,
     },
     {
       id: "remote", name: "remote", type: "sse",
-      url: "https://user:test-url-password@example.com/sse?key=test-query&key=test-query-2#test-fragment",
+      url: "https://user:test-url-password@example.com/sse/secret-tenant?key=test-query&key=test-query-2#test-fragment",
       enabled: false,
     },
   ];
   for (const target of ["claude-json", "codex-toml"] as const) {
     const snippet = formatMcpExportSnippet(configs, target);
-    expect(snippet).not.toMatch(/test-token|test-password|test-url-password|test-query|test-fragment/);
-    expect(snippet).toContain("REDACTED_ARG_VALUE");
+    expect(snippet).not.toMatch(/test-token|test-password|test-url-password|test-query|test-fragment|secret-tenant|C:\\Tools|C:\\projects/);
+    expect(snippet).toContain("<LOCAL_PATH>");
+    expect(snippet).toContain("<LOCAL_WORKDIR>");
+    expect(snippet).toContain("<REDACTED_ARG>");
     expect(snippet).toContain("REDACTED_PASSWORD");
     expect(snippet).toContain("REDACTED_QUERY_VALUE");
+    expect(snippet).toContain("REDACTED_PATH_SEGMENT");
   }
 
   const toml = formatMcpExportSnippet(configs, "codex-toml");
-  expect(toml).toContain('[mcp_servers."db.tools"]\ncommand = "C:\\\\Tools\\\\mcp.exe"');
-  expect(toml).toContain('args = ["", "a\\nb\\u007F", "--token", "<REDACTED_ARG_VALUE>"');
-  expect(toml).toContain('cwd = "C:\\\\projects"');
+  expect(toml).toContain('[mcp_servers."db.tools"]\ncommand = "<LOCAL_PATH>"');
+  expect(toml).toContain('args = ["<REDACTED_ARG>", "<REDACTED_ARG>", "-y", "@modelcontextprotocol/server-memory", "<REDACTED_ARG>", "<REDACTED_ARG>", "<REDACTED_ARG>"]');
+  expect(toml).toContain('cwd = "<LOCAL_WORKDIR>"');
   expect(toml).toContain("# Codex 需要此服务的 Streamable HTTP 地址。");
 });

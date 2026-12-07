@@ -460,7 +460,7 @@ function SampleInsights({
   modelFilter: string | null;
   onModelChange: (model: string | null) => void;
 }) {
-  const { cache, latency, modelBreakdown, sampleCostCny, coverage } = analytics;
+  const { cache, latency, legacyLatencyRows, modelBreakdown, sampleCostCny, sampleCostRoundsToZero, coverage } = analytics;
   return (
     <Elevated offset={2} shadowLevel={1} className="rounded-xl">
       <Card className="flex flex-col gap-4 rounded-xl p-4" role="region" aria-label="模型成本分布与性能洞察">
@@ -495,6 +495,11 @@ function SampleInsights({
                     ? `有效耗时 ${latency.sampleCount} / ${coverage.recentRows} 条 · 平均 ${formatLatency(latency.avg)} · 最长 ${formatLatency(latency.max)}`
                     : `有效耗时 0 / ${coverage.recentRows} 条`}
                 </span>
+                {legacyLatencyRows > 0 && (
+                  <span className={cn(typeClass("micro"), "text-muted-foreground")}>
+                    {numberFormat.format(legacyLatencyRows)} 条旧记录耗时为 0 ms，已从耗时统计中排除。
+                  </span>
+                )}
               </div>
             </div>
             <div className="min-w-0">
@@ -502,6 +507,12 @@ function SampleInsights({
                 <h3 className={cn(typeClass("caption"), "m-0 font-semibold text-foreground")}>模型费用占比</h3>
                 <span className={cn(typeClass("micro"), "tabular-nums text-muted-foreground")}>样本合计 ¥{sampleCostCny}</span>
               </div>
+              {sampleCostRoundsToZero && (
+                <p className={cn(typeClass("micro"), "mx-0.5 my-1 text-muted-foreground")}>
+                  单条按分四舍五入，低于半分的消费仍计入周期总额。
+                  {coverage.recentRows < coverage.periodRequests && "周期总额还包含样本之外的请求。"}
+                </p>
+              )}
               <div className="mt-1.5 flex max-h-64 flex-col gap-1 overflow-y-auto p-0.5">
                 {modelBreakdown.map((item) => {
                   const selected = modelFilter === item.model;

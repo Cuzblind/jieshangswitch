@@ -1,13 +1,15 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { McpPanel } from "./components/McpPanel";
 import type { McpInput, McpServer } from "./lib/desktop";
+import { formatMcpExportSnippet, validateMcpSaveSize } from "./lib/mcp-import";
 
 const servers: McpServer[] = [
   { id: "m-1", name: "filesystem", type: "stdio", command: "npx", args: ["-y", "fs"], env: { TOKEN: "" }, enabled: true },
   { id: "ext:mine", name: "mine", type: "http", url: "https://x", enabled: true, external: true },
 ];
+const largeArgs = Array.from({ length: 64 }, () => '"'.repeat(2048));
 
 describe("McpPanel", () => {
   it("names the target file and leaves external servers read-only", () => {
@@ -123,6 +125,63 @@ describe("McpPanel", () => {
     expect(preview.getByRole("status")).toHaveTextContent("导入成功 2 项，失败 0 项。");
   });
 
+  it.each(["unmount", "assistant switch"])("stops an in-flight batch after %s", async (transition) => {
+    const user = userEvent.setup();
+    let finish!: (saved: boolean) => void;
+    const run = vi.fn().mockImplementation(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    const props = { servers: [], busy: false, run };
+    const { rerender, unmount } = render(<McpPanel agent="claude" {...props} />);
+    await user.click(screen.getByRole("button", { name: "从 JSON 导入" }));
+    fireEvent.change(screen.getByLabelText("粘贴标准 MCP JSON"), {
+      target: { value: JSON.stringify({ first: { command: "uvx" }, second: { command: "npx" } }) },
+    });
+    await user.click(screen.getByRole("button", { name: "预览导入" }));
+    await user.click(screen.getByRole("button", { name: "导入所选（2）" }));
+    expect(run).toHaveBeenCalledTimes(1);
+
+    if (transition === "unmount") unmount();
+    else rerender(<McpPanel agent="codex" {...props} />);
+    await act(async () => finish(true));
+
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/导入成功|正在依次保存/)).not.toBeInTheDocument();
+    if (transition === "assistant switch") expect(screen.getByRole("button", { name: "预览导入" })).toBeEnabled();
+  });
+
+  it("marks oversized requests in the import preview and only sends valid entries", async () => {
+    const run = vi.fn().mockResolvedValue(true);
+    const user = userEvent.setup();
+    render(<McpPanel agent="claude" servers={[]} busy={false} run={run} />);
+    await user.click(screen.getByRole("button", { name: "从 JSON 导入" }));
+    fireEvent.change(screen.getByLabelText("粘贴标准 MCP JSON"), {
+      target: { value: JSON.stringify({ large: { command: "npm", args: largeArgs }, small: { command: "uvx" } }) },
+    });
+    await user.click(screen.getByRole("button", { name: "预览导入" }));
+
+    expect(screen.getByText(/保存请求超过 256 KiB/)).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "选择导入 · large" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "导入所选（1）" }));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith("mcp-save", { mcp: { id: "", name: "small", type: "stdio", command: "uvx", args: [], env: {} } });
+  });
+
+  it("rejects a manually entered oversized request before saving", async () => {
+    const run = vi.fn().mockResolvedValue(true);
+    const user = userEvent.setup();
+    render(<McpPanel agent="codex" servers={[]} busy={false} run={run} />);
+    await user.click(screen.getByRole("button", { name: "添加 MCP 服务" }));
+    await user.type(screen.getByLabelText("名称"), "large");
+    await user.type(screen.getByLabelText("命令"), "uvx");
+    const args = screen.getByLabelText("参数（每行一个）");
+    fireEvent.change(args, { target: { value: largeArgs.join("\n") } });
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("保存请求超过 256 KiB");
+    expect(run).not.toHaveBeenCalled();
+    fireEvent.change(args, { target: { value: "mcp-server-fetch" } });
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("combines case-insensitive name, command and URL search with transport and status filters", async () => {
     const user = userEvent.setup();
     render(
@@ -231,7 +290,7 @@ describe("McpPanel", () => {
     const json = await navigator.clipboard.readText();
     expect(JSON.parse(json)).toEqual({
       mcpServers: {
-        filesystem: { type: "stdio", command: "npx", args: ["-y", "fs"], env: { TOKEN: "<REDACTED_ENV_TOKEN>" } },
+        filesystem: { type: "stdio", command: "npx", args: ["-y", "<REDACTED_ARG>"], env: { TOKEN: "<REDACTED_ENV_TOKEN>" } },
         remote: {
           type: "http", url: "https://mcp.example.com/mcp",
           headers: { Authorization: "<REDACTED_HEADER_AUTHORIZATION>" },
@@ -242,7 +301,7 @@ describe("McpPanel", () => {
 
     await user.click(screen.getByRole("button", { name: "复制 Codex TOML" }));
     const toml = await navigator.clipboard.readText();
-    expect(toml).toContain('[mcp_servers.filesystem]\ncommand = "npx"\nargs = ["-y", "fs"]');
+    expect(toml).toContain('[mcp_servers.filesystem]\ncommand = "npx"\nargs = ["-y", "<REDACTED_ARG>"]');
     expect(toml).toContain('[mcp_servers.filesystem.env]\nTOKEN = "<REDACTED_ENV_TOKEN>"');
     expect(toml).toContain('[mcp_servers.remote]\nurl = "https://mcp.example.com/mcp"');
     expect(toml).toContain('[mcp_servers.remote.http_headers]\nAuthorization = "<REDACTED_HEADER_AUTHORIZATION>"');
@@ -273,4 +332,53 @@ describe("McpPanel", () => {
       writeText.mockRestore();
     }
   });
+});
+
+it("checks the exact UTF-8 wire limit with JSON escaping and request metadata", () => {
+  const args = [...largeArgs.slice(1), "中文"];
+  const mcp: McpInput = { id: "", name: "limit", type: "stdio", command: "uvx", args, env: {} };
+  const draft = { id: "0".repeat(64), action: "mcp-save", agent: "claude", mcp };
+  const request = {
+    ...draft,
+    mcp: { ...mcp, url: "", headers: {}, cwd: "" },
+    confirm: false, promptId: "", name: "", content: "", skillDir: "", skillZip: "",
+    tier: "", model: "", mode: "", range: "", workDir: "",
+  };
+  const remaining = 256 * 1024 - new TextEncoder().encode(JSON.stringify(request)).length;
+  args[63] += '"'.repeat(Math.floor(remaining / 2)) + "x".repeat(remaining % 2);
+  expect(validateMcpSaveSize(mcp)).toBeUndefined();
+  args[63] += "x";
+  expect(new TextEncoder().encode(JSON.stringify(draft)).length).toBeLessThan(256 * 1024);
+  expect(validateMcpSaveSize(mcp)).toMatch(/超过 256 KiB/);
+});
+
+it("exports only known CLI arguments and static URL segments in both formats", () => {
+  const safeArgs = ["-y", "--yes", "--stdio", "--read-only", "@modelcontextprotocol/server-filesystem", "@playwright/mcp@latest", "@upstash/context7-mcp", "mcp-server-fetch"];
+  const privateArgs = ["session-abcd", "private=assignment", "--profile=account-private", "--credential", "mcp-server-private"];
+  const paths = ["/Users/export-user/research", "/home/export-user/research", "C:\\Users\\export-user", "~/export-user", "--path=/tmp/export-user"];
+  const opaquePath = "zy9puNsKd87Li42dkXlongID";
+  const fixtures: McpServer[] = [
+    {
+      id: "local", name: "local", type: "stdio", command: "C:\\Users\\export-user\\uvx.exe", cwd: "~/export-user/research",
+      args: [...safeArgs, ...privateArgs, ...paths], env: { API_KEY: "private-env-value" }, enabled: true,
+    },
+    {
+      id: "remote", name: "remote", type: "http", enabled: true, headers: { Authorization: "private-header-value" },
+      url: `https://private-user:private-pass@example.com/api/mcp/${opaquePath}/%70rivate-short?private-query=private-value#private-fragment`,
+    },
+  ];
+  const json = formatMcpExportSnippet(fixtures, "claude-json");
+  expect(JSON.parse(json).mcpServers.local).toMatchObject({
+    command: "<LOCAL_PATH>", cwd: "<LOCAL_WORKDIR>",
+    args: [...safeArgs, ...privateArgs.map(() => "<REDACTED_ARG>"), ...paths.map(() => "<LOCAL_PATH>")],
+  });
+  const toml = formatMcpExportSnippet(fixtures, "codex-toml");
+  expect(toml).toContain('command = "<LOCAL_PATH>"');
+  expect(toml).toContain('cwd = "<LOCAL_WORKDIR>"');
+  for (const snippet of [json, toml]) {
+    for (const secret of [...privateArgs, "export-user", opaquePath, "%70rivate-short", "private-short", "private-user", "private-pass", "private-query", "private-value", "private-fragment", "private-env-value", "private-header-value"]) {
+      expect(snippet).not.toContain(secret);
+    }
+    expect(snippet).toContain("/api/mcp/%3CREDACTED_PATH_SEGMENT%3E");
+  }
 });

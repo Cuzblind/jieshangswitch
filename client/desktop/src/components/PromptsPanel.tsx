@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CopyPlus, Download, FileText, Plus, Search, Sparkles, Upload } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -39,6 +39,18 @@ const editorViews = [
 ] as const;
 
 const headingTags = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
+const comparisonMaxBytes = 64 * 1024;
+const comparisonMaxLines = 1000;
+const encoder = new TextEncoder();
+
+function exceedsComparisonLimit(content: string): boolean {
+  if (content.length > comparisonMaxBytes || encoder.encode(content).length > comparisonMaxBytes) return true;
+  let lines = 1;
+  for (let newline = content.indexOf("\n"); newline !== -1 && newline < content.length - 1; newline = content.indexOf("\n", newline + 1)) {
+    if (++lines > comparisonMaxLines) return true;
+  }
+  return false;
+}
 
 function PromptPreview({ content }: { content: string }) {
   const blocks: ReactNode[] = [];
@@ -79,7 +91,9 @@ function PromptPreview({ content }: { content: string }) {
 function PromptComparison({ active, content }: { active?: Prompt; content: string }) {
   const current = active?.content;
   const groups = useMemo(() => {
-    if (current === undefined || current === content) return [];
+    if (current === undefined) return [];
+    if (exceedsComparisonLimit(current) || exceedsComparisonLimit(content)) return null;
+    if (current === content) return [];
     const groups: { type: PromptDiffLine["type"]; lines: string[] }[] = [];
     for (const line of diffPromptLines(current, content)) {
       const marker = line.type === "added" ? "+" : line.type === "removed" ? "−" : " ";
@@ -96,7 +110,9 @@ function PromptComparison({ active, content }: { active?: Prompt; content: strin
       <p className={cn(typeClass("caption"), "m-0 px-3 py-2 text-muted-foreground")}>
         {active ? `当前生效「${active.name}」 · − 删除 · + 新增` : "当前没有生效的提示词可供对比。"}
       </p>
-      {active && (groups.length > 0 ? (
+      {active && (groups === null ? (
+        <p className="m-0 px-3 pb-2 text-sm">内容超出实时对比上限（64 KiB / 1000 行），精简后可查看逐行差异</p>
+      ) : groups.length > 0 ? (
         <div className="max-h-80 overflow-auto border-t border-border font-mono text-xs leading-6">
           {groups.map(({ type, lines }, index) => (
             <pre key={index} className={cn(
@@ -137,12 +153,26 @@ export function PromptsPanel({
   const [importError, setImportError] = useState("");
   const [importOutcomes, setImportOutcomes] = useState<ImportOutcome[] | null>(null);
   const [importing, setImporting] = useState(false);
-  const importController = useRef<AbortController | null>(null);
+  const mountedRef = useRef(false);
+  const agentRef = useRef(agent);
+  const importRun = useRef<symbol | null>(null);
   const nameInput = useRef<HTMLInputElement>(null);
   const nameErrorId = useId();
   const counterId = useId();
 
-  useEffect(() => () => importController.current?.abort(), [agent]);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    if (agentRef.current !== agent) {
+      agentRef.current = agent;
+      setImporting(false);
+      setImportError("");
+      setImportOutcomes(null);
+    }
+    return () => {
+      mountedRef.current = false;
+      importRun.current = null;
+    };
+  }, [agent]);
 
   const target = agent === "claude" ? "CLAUDE.md" : "AGENTS.md";
   const active = prompts.find((prompt) => prompt.enabled);
@@ -189,16 +219,17 @@ export function PromptsPanel({
   }
 
   async function saveImportEntries(entries: PromptImportEntry[]) {
-    if (locked || importController.current) return;
-    const controller = new AbortController();
-    importController.current = controller;
+    if (locked || importRun.current || !mountedRef.current || agentRef.current !== agent) return;
+    const token = Symbol();
+    importRun.current = token;
+    const isCurrent = () => mountedRef.current && agentRef.current === agent && importRun.current === token;
     setConfirmDeleteId("");
     setImporting(true);
     setImportError("");
     try {
       const outcomes: ImportOutcome[] = [];
       for (const entry of entries) {
-        if (controller.signal.aborted) return;
+        if (!isCurrent()) return;
         if ("error" in entry) {
           outcomes.push({ ...entry, status: "invalid" });
         } else {
@@ -211,13 +242,15 @@ export function PromptsPanel({
           outcomes.push({ status: saved ? "saved" : "failed", row: entry.row, entry });
         }
       }
-      if (!controller.signal.aborted) {
+      if (isCurrent()) {
         const updated = new Map(outcomes.map((outcome) => [outcome.row, outcome]));
         setImportOutcomes((previous) => previous?.map((outcome) => updated.get(outcome.row) ?? outcome) ?? outcomes);
       }
     } finally {
-      importController.current = null;
-      setImporting(false);
+      if (isCurrent()) {
+        importRun.current = null;
+        setImporting(false);
+      }
     }
   }
 

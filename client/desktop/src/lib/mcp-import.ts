@@ -21,6 +21,37 @@ const namePattern = /^[A-Za-z0-9_-]{1,40}$/;
 const envName = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const headerName = /^[A-Za-z0-9-]{1,64}$/;
 const encoder = new TextEncoder();
+const wireLimit = 256 * 1024;
+
+export function validateMcpSaveSize(mcp: McpInput): string | undefined {
+  // The Tauri bridge fills in defaults for omitted fields before serializing to the engine.
+  const request = JSON.stringify({
+    id: "0".repeat(64),
+    action: "mcp-save",
+    agent: "claude",
+    confirm: false,
+    promptId: "",
+    name: "",
+    content: "",
+    mcp: {
+      ...mcp,
+      command: mcp.command ?? "",
+      args: mcp.args ?? [],
+      env: mcp.env ?? {},
+      url: mcp.url ?? "",
+      headers: mcp.headers ?? {},
+      cwd: mcp.cwd ?? "",
+    },
+    skillDir: "",
+    skillZip: "",
+    tier: "",
+    model: "",
+    mode: "",
+    range: "",
+    workDir: "",
+  });
+  if (encoder.encode(request).length > wireLimit) return "MCP 配置保存请求超过 256 KiB，请缩减参数、环境变量或请求头。";
+}
 
 function validText(value: unknown, maxBytes: number): value is string {
   return typeof value === "string" && !/[\0\uD800-\uDFFF]/u.test(value) && encoder.encode(value).length <= maxBytes;
@@ -135,6 +166,10 @@ function parseItem(key: string | undefined, value: unknown): McpImportItem {
   if (typeof values === "string") errors.push(values);
   else if (field === "env" || Object.keys(values).length) input[field] = values;
 
+  if (!errors.length) {
+    const sizeError = validateMcpSaveSize(input);
+    if (sizeError) errors.push(sizeError);
+  }
   return errors.length ? invalid : { name, errors, warnings, input };
 }
 
@@ -179,18 +214,35 @@ function redactedValues(values: Record<string, string> | undefined, kind: "ENV" 
 }
 
 const credentialArg = /^(?:--?)?(?:[\w-]*[-_])?(?:api[-_]?key|auth(?:orization)?|token|password|passwd|secret|database[-_](?:url|uri)|dsn|headers?)(?:=|$)/i;
+const publicRouteSegment = /^(?:api|mcp|sse|stream|streamable-http|http|events|readonly|read-only|messages|v[1-9]\d?)$/i;
+const localPath = /^(?:["'])?(?:[\\/]|[a-z]:[\\/]|~(?:[^\\/\s]+)?(?:[\\/]|$)|\$HOME(?:[\\/]|$)|\$\{HOME\}|%USERPROFILE%|file:)/i;
+const safeExportFlags = new Set(["-y", "--yes", "--stdio", "--read-only", "--readonly", "--isolated", "--"]);
+const publicLauncher = /^(?:node|npm|npx|pnpm|pnpx|bun|bunx|deno|uv|uvx|docker|podman|python(?:3(?:\.\d{1,2})?)?|pipx|ruby|java)(?:\.exe|\.cmd)?$/i;
+const publicMcpPackage = /^(?:@modelcontextprotocol\/server-[a-z0-9-]+|@playwright\/mcp|@upstash\/context7-mcp|mcp-server-[a-z0-9-]+|postgres-mcp)(?:(?:@|==)\d{1,6}(?:\.\d{1,6}){0,2}|@latest)?$/;
 
-export function redactMcpUrl(value: string): string {
-  if (!/^[\w+.-]+:\/\//.test(value)) return value;
+export function redactMcpUrl(value: string, mode: "preview" | "export" = "preview"): string {
+  if (!/^[\w+.-]+:\/\//.test(value)) return mode === "export" ? "<REDACTED_URL>" : value;
   try {
     const url = new URL(value);
-    if (!url.username && !url.password && !url.search && !url.hash) return value;
+    if (mode === "export") {
+      if (url.protocol !== "https:" && url.protocol !== "http:") return "<REDACTED_URL>";
+      // Only keep known static routes. A private path segment can be short or percent-encoded.
+      url.pathname = url.pathname.split("/").map((part) =>
+        !part || publicRouteSegment.test(part) ? part : "<REDACTED_PATH_SEGMENT>",
+      ).join("/");
+    } else if (!url.username && !url.password && !url.search && !url.hash) {
+      return value;
+    }
     if (url.username) url.username = "<REDACTED_USERNAME>";
     if (url.password) url.password = "<REDACTED_PASSWORD>";
     if (url.search) {
-      const params = new URLSearchParams();
-      for (const key of url.searchParams.keys()) params.append(key, "<REDACTED_QUERY_VALUE>");
-      url.search = params.toString();
+      if (mode === "export") {
+        url.search = "<REDACTED_QUERY_VALUE>";
+      } else {
+        const params = new URLSearchParams();
+        for (const key of url.searchParams.keys()) params.append(key, "<REDACTED_QUERY_VALUE>");
+        url.search = params.toString();
+      }
     }
     if (url.hash) url.hash = "<REDACTED_FRAGMENT>";
     return url.href;
@@ -218,6 +270,21 @@ export function redactMcpArgs(args: string[]): string[] {
   });
 }
 
+function redactExportArgs(args: readonly string[]): string[] {
+  let mayBeFlagValue = false;
+  return args.map((arg) => {
+    const value = arg.trim();
+    const equals = value.indexOf("=");
+    const safeFlag = safeExportFlags.has(value);
+    const canKeep = safeFlag || (!mayBeFlagValue && publicMcpPackage.test(value));
+    // An unrecognized flag may take a separate value that resembles a package specifier.
+    mayBeFlagValue = !safeFlag && equals === -1 && /^--?[a-z]/i.test(value);
+    const hasLocalPath = localPath.test(value) || (equals > 0 && localPath.test(value.slice(equals + 1).trimStart()));
+    if (hasLocalPath) return "<LOCAL_PATH>";
+    return canKeep ? value : "<REDACTED_ARG>";
+  });
+}
+
 type ExportEntry =
   | { type: "stdio"; command: string; args: string[]; cwd?: string; env?: Record<string, string> }
   | { type: "http" | "sse"; url: string; headers?: Record<string, string> };
@@ -225,18 +292,21 @@ type ExportEntry =
 function makeExportEntries(servers: readonly McpServer[]) {
   return servers.flatMap<[string, ExportEntry]>((server) => {
     if (server.type === "stdio" && server.command) {
+      const command = server.command.trim();
+      const isPath = localPath.test(command) || /[\\/]/.test(command);
+      const knownCommand = publicLauncher.test(command) || publicMcpPackage.test(command);
       return [[server.name, {
         type: server.type,
-        command: server.command,
-        args: redactMcpArgs(server.args ?? []),
-        cwd: server.cwd || undefined,
+        command: isPath ? "<LOCAL_PATH>" : knownCommand ? command : "<REDACTED_COMMAND>",
+        args: redactExportArgs(server.args ?? []),
+        cwd: server.cwd ? "<LOCAL_WORKDIR>" : undefined,
         env: redactedValues(server.env, "ENV"),
       }]];
     }
     if ((server.type === "http" || server.type === "sse") && server.url) {
       return [[server.name, {
         type: server.type,
-        url: redactMcpUrl(server.url),
+        url: redactMcpUrl(server.url, "export"),
         headers: redactedValues(server.headers, "HEADER"),
       }]];
     }

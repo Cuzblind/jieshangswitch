@@ -86,6 +86,8 @@ export function analyzeUsage(usage: UsageSnapshot) {
   const models = new Map<string, ModelTotals & { cents: bigint }>();
   const latencies: number[] = [];
   let sampleCents = 0n;
+  let costRows = 0;
+  let legacyLatencyRows = 0;
   let coveredRows = 0;
   let eligibleInputTokens = 0;
   let cacheReadTokens = 0;
@@ -100,7 +102,9 @@ export function analyzeUsage(usage: UsageSnapshot) {
       };
       models.set(model, totals);
     }
-    const cents = parseCents(row.costCny) ?? 0n;
+    const recordedCents = parseCents(row.costCny);
+    const cents = recordedCents ?? 0n;
+    if (recordedCents !== null) costRows += 1;
     const prompt = tokenCount(row.promptTokens);
     const completion = tokenCount(row.completionTokens) ?? 0;
     const input = inputTokens(row);
@@ -113,6 +117,7 @@ export function analyzeUsage(usage: UsageSnapshot) {
 
     const elapsed = latencyMs(row);
     if (elapsed !== null) latencies.push(elapsed);
+    else if (row.useTimeMs === 0) legacyLatencyRows += 1;
 
     const billing = row.billing;
     if (!billing) continue;
@@ -148,6 +153,8 @@ export function analyzeUsage(usage: UsageSnapshot) {
     periodTotals,
     coverage: { recentRows: logs.length, periodRequests: requests },
     sampleCostCny: formatCents(sampleCents),
+    sampleCostRoundsToZero: costRows > 0 && costRows === logs.length && sampleCents === 0n && (parseCents(costCny) ?? 0n) > 0n,
+    legacyLatencyRows,
     modelBreakdown,
     cache: {
       coveredRows,
