@@ -491,9 +491,9 @@ async function main() {
   }
 
   try {
-    // A queued action waits for startup inspection. Fail before any connection
-    // if a native platform did not detect the sandbox fixtures.
-    assertInstallIsolation(await request({ action: "home" }));
+    // Refresh runs and awaits tool inspection (home no longer blocks on startup hydration).
+    // Fail before any connection if a native platform did not detect the sandbox fixtures.
+    assertInstallIsolation(await request({ action: "refresh" }));
     const stClaude = await connect("claude");
     const claudeStatus = stClaude.statuses.find((s) => s.agent === "claude");
     assert.equal(claudeStatus?.state, "ok", `expected claude ok, got ${JSON.stringify(claudeStatus)}`);
@@ -582,7 +582,7 @@ async function main() {
     const catalogBytes = readFileSync(codexCatalogPath);
     await engine.stop();
     engine = startEngine(engineBin, env);
-    assertInstallIsolation(await request({ action: "home" }));
+    assertInstallIsolation(await request({ action: "refresh" }));
     const persistedClaude = await call("catalog-load", "claude");
     assert.equal(persistedClaude.catalogs.claude.claude_mode, "cn");
     assert.equal(persistedClaude.catalogs.claude.active_model, models.cn);

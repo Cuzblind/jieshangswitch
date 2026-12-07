@@ -124,7 +124,7 @@ function crossCheckActions(policy, native, ts, go, goApp) {
   sameNames(go.file, "DesktopAction cases", dispatchNames,
     [...rustNames.filter(name => !clipboard.includes(name)), "connect-ticket"], policy.file);
   const internal = [...serve.code.matchAll(/if r\.Action\s*==\s*"([\w-]+)"/g)].map(([, name]) => name);
-  sameNames(go.file, "ServeDesktop special actions", internal, ["state", "cancel-install"]);
+  sameNames(go.file, "ServeDesktop special actions", internal, ["state", "refresh", "cancel-install"]);
   requireMatch(serve, /if r\.Action\s*==\s*"state"\s*{\s*emit\(r\.ID, ""\)\s*continue/, "internal state reply");
   requireMatch(native, /json!\(\s*{\s*"action"\s*:\s*"connect-ticket"\s*,\s*"ticket"\s*:\s*ticket\s*,\s*"agent"\s*:\s*agent/, "internal connect-ticket request");
   const agents = strings(requireMatch(ts, /export type Agent\s*=([^;]+);/, "Agent")[1]);
@@ -231,7 +231,7 @@ function crossCheckFields(policy, nativeAction, ts, go, mcpGo, engine) {
   console.log(`[contract] ${request.length} request fields, ${tsState.length} state fields and MCP request/state fields agree.`);
 }
 
-function checkLimits(nativeAction, policy, engine, go, mcp, prompts, skills, workDir, flow) {
+function checkLimits(nativeAction, policy, engine, go, ipc, mcp, prompts, skills, workDir, flow) {
   function number(source, pattern, field) {
     return Number(requireMatch(source, pattern, field)[1]);
   }
@@ -239,8 +239,11 @@ function checkLimits(nativeAction, policy, engine, go, mcp, prompts, skills, wor
     equal(source.file, field, number(source, pattern, field), expected, reference);
   }
   const serve = body(go, /func \(a \*App\) ServeDesktop\([^)]*\) error\s*{/, "ServeDesktop frame");
-  const frame = number(serve, /scanner\.Buffer\(make\(\[\]byte,\s*\d+\),\s*(\d+)\s*\*\s*1024\)/, "scanner frame KiB");
-  equal(go.file, "scanner frame KiB", frame, 64);
+  const frame = number(ipc, /desktopRequestLimit\s*=\s*(\d+)\s*<<\s*10/, "desktopRequestLimit KiB");
+  equal(ipc.file, "desktopRequestLimit KiB", frame, 256);
+  const replyFrame = number(ipc, /desktopReplyLimit\s*=\s*(\d+)\s*<<\s*10/, "desktopReplyLimit KiB");
+  equal(ipc.file, "desktopReplyLimit KiB <= 512", replyFrame <= 512, true);
+  requireMatch(serve, /readDesktopLine\(reader, line\)/, "bounded request line reader");
   requireMatch(serve, /d\.DisallowUnknownFields\(\)/, "DesktopRequest rejects unknown fields");
   requireMatch(engine, /let mut frame\s*=\s*serde_json::to_vec\(&request\)[^;]*;\s*frame\.push\(b'\\n'\)/, "JSON Lines request framing");
   limit(serve, /len\(r\.ID\) > (\d+)/, "request ID bytes", 64);
@@ -304,10 +307,11 @@ try {
   const engine = source("client/desktop/src-tauri/src/engine.rs");
   const ts = source("client/desktop/src/lib/desktop.ts");
   const go = source("client/runtime/desktop.go");
+  const ipc = source("client/runtime/desktop_ipc.go");
   const mcp = source("client/runtime/mcp.go");
   const nativeAction = crossCheckActions(policy, native, ts, go, source("client/runtime/app.go"));
   crossCheckFields(policy, nativeAction, ts, go, mcp, engine);
-  checkLimits(nativeAction, policy, engine, go, mcp, source("client/runtime/prompts.go"),
+  checkLimits(nativeAction, policy, engine, go, ipc, mcp, source("client/runtime/prompts.go"),
     source("client/runtime/skills.go"), source("client/runtime/workdir.go"), source("client/runtime/flow.go"));
   console.log("[contract] PASS");
 } catch (error) {
