@@ -49,7 +49,7 @@ async fn pick_work_dir(app: &tauri::AppHandle) -> Option<String> {
     path.to_str().map(str::to_owned)
 }
 
-const FIRST_CHAT_PROMPT: &str = "帮我看看当前文件夹里有哪些文件，并按类型整理成一份清单";
+const FIRST_CHAT_PROMPT: &str = include_str!("../../src/first-prompt.txt");
 
 #[tauri::command]
 async fn desktop_action(
@@ -79,7 +79,7 @@ async fn desktop_action(
     if matches!(action, Action::CopyFirstPrompt) {
         let state = engine.state();
         app.clipboard()
-            .write_text(FIRST_CHAT_PROMPT.to_string())
+            .write_text(FIRST_CHAT_PROMPT.trim().to_string())
             .map_err(|_| "没能复制，请手动选中并复制。")?;
         return Ok(state);
     }

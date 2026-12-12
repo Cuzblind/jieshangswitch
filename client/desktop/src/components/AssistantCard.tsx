@@ -359,7 +359,7 @@ export function AssistantCard({
           ? "repair"
           : state?.authorized
             ? "connect"
-            : "open-web";
+            : "switch-account";
   const cliUsableWhileGuiInstalls = ready && !!tool?.cliInstalled && !!task?.busy;
   const label = task?.busy && !cliUsableWhileGuiInstalls
     ? "正在安装…"
@@ -377,7 +377,7 @@ export function AssistantCard({
                 ? "一键修复"
                 : state?.authorized
                   ? "接上助手"
-                  : "去网页接上";
+                  : "登录并接上";
   const running = tool?.guiInstall?.status === "running" ? tool.guiInstall : tool?.cliInstall;
   const failure = tool?.cliInstall?.failure || tool?.guiInstall?.failure;
   const off = busy || unavailable || !!switching;
@@ -397,6 +397,11 @@ export function AssistantCard({
           : ArrowUpRight;
 
   const isPrimaryCta = !desktopReady && !desktopInstallPrimary && !demotePrimary;
+  // The connection flow installs missing components and configures the model.
+  // Keep standalone installation available, including when a repair is pending.
+  const firstInstall = action === "install-suite" && !s?.configured &&
+    !task?.busy && !checking && !disabled && (missing || s?.state === "none");
+  const retryConnection = firstInstall && !!state?.authorized && !!(task?.error || task?.cancelled);
   const rawError = !task?.busy ? (task?.error || failure?.message || "") : "";
   const errorCode = failure?.nativeCode || failure?.code || "";
   const showErrorCode = !!errorCode && !rawError.toUpperCase().includes(errorCode.toUpperCase());
@@ -435,6 +440,61 @@ export function AssistantCard({
               {s?.note || description}
             </CardDescription>
           </CardHeader>
+          <div className="flex flex-wrap items-center gap-2">
+            {firstInstall && (
+              <Button
+                className={cn("flex-1", !demotePrimary && "primary")}
+                variant={demotePrimary ? "tertiary" : "primary"}
+                leadingIcon={state?.authorized ? Download : ArrowUpRight}
+                disabled={off}
+                onClick={() => act(state?.authorized ? "connect" : "switch-account", agent)}
+              >
+                {retryConnection ? "重试安装并接上" : state?.authorized ? "安装并接上" : "登录并安装"}
+                <span className="sr-only"> · {name}</span>
+              </Button>
+            )}
+            {desktopReady && (() => {
+              const needsPick = agent === "claude" && !!catalog && !catalog.desktop_model && !recovering;
+              const canPick = needsPick && desktopModels.length > 0 && !!onSelectModel;
+              const noCompatible = needsPick && desktopModels.length === 0;
+              return (
+                <Button
+                  className="primary flex-1"
+                  variant="primary"
+                  leadingIcon={Play}
+                  title={noCompatible ? "当前线路暂无兼容的桌面模型，请先切换线路或打开命令行" : undefined}
+                  disabled={off || !!task?.busy || (agent === "claude" && (!!recovering || noCompatible))}
+                  onClick={() => (canPick ? setDesktopPickerOpen(true) : act("launch-gui", agent))}
+                >
+                  {canPick ? "先选桌面模型" : "打开桌面版"}
+                  <span className="sr-only"> · {name}</span>
+                </Button>
+              );
+            })()}
+            {desktopInstallPrimary && !task?.error && (
+              <Button
+                className="primary flex-1"
+                variant="primary"
+                leadingIcon={Download}
+                disabled={off || !!task?.busy}
+                onClick={() => act("install-suite", agent)}
+              >
+                安装桌面版
+                <span className="sr-only"> · {name}</span>
+              </Button>
+            )}
+            <Button
+              className={cn(!firstInstall && "flex-1", !firstInstall && isPrimaryCta && "primary")}
+              variant={firstInstall ? "ghost" : isPrimaryCta ? "primary" : "tertiary"}
+              aria-busy={primaryBusy || undefined}
+              leadingIcon={primaryLeadingIcon}
+              disabled={off || checking || primaryBusy || !s || disabled || s.state === "checking"}
+              onClick={() => act(action, agent)}
+            >
+              {firstInstall ? "仅安装" : label}
+              <span className="sr-only"> · {name}</span>
+            </Button>
+          </div>
 
           <CardContent className="flex flex-1 flex-col gap-3 p-0">
             {!pending && !guiChecking && tool?.cliInstalled && (tool.guiInstalled || !tool.guiAvailable) && !task?.busy ? (
@@ -498,8 +558,8 @@ export function AssistantCard({
                   一键接上后自动完成
                 </span>
                 <ul className={cn(typeClass("micro"), "m-0 flex flex-col gap-1 pl-4 text-muted-foreground")}>
-                  <li>写入专属连接凭据，与当前工作区共享同一份余额</li>
-                  <li>自动同步本档最新主力模型，无需手改配置文件</li>
+                  <li>使用当前工作区的余额，发送消息按用量计费</li>
+                  <li>自动配置模型和密钥，不用手动填写</li>
                   <li>原有官方设置自动备份，随时可在「设置」一键恢复</li>
                 </ul>
               </div>
@@ -554,9 +614,11 @@ export function AssistantCard({
                   <Button variant="ghost" size="compact" disabled={off} onClick={() => act("support")}>
                     查看诊断
                   </Button>
-                  <Button variant="primary" size="compact" disabled={off} onClick={() => act("install-suite", agent)}>
-                    重试安装
-                  </Button>
+                  {!retryConnection && (
+                    <Button variant="primary" size="compact" disabled={off} onClick={() => act("install-suite", agent)}>
+                      重试安装
+                    </Button>
+                  )}
                 </div>
               </div>
             )}
@@ -574,7 +636,7 @@ export function AssistantCard({
                   {!task.cancelled && <CheckCircle2 size={14} className="shrink-0 text-success" aria-hidden="true" />}
                   <span className="min-w-0">{task.line}</span>
                 </span>
-                {task.cancelled && (
+                {task.cancelled && !retryConnection && (
                   <Button variant="primary" size="compact" disabled={off} onClick={() => act("install-suite", agent)}>
                     重试安装
                   </Button>
@@ -800,57 +862,13 @@ export function AssistantCard({
                 <span className={cn(typeClass("caption"), "truncate font-mono text-foreground")}>
                   {catalog.active_model || catalog.default_model}
                 </span>
-                <SwitchMessage feedback={modelFeedback} onRetry={onRetry} disabled={retryDisabled} fallback="已自动精简下拉菜单，只保留本档最新主力" />
+                <SwitchMessage feedback={modelFeedback} onRetry={onRetry} disabled={retryDisabled} fallback="可在「可用模型」中更换，已选模型仍可用时会保留。" />
               </div>
             )}
           </CardContent>
 
-          <CardFooter className="mt-auto flex flex-col items-stretch gap-2 p-0 pt-2">
-            <div className="flex flex-wrap items-center gap-2">
-              {desktopReady && (() => {
-                const needsPick = agent === "claude" && !!catalog && !catalog.desktop_model && !recovering;
-                const canPick = needsPick && desktopModels.length > 0 && !!onSelectModel;
-                const noCompatible = needsPick && desktopModels.length === 0;
-                return (
-                  <Button
-                    className="primary flex-1"
-                    variant="primary"
-                    leadingIcon={Play}
-                    title={noCompatible ? "当前线路暂无兼容的桌面模型，请先切换线路或打开命令行" : undefined}
-                    disabled={off || !!task?.busy || (agent === "claude" && (!!recovering || noCompatible))}
-                    onClick={() => (canPick ? setDesktopPickerOpen(true) : act("launch-gui", agent))}
-                  >
-                    {canPick ? "先选桌面模型" : "打开桌面版"}
-                    <span className="sr-only"> · {name}</span>
-                  </Button>
-                );
-              })()}
-              {desktopInstallPrimary && !task?.error && (
-                <Button
-                  className="primary flex-1"
-                  variant="primary"
-                  leadingIcon={Download}
-                  disabled={off || !!task?.busy}
-                  onClick={() => act("install-suite", agent)}
-                >
-                  安装桌面版
-                  <span className="sr-only"> · {name}</span>
-                </Button>
-              )}
-              <Button
-                className={cn("flex-1", isPrimaryCta && "primary")}
-                variant={isPrimaryCta ? "primary" : "tertiary"}
-                aria-busy={primaryBusy || undefined}
-                leadingIcon={primaryLeadingIcon}
-                disabled={off || checking || primaryBusy || !s || disabled || s.state === "checking"}
-                onClick={() => act(action, agent)}
-              >
-                {label}
-                <span className="sr-only"> · {name}</span>
-              </Button>
-            </div>
-
-            {showCheck && (
+          {showCheck && (
+            <CardFooter className="flex flex-col items-stretch gap-2 p-0">
               <div className="flex items-center justify-end gap-1 border-t border-border/60 pt-2">
                 <Button
                   variant="ghost"
@@ -860,7 +878,7 @@ export function AssistantCard({
                   disabled={off || (!!task?.busy && !cliUsableWhileGuiInstalls) || disabled}
                   onClick={() => act("check", agent)}
                 >
-                  检查连接<span className="sr-only"> · {name}</span>
+                  免费检查连接<span className="sr-only"> · {name}</span>
                 </Button>
                 {ready && (
                   <Button
@@ -871,12 +889,12 @@ export function AssistantCard({
                     disabled={off || (!!task?.busy && !cliUsableWhileGuiInstalls) || disabled}
                     onClick={() => act("test-chat", agent)}
                   >
-                    测试对话<span className="sr-only"> · {name}</span>
+                    测试对话<span className="text-muted-foreground"> · 按量计费</span><span className="sr-only"> · {name}</span>
                   </Button>
                 )}
               </div>
-            )}
-          </CardFooter>
+            </CardFooter>
+          )}
         </Card>
       </article>
     </Elevated>

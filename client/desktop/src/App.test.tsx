@@ -97,7 +97,7 @@ describe("desktop assistant flow", () => {
     });
     render(<App />);
     await userEvent.click(
-      await screen.findByRole("button", { name: "安装应用 · Codex" }),
+      await screen.findByRole("button", { name: "仅安装 · Codex" }),
     );
     expect(api.action).toHaveBeenCalledWith("install-suite", "codex", false);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -453,14 +453,33 @@ describe("desktop assistant flow", () => {
     expect(api.switchTier).toHaveBeenCalledTimes(1);
   });
 
+  it("invalidates a paid test confirmation when a new wallet arrives", async () => {
+    let publish!: (state: DesktopState) => void;
+    api.subscribe.mockImplementationOnce(async callback => { publish = callback; return api.unlisten; });
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: /测试对话.*Claude Code/ }));
+    const send = await screen.findByRole("button", { name: "确认发送并计费" });
+    expect(send).toBeEnabled();
+    act(() => publish({ ...fixture(), walletEpoch: 77, workspace: { kind: "team", teamId: 7, label: "研究组" } }));
+    expect(send).toBeDisabled();
+    expect(api.action).not.toHaveBeenCalledWith("test-chat", "claude", false);
+  });
+
   it("runs a real test-chat probe from the connected assistant card", async () => {
     api.action.mockResolvedValue({
       ...fixture(),
       view: { screen: "home", agent: "claude", notice: "对话已通（claude-sonnet-4-5 · 1.1s），打开 Claude Code 就能直接发话。" },
     });
     render(<App />);
-    const btn = await screen.findByRole("button", { name: "测试对话 · Claude Code" });
+    const btn = await screen.findByRole("button", { name: "测试对话 · 按量计费 · Claude Code" });
     await userEvent.click(btn);
+    expect(api.action).not.toHaveBeenCalledWith("test-chat", "claude", false);
+    const dialog = await screen.findByRole("dialog", { name: "发送一条测试消息？" });
+    expect(dialog).toHaveTextContent("按实际用量计费");
+    await userEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(api.action).not.toHaveBeenCalledWith("test-chat", "claude", false);
+    await userEvent.click(btn);
+    await userEvent.click(await screen.findByRole("button", { name: "确认发送并计费" }));
     expect(api.action).toHaveBeenCalledWith("test-chat", "claude", false);
     expect(await screen.findByText(/对话已通（claude-sonnet-4-5/)).toBeInTheDocument();
   });
@@ -501,7 +520,7 @@ describe("desktop assistant flow", () => {
     api.usage.mockResolvedValue({...fixture(),usage:{range:"24h",costCny:"2.02",requests:1,tokens:83197,promptTokens:5211,completionTokens:207,heatmap:[],logs:[log]}});
     render(<App />);
     await userEvent.click(await screen.findByRole("button",{name:"用量与日志"}));
-    await userEvent.click(await screen.findByText("缓存写入 ¥1.94"));
+    await userEvent.click(await screen.findByText("缓存写入 ¥1.94", {}, { timeout: 3000 }));
     expect(screen.getByText(/1 小时 77779/)).toBeVisible();
     expect(screen.getAllByText(/¥2.02/).length).toBeGreaterThan(0);
   });
@@ -569,7 +588,7 @@ describe("desktop assistant flow", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("首次读取失败");
     expect(api[method]).toHaveBeenCalledTimes(1);
     api[method].mockResolvedValueOnce(fixture());
-    await userEvent.click(screen.getByRole("button", { name: retry }));
+    await userEvent.click(await screen.findByRole("button", { name: retry }));
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(api[method]).toHaveBeenCalledTimes(2);
   });
@@ -922,6 +941,28 @@ describe("desktop assistant flow", () => {
 
     await userEvent.click(screen.getByTitle("点击更新至 0.2.0-beta.12"));
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("offers a compatible desktop recommendation only on explicit confirmation for the current tier", async () => {
+    const claude = {
+      enabled: true, version: 1, agent: "claude_code", tier: "stable", default_model: "cli-only",
+      models: [
+        { id: "cli-only", desktop_id: "", is_recommended: true },
+        { id: "hidden", desktop_id: "claude-other", visibility: "hide", is_recommended: true },
+        { id: "claude-sonnet-5-5", display_name: "Claude Sonnet 5.5", is_recommended: true, input_cny: 3 },
+      ],
+    };
+    const state = { ...fixture(), catalogs: { claude } };
+    api.state.mockResolvedValue(state);
+    api.selectModel.mockResolvedValue({ ...state, catalogs: { claude: { ...claude, desktop_model: "claude-sonnet-5-5" } } });
+    render(<App />);
+    const accept = await screen.findByRole("button", { name: "使用推荐模型 Claude Sonnet 5.5" });
+    expect(screen.getByText(/输入 ¥3/)).toBeVisible();
+    expect(api.selectModel).not.toHaveBeenCalled();
+    await userEvent.click(accept);
+    expect(api.selectModel).toHaveBeenCalledTimes(1);
+    expect(api.selectModel).toHaveBeenCalledWith("claude", { mode: "desktop", model: "claude-sonnet-5-5", tier: "stable" });
+    await waitFor(() => expect(screen.queryByRole("button", { name: /使用推荐模型/ })).toBeNull());
   });
 
   it("switches Claude between native and CN mode on home card and sets default model on Models page", async () => {

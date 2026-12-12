@@ -70,14 +70,25 @@ func (a *App) post(path string, body any) (*http.Response, error) {
 }
 
 func (a *App) postAuth(path string, body any, auth string) (*http.Response, error) {
+	req, err := a.gatewayPOST(context.Background(), path, body, auth)
+	if err != nil {
+		return nil, err
+	}
+	return a.env.HTTP.Do(req)
+}
+
+func (a *App) gatewayPOST(ctx context.Context, path string, body any, auth string) (*http.Request, error) {
 	b, _ := json.Marshal(body)
-	req, _ := http.NewRequest(http.MethodPost, a.origin+path, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.origin+path, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
 	req.GetBody = nil // Do not replay a POST across a 307/308 redirect.
 	req.Header.Set("Content-Type", "application/json")
 	if auth != "" {
 		req.Header.Set("Authorization", "Bearer "+auth)
 	}
-	return a.env.HTTP.Do(req)
+	return req, nil
 }
 
 func classifyNet(err error) error {
@@ -193,9 +204,48 @@ func (a *App) progress(ticket string, beat int, status, code string) {
 	if code != "" {
 		body["error"] = code
 	}
-	if resp, err := a.post("/api/install/progress", body); err == nil {
-		resp.Body.Close()
+	if !a.desktop {
+		if resp, err := a.post("/api/install/progress", body); err == nil {
+			resp.Body.Close()
+		}
+		return
 	}
+
+	// Web progress is advisory. Capture the request before dispatch so a slow
+	// report cannot delay setup or pick up a later connection's HTTP client.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	req, err := a.gatewayPOST(ctx, "/api/install/progress", body, "")
+	if err != nil {
+		cancel()
+		return
+	}
+	client := a.env.HTTP
+	send := func() {
+		defer cancel()
+		if resp, err := client.Do(req); err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+		}
+	}
+	a.installMu.Lock()
+	if len(a.progressReports) >= 8 {
+		a.installMu.Unlock()
+		send()
+		return
+	}
+	if a.progressReports == nil {
+		a.progressReports = make(map[chan struct{}]struct{})
+	}
+	done := make(chan struct{})
+	a.progressReports[done] = struct{}{}
+	a.installMu.Unlock()
+	go func() {
+		send()
+		a.installMu.Lock()
+		delete(a.progressReports, done)
+		close(done)
+		a.installMu.Unlock()
+	}()
 }
 
 func (a *App) checkConnection(agent, secret string) error {
@@ -1245,8 +1295,12 @@ func (a *App) connect(agent, ticket string) {
 	a.mu.Lock()
 	a.current = session{agent: agent, ticket: ticket, secret: secret}
 	a.mu.Unlock()
-	a.progress(ticket, 1, "running", "")
-	a.progress(ticket, 2, "running", "")
+	// Claim already marks desktop tickets running. Only report a separate
+	// install phase when a CLI really needs installation.
+	if !a.desktop {
+		a.progress(ticket, 1, "running", "")
+		a.progress(ticket, 2, "running", "")
+	}
 	a.finish(agent, true)
 }
 
@@ -1260,11 +1314,13 @@ func (a *App) finish(agent string, write bool) {
 	if !a.env.FindCLI(agent) {
 		var installErr error
 		if a.desktop {
+			a.progress(s.ticket, 2, "running", "")
 			installErr = a.waitForCLIInstall(agent)
 			if installErr == nil && !a.env.FindCLI(agent) {
 				installErr = a.installDesktopComponent(agent, "cli")
 			}
 			if installErr != nil {
+				a.progress(s.ticket, -1, "failed", "cli-install-failed")
 				a.setView(desktopInstallFailure(agent, "cli", installErr))
 				return
 			}
@@ -1279,7 +1335,9 @@ func (a *App) finish(agent string, write bool) {
 	}
 	a.setView(connecting(agent, 2))
 	if write {
-		a.progress(s.ticket, 3, "running", "")
+		if !a.desktop {
+			a.progress(s.ticket, 3, "running", "")
+		}
 		if err := a.writeConnection(agent, s.secret); err != nil {
 			a.fail(agent, errOther, "config-write-failed", s.ticket)
 			return
@@ -1290,7 +1348,9 @@ func (a *App) finish(agent string, write bool) {
 		return
 	}
 	a.setView(connecting(agent, 3))
-	a.progress(s.ticket, 4, "running", "")
+	if !a.desktop {
+		a.progress(s.ticket, 4, "running", "")
+	}
 	if err := a.checkConnection(agent, s.secret); err != nil {
 		a.fail(agent, err, "connection-test-failed", s.ticket)
 		return
@@ -1298,7 +1358,9 @@ func (a *App) finish(agent string, write bool) {
 	if a.env.WriteStamp != nil {
 		_ = a.env.WriteStamp(agent, cli)
 	}
-	a.progress(s.ticket, 5, "done", "")
+	if !a.desktop {
+		a.progress(s.ticket, 5, "done", "")
+	}
 	a.mu.Lock()
 	a.last.check, a.last.reason = "能用了", ""
 	a.mu.Unlock()
@@ -1306,7 +1368,15 @@ func (a *App) finish(agent string, write bool) {
 		go a.refreshStatus(true)
 	}
 	if a.env.OfficialLogin(agent) {
+		if a.desktop {
+			a.progress(s.ticket, -1, "failed", "AUTH_INVALID")
+		}
 		a.setView(errorView("conflict", agent))
+		return
+	}
+	if a.desktop {
+		// The desktop worker still has to apply the assistant's model catalog.
+		a.setView(View{Screen: "success", Agent: agent, Busy: true})
 		return
 	}
 	a.setView(successView(agent, a.env.Running(agent)))
@@ -1756,7 +1826,11 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 		}
 		wg.Wait()
 	} else {
-		a.fetchSiteStatusContext(ctx)
+		// Desktop startup and manual refresh fetch support details during
+		// hydration. Connecting a tool should never wait for that endpoint.
+		if !a.desktop {
+			a.fetchSiteStatusContext(ctx)
+		}
 		for i, agent := range agents {
 			fetch(i, agent)
 		}

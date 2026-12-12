@@ -1,3 +1,4 @@
+import { formatCompactTokens } from "@/lib/format-tokens";
 import { Fragment, memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Activity, ArrowDown, ArrowDownUp, ArrowUp, ChevronDown, Coins, Download, Hash, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -34,13 +35,6 @@ const RANGES: { value: UsageRange; label: string }[] = [
   { value: "30d", label: "30天" },
   { value: "90d", label: "90天" },
 ];
-
-export function formatCompactTokens(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
-  return tokens.toLocaleString("zh-CN");
-}
 
 function formatLogTime(unixSeconds: number): string {
   if (!unixSeconds) return "-";

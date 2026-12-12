@@ -458,7 +458,8 @@ function Save-Manifest($Map, [string]$ClaudeOrigin) {
   if ($ClaudeOrigin) {
     [void]$sb.Append($script:ClaudeOriginPrefix + $ClaudeOrigin + "`n")
   } elseif (Test-Path -LiteralPath $m -PathType Leaf) {
-    foreach ($line in [IO.File]::ReadLines($m)) {
+    # Close the reader before replacing or deleting the manifest on Windows.
+    foreach ($line in [IO.File]::ReadAllLines($m)) {
       if ($line.StartsWith($script:ClaudeOriginPrefix, [StringComparison]::Ordinal)) {
         [void]$sb.Append($line + "`n")
         break

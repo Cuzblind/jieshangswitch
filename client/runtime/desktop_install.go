@@ -119,6 +119,8 @@ func (a *App) finishInstall(op *desktopInstallation, component string, err error
 	case err != nil:
 		op.state.Error = installErrorMessage(err)
 		op.state.Line = "部分组件未完成，已经装好的组件会保留。"
+	case component == "cli":
+		op.state.Line = "命令行已安装。"
 	case !configured:
 		op.state.Line = "命令行与桌面版已安装完成，点「接上助手」即可开始使用。"
 	case component == "gui":
@@ -195,6 +197,8 @@ func (a *App) installDesktopComponent(agent, component string) error {
 	err = a.callDesktopInstaller(ctx, agent, component, progress)
 	if ctx.Err() != nil {
 		err = ctx.Err()
+	} else if component == "cli" && err == nil && !a.env.FindCLI(agent) {
+		err = errors.New("命令行安装后仍无法启动")
 	}
 	a.finishInstall(op, component, err)
 	return err
@@ -202,8 +206,11 @@ func (a *App) installDesktopComponent(agent, component string) error {
 func (a *App) waitForCLIInstall(agent string) error {
 	a.installMu.Lock()
 	op := a.installations[agent]
+	// A completed or cancelled operation is history, not a dependency of
+	// this attempt. Only join a download that is still in flight.
+	busy := op != nil && op.state.Busy
 	a.installMu.Unlock()
-	if op == nil {
+	if !busy {
 		return nil
 	}
 	ticker := time.NewTicker(250 * time.Millisecond)

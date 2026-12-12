@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -83,17 +84,6 @@ type desktopReply struct {
 	ID    string        `json:"id,omitempty"`
 	State *DesktopState `json:"state,omitempty"`
 	Error string        `json:"error,omitempty"`
-}
-
-func (a *App) desktopSuccess(agent string) {
-	if a.getView().Screen != "success" {
-		return
-	}
-	v := View{Screen: "home", Agent: agent, Notice: agentName(agent) + " 已经接上，可以打开使用了。"}
-	if a.env.Running(agent) {
-		v.Note = "助手还在运行。请先保存任务并关闭它，再打开以使用新的设置。"
-	}
-	a.setView(v)
 }
 
 func DesktopEnv() (Env, error) {
@@ -332,28 +322,91 @@ func (a *App) applyDesktopCheck(st *AgentStatus, secret string) {
 	}
 }
 
-// Both a new connection and a repair must finish with the same catalog,
-// optional GUI installation and home notice before refreshing the cards.
+// New connections and repairs share model setup and recovery. Merely passing
+// the credentials check is not proof that the native menu was written.
 func (a *App) finishDesktopConnection(agent string) {
 	if a.getView().Screen != "success" {
-		a.desktopRefresh()
+		a.refreshStatus(true)
 		return
 	}
-	guiAutoStarted := false
-	if secret, ok := a.env.Configured(agent, a.origin); ok {
-		a.syncDesktopCatalog(agent, secret)
-		if a.shouldAutoInstallGUI(agent) {
-			guiAutoStarted = a.startDesktopInstall(agent, "gui") == nil
+	a.mu.Lock()
+	session := a.current
+	a.mu.Unlock()
+	secret, configured := a.env.Configured(agent, a.origin)
+	if !configured || secret == "" || session.secret != "" && (session.secret != secret || session.agent != agent) {
+		a.progress(session.ticket, -1, "failed", "AUTH_INVALID")
+		a.setView(errorView("reauth", agent))
+		a.refreshStatus(true)
+		return
+	}
+	a.setView(working(agent, "正在配置 "+agentName(agent)+" 的可用模型……"))
+	// Reserve the catalog read first. Account and GUI checks can then overlap
+	// its GET. A balance denial invalidates this exact read under connectionMu.
+	read := a.reserveDesktopRead(agent, false)
+	var shouldInstall bool
+	var checks sync.WaitGroup
+	checks.Go(func() { a.refreshStatus(true) })
+	checks.Go(func() { shouldInstall = a.shouldAutoInstallGUI(agent) })
+	fallback, catalogErr := a.loadReservedDesktopCatalogWithNotice(read, secret, true)
+	checks.Wait()
+	a.mu.Lock()
+	denied := errors.Is(catalogErr, errExpired)
+	running := false
+	for i := range a.statuses {
+		st := &a.statuses[i]
+		if st.Agent == agent {
+			running = st.Running
+			if denied && st.State == "ok" {
+				// A balance response alone cannot overturn a catalog denial.
+				st.State, st.Badge, st.Button, st.Action = "expired", "需要重新接上", "重新接上", "connect"
+			}
+			denied = denied || st.State == "disabled" || st.State == "expired" || st.State == "stopped"
 		}
 	}
-	a.desktopSuccess(agent)
-	if guiAutoStarted && a.getView().Screen == "home" {
-		a.setView(View{
-			Screen: "home", Agent: agent,
-			NoticeTone: "info", Notice: agentName(agent) + " 已接通，正在后台为你安装官方桌面版……",
-		})
+	cat := a.publishedCatalogLocked(agent)
+	a.mu.Unlock()
+
+	v := View{Screen: "home", Agent: agent}
+	name := agentName(agent)
+	problem := "MODEL_UNAVAILABLE"
+	switch {
+	case denied:
+		problem = "AUTH_INVALID"
+		v.Notice = name + " 的连接已失效或已停用，请检查账户后重新接上。"
+	case guiSyncIncomplete(catalogErr):
+		problem = "CLIENT_NOT_RELOADED"
+		v.Notice = name + " 命令行已接上。请先关闭桌面版，再从接上AI打开以同步模型。"
+	case catalogErr != nil:
+		v.Notice = name + " 已经接上，模型配置尚未同步。请稍后重试或重新选择模型。"
+	case cat == nil || !cat.Enabled || len(cat.Models) == 0:
+		v.Notice = name + " 已经接上，当前线路暂无可用模型，请检查线路与模型权限。"
+	case cat.NeedsReplacement || !catalogContainsModel(cat, cat.ActiveModel):
+		v.Notice = name + " 已经接上，请在可用模型中选择一个模型。"
+	default:
+		problem = ""
+		v.Notice = name + " 已经接上，可以打开使用了。"
 	}
-	a.desktopRefresh()
+	if problem == "" {
+		a.progress(session.ticket, 5, "done", "")
+	} else {
+		a.progress(session.ticket, -1, "failed", problem)
+		v.NoticeTone = "info"
+	}
+	if !denied && shouldInstall && a.startDesktopInstall(agent, "gui") == nil {
+		if problem == "" {
+			v.Notice = name + " 已接通，正在后台为你安装官方桌面版……"
+		} else {
+			v.Notice += "正在后台安装官方桌面版。"
+		}
+		v.NoticeTone = "info"
+	}
+	if !denied && fallback != "" {
+		v.Notice += fallback
+	}
+	if running {
+		v.Note = "助手还在运行。请先保存任务并关闭它，再打开以使用新的设置。"
+	}
+	a.setView(v)
 }
 
 // DesktopAction is called by a single worker. Only explicitly enumerated
@@ -978,6 +1031,9 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 		a.cancelDesktopInstall()
 		a.installMu.Lock()
 		pending := []chan struct{}{refreshDone}
+		for report := range a.progressReports {
+			pending = append(pending, report)
+		}
 		for _, op := range a.installations {
 			if op.state.Busy {
 				pending = append(pending, op.done)

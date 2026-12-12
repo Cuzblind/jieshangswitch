@@ -82,7 +82,7 @@ describe("home screen stability", () => {
       );
       render(<App />);
       // The first snapshot arrives long before the 3s check, as in the real app.
-      await screen.findByRole("button", { name: "检查连接 · Claude Code" });
+      await screen.findByRole("button", { name: "免费检查连接 · Claude Code" });
       await act(async () => {
         vi.advanceTimersByTime(3500);
       });
@@ -99,7 +99,7 @@ describe("home screen stability", () => {
       api.state.mockResolvedValue(fixture());
       api.action.mockResolvedValue(fixture({ toolUpdates: { checking: false, checkedAt: "2026-11-02T10:00:00Z" } }));
       render(<App />);
-      await screen.findByRole("button", { name: "检查连接 · Claude Code" });
+      await screen.findByRole("button", { name: "免费检查连接 · Claude Code" });
       await act(async () => {
         vi.advanceTimersByTime(3500);
       });
@@ -118,14 +118,14 @@ describe("home screen stability", () => {
       api.state.mockResolvedValue(fixture());
       api.action.mockResolvedValue(checked);
       render(<App />);
-      await userEvent.click(await screen.findByRole("button", { name: "检查连接 · Claude Code" }));
+      await userEvent.click(await screen.findByRole("button", { name: "免费检查连接 · Claude Code" }));
       expect(await screen.findByText("连接检查通过。")).toBeInTheDocument();
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
       await act(async () => {
         vi.advanceTimersByTime(4500);
       });
       await waitFor(() => expect(screen.queryByText("连接检查通过。")).not.toBeInTheDocument());
-      await userEvent.click(screen.getByRole("button", { name: "检查连接 · Claude Code" }));
+      await userEvent.click(screen.getByRole("button", { name: "免费检查连接 · Claude Code" }));
       expect(await screen.findByText("连接检查通过。")).toBeInTheDocument();
       await act(async () => {
         vi.advanceTimersByTime(4500);

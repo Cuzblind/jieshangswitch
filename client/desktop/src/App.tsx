@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import firstPrompt from "@/first-prompt.txt?raw";
+import { formatCompactTokens } from "@/lib/format-tokens";
+import { TestMessageDialog, testMessageIdentity } from "@/components/TestMessageDialog";
 import "@/i18n";
 import {
   ArrowLeftRight,
@@ -41,12 +44,6 @@ import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { FluidHoverHighlight } from "@/components/fluid-hover-highlight";
 import { AssistantCard } from "@/components/AssistantCard";
 import { CommandPalette } from "@/components/CommandPalette";
-import { ModelsPage } from "@/components/ModelsPage";
-import { PromptsPanel } from "@/components/PromptsPanel";
-import { McpPanel } from "@/components/McpPanel";
-import { SkillsPanel } from "@/components/SkillsPanel";
-import { SettingsPage } from "@/components/SettingsPage";
-import { UsagePage, formatCompactTokens } from "@/components/UsagePage";
 import { OperationDialog, ClientUpdateDialog } from "@/components/Dialogs";
 import { BrandIcon } from "@/components/BrandIcon";
 import { useAssistantSwitches } from "@/hooks/use-assistant-switches";
@@ -87,21 +84,28 @@ import {
   type UsageRange,
 } from "@/lib/desktop";
 
+const ModelsPage = lazy(() => import("@/components/ModelsPage").then((m) => ({ default: m.ModelsPage })));
+const PromptsPanel = lazy(() => import("@/components/PromptsPanel").then((m) => ({ default: m.PromptsPanel })));
+const McpPanel = lazy(() => import("@/components/McpPanel").then((m) => ({ default: m.McpPanel })));
+const SkillsPanel = lazy(() => import("@/components/SkillsPanel").then((m) => ({ default: m.SkillsPanel })));
+const SettingsPage = lazy(() => import("@/components/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const UsagePage = lazy(() => import("@/components/UsagePage").then((m) => ({ default: m.UsagePage })));
+
 export const agents = [
   {
     agent: "claude" as const,
     name: "Claude Code",
-    description: "整理文献、处理数据，把想法一步步做出来。",
+    description: "适合整理资料、读论文、写文档。",
   },
   {
     agent: "codex" as const,
     name: "Codex",
-    description: "OpenAI 出品，写代码、处理表格与研究中的重复工作。",
+    description: "适合写代码、分析表格、自动处理重复任务。",
   },
 ];
 
 const pages: { page: Page; icon: typeof House; title: string; subtitle: string }[] = [
-  { page: "home", icon: House, title: "你的助手，准备好就能出发", subtitle: "安装、接上、切换线路与测试对话，在这里一次完成。" },
+  { page: "home", icon: House, title: "我的助手", subtitle: "打开助手就能聊天。更换线路会改变后续用量的价格。" },
   { page: "usage", icon: BarChart3, title: "用量与日志", subtitle: "查看真实消费金额、Token 用量、年度活跃度与最近请求记录。" },
   { page: "models", icon: Cpu, title: "可用模型", subtitle: "当前线路最新可用模型清单，支持一键设为默认或复制模型 ID。" },
   { page: "skills", icon: BookOpen, title: "Skills", subtitle: "给助手装上专门的本领，比如写论文、做表格、查文献。" },
@@ -199,6 +203,7 @@ function DesktopShell() {
     }
   }
   const [pending, setPending] = useState(false);
+  const [testTarget, setTestTarget] = useState<{ agent: Agent; identity: string }>();
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
   const [diagnosticFallback, setDiagnosticFallback] = useState("");
@@ -540,6 +545,13 @@ function DesktopShell() {
   }
   async function act(action: Action, agent?: Agent, confirm = false) {
     if (busy || unavailable) return;
+    if (action === "test-chat") {
+      if (agent) setTestTarget({ agent, identity: testMessageIdentity(stateRef.current, agent) });
+      return;
+    }
+    return runAction(action, agent, confirm);
+  }
+  async function runAction(action: Action, agent?: Agent, confirm = false) {
     const launch = agent && (action === "launch" || action === "launch-gui")
       ? { action, agent } as const : undefined;
     setLaunchFeedback(launch);
@@ -681,6 +693,15 @@ function DesktopShell() {
   const current = pages.find((p) => p.page === page)!;
   const test = state?.version?.includes("-test");
   const anyConnected = !!state?.statuses?.some((s) => s.state === "ok");
+  const firstSetup = page === "home" && !!state && !anyConnected && !unavailable;
+  const repairNeeded = state?.statuses?.some((s) => ["broken", "offline", "expired", "conflict"].includes(s.state));
+  const [setupTitle, setupHelp] = installing
+    ? ["正在安装助手", "请保持接上AI 打开。如果系统询问安装权限，请先核对应用名称。"]
+    : repairNeeded
+      ? ["恢复助手连接", "在要使用的助手下点「一键修复」，按提示重新连接。"]
+      : state?.authorized
+        ? ["选择要接上的助手", "接上后会自动配置推荐模型。原来的设置会备份，随时可以恢复。"]
+        : ["先选一个助手", "用邮箱登录后回到这里，接上AI 会帮你安装并配置模型。只选一个就能开始。"];
   const claudeConnected = !!state?.statuses?.some((s) => s.agent === "claude" && s.state === "ok");
   const codexConnected = !!state?.statuses?.some((s) => s.agent === "codex" && s.state === "ok");
   const preferredSwitchAgent: Agent | undefined = codexConnected && !claudeConnected ? "codex" : undefined;
@@ -926,9 +947,9 @@ function DesktopShell() {
           <header className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0">
               <h1 className={cn(typeClass("display"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.bold }}>
-                {current.title}
+                {firstSetup ? setupTitle : current.title}
               </h1>
-              <p className={cn(typeClass("body"), "mt-1 mb-0 text-muted-foreground")}>{current.subtitle}</p>
+              <p className={cn(typeClass("body"), "mt-1 mb-0 text-muted-foreground")}>{firstSetup ? setupHelp : current.subtitle}</p>
             </div>
             {page === "home" && (
               <div className="flex items-center gap-2">
@@ -1054,6 +1075,40 @@ function DesktopShell() {
               state.tools.every((t) => t.inspected !== false && !t.cliInstalled && !t.guiInstalled);
             return (
               <>
+                {anyConnected && !dismissedStarterPrompt && (state?.today?.requests ?? 0) < 5 && (
+                  <Banner
+                    status="default"
+                    contrast="low"
+                    size="compact"
+                    dismissible
+                    dismissLabel="不再提示"
+                    onDismiss={() => {
+                      setDismissedStarterPrompt(true);
+                      try {
+                        localStorage.setItem("jieshangai:dismiss-starter-prompt", "1");
+                      } catch {
+                        /* ignore storage failures */
+                      }
+                    }}
+                  >
+                    <BannerTitle>先试一句 · 发送后按用量计费</BannerTitle>
+                    <BannerDescription>
+                      <span className="select-text">{firstPrompt.trim()}</span>
+                    </BannerDescription>
+                    <BannerActions>
+                      <BannerAction
+                        variant="secondary"
+                        disabled={busy || unavailable}
+                        onClick={() => void copy("copy-first-prompt", "首句提示词")}
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <Copy size={13} aria-hidden="true" />
+                          {copied === "首句提示词" ? "已复制，打开助手粘贴发送" : "复制首句提示词"}
+                        </span>
+                      </BannerAction>
+                    </BannerActions>
+                  </Banner>
+                )}
                 <section className="grid grid-cols-1 gap-4 md:grid-cols-2" aria-label="助手">
                   {agents.map((item) => (
                     <AssistantCard
@@ -1235,38 +1290,6 @@ function DesktopShell() {
                     </Elevated>
                   );
                 })()}
-                {anyConnected && !dismissedStarterPrompt && (state?.today?.requests ?? 0) < 5 && (
-                  <Banner
-                    status="default"
-                    contrast="low"
-                    size="compact"
-                    dismissible
-                    dismissLabel="不再提示"
-                    onDismiss={() => {
-                      setDismissedStarterPrompt(true);
-                      try {
-                        localStorage.setItem("jieshangai:dismiss-starter-prompt", "1");
-                      } catch {
-                        /* ignore storage failures */
-                      }
-                    }}
-                  >
-                    <BannerTitle>第一次打开就能直接发话</BannerTitle>
-                    <BannerDescription>
-                      推荐首句：「帮我看看当前文件夹里有哪些文件，并按类型整理成一份清单」。点「打开桌面版」直接粘贴发送，或点「打开命令行」粘贴回车即可。
-                    </BannerDescription>
-                    <BannerActions>
-                      <BannerAction
-                        variant="secondary"
-                        disabled={busy || unavailable}
-                        onClick={() => void copy("copy-first-prompt", "首句提示词")}
-                      >
-                        <Copy size={13} aria-hidden="true" />
-                        {copied === "首句提示词" ? "已复制，去粘贴回车" : "复制首句提示词"}
-                      </BannerAction>
-                    </BannerActions>
-                  </Banner>
-                )}
               </>
             );
           })()}
@@ -1277,98 +1300,115 @@ function DesktopShell() {
             </p>
           )}
 
-          {page === "usage" && (
-            <UsagePage
-              usage={state?.usage}
-              range={usageRange}
-              loading={usageLoading}
-              anyConnected={anyConnected}
-              onRangeChange={(nextRange) => void loadUsage(nextRange)}
-              onRefresh={() => void loadUsage(usageRange)}
-              onGoHome={() => go("home")}
-            />
-          )}
-          {page === "models" && (() => {
-            const panelStatus = state?.statuses?.find((s) => s.agent === panelAgent);
-            return (
-              <ModelsPage
+          <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">正在打开{current.title}…</p>}>
+            {page === "usage" && (
+              <UsagePage
+                usage={state?.usage}
+                range={usageRange}
+                loading={usageLoading}
+                anyConnected={anyConnected}
+                onRangeChange={(nextRange) => void loadUsage(nextRange)}
+                onRefresh={() => void loadUsage(usageRange)}
+                onGoHome={() => go("home")}
+              />
+            )}
+            {page === "models" && (() => {
+              const panelStatus = state?.statuses?.find((s) => s.agent === panelAgent);
+              return (
+                <ModelsPage
+                  key={panelAgent}
+                  agent={panelAgent}
+                  catalog={state?.catalogs?.[panelAgent]}
+                  connected={panelAgentConnected}
+                  loading={catalogLoading}
+                  busy={busy || unavailable}
+                  feedback={switches.forAgent(panelAgent)}
+                  onRetry={() => switches.retry(panelAgent)}
+                  activeTier={panelStatus?.tier}
+                  tiers={panelStatus?.tiers}
+                  tierLocked={panelStatus?.tierLocked}
+                  tierLockReason={panelStatus?.tierLockReason}
+                  onRefresh={() => void loadPanel("models", panelAgent)}
+                  onGoHome={() => go("home")}
+                  onOpenPricing={() => void act("open-pricing")}
+                  onSwitchTier={(tier) => void switches.run(panelAgent, { kind: "tier", tier })}
+                  onSelectModel={(model, mode) => void switches.run(panelAgent, { kind: "model", model, mode })}
+                  onSelectDesktopModel={(model, tier) =>
+                    void switches.run(panelAgent, { kind: "model", mode: "desktop", model, tier })
+                  }
+                />
+              );
+            })()}
+            {page === "skills" && (
+              <SkillsPanel
                 key={panelAgent}
                 agent={panelAgent}
-                catalog={state?.catalogs?.[panelAgent]}
-                connected={panelAgentConnected}
-                loading={catalogLoading}
-                busy={busy || unavailable}
-                feedback={switches.forAgent(panelAgent)}
-                onRetry={() => switches.retry(panelAgent)}
-                activeTier={panelStatus?.tier}
-                tiers={panelStatus?.tiers}
-                tierLocked={panelStatus?.tierLocked}
-                tierLockReason={panelStatus?.tierLockReason}
-                onRefresh={() => void loadPanel("models", panelAgent)}
+                skills={state?.skills?.[panelAgent] ?? []}
+                busy={busy}
+                run={runSkill}
+                catalog={state?.skillCatalog}
+                catalogLoading={skillCatalogLoading}
+                catalogError={skillCatalogError}
+                connected={anyConnected}
+                onRefreshCatalog={() => void loadSkillCatalog(panelAgent)}
+                onRecharge={() => void act("recharge")}
                 onGoHome={() => go("home")}
-                onOpenPricing={() => void act("open-pricing")}
-                onSwitchTier={(tier) => void switches.run(panelAgent, { kind: "tier", tier })}
-                onSelectModel={(model, mode) => void switches.run(panelAgent, { kind: "model", model, mode })}
-                onSelectDesktopModel={(model, tier) =>
-                  void switches.run(panelAgent, { kind: "model", mode: "desktop", model, tier })
-                }
               />
-            );
-          })()}
-          {page === "skills" && (
-            <SkillsPanel
-              key={panelAgent}
-              agent={panelAgent}
-              skills={state?.skills?.[panelAgent] ?? []}
-              busy={busy}
-              run={runSkill}
-              catalog={state?.skillCatalog}
-              catalogLoading={skillCatalogLoading}
-              catalogError={skillCatalogError}
-              connected={anyConnected}
-              onRefreshCatalog={() => void loadSkillCatalog(panelAgent)}
-              onRecharge={() => void act("recharge")}
-              onGoHome={() => go("home")}
-            />
-          )}
-          {page === "mcp" && (
-            <McpPanel
-              key={panelAgent}
-              agent={panelAgent}
-              servers={state?.mcp?.[panelAgent] ?? []}
-              busy={busy}
-              claudeRunning={panelAgent === "claude" && !!state?.statuses?.find((s) => s.agent === "claude")?.running}
-              run={runMcp}
-            />
-          )}
-          {page === "prompts" && (
-            <PromptsPanel
-              key={panelAgent}
-              agent={panelAgent}
-              prompts={state?.prompts?.[panelAgent] ?? []}
-              busy={busy}
-              run={runPrompt}
-            />
-          )}
-          {page === "settings" && (
-            <SettingsPage
-              mode={mode}
-              setMode={setMode}
-              state={state}
-              availableVersion={availableVersion}
-              clientChecking={clientChecking}
-              clientUpdating={clientUpdating}
-              installing={installing}
-              disabled={busy || unavailable}
-              reportCopied={copied === "诊断信息"}
-              onClientUpdate={() => void checkClientUpdate()}
-              onToolUpdates={() => void act("check-updates")}
-              onCopyReport={() => void copy("copy-report", "诊断信息")}
-              onRestore={() => void act("restore")}
-            />
-          )}
+            )}
+            {page === "mcp" && (
+              <McpPanel
+                key={panelAgent}
+                agent={panelAgent}
+                servers={state?.mcp?.[panelAgent] ?? []}
+                busy={busy}
+                claudeRunning={panelAgent === "claude" && !!state?.statuses?.find((s) => s.agent === "claude")?.running}
+                run={runMcp}
+              />
+            )}
+            {page === "prompts" && (
+              <PromptsPanel
+                key={panelAgent}
+                agent={panelAgent}
+                prompts={state?.prompts?.[panelAgent] ?? []}
+                busy={busy}
+                run={runPrompt}
+              />
+            )}
+            {page === "settings" && (
+              <SettingsPage
+                mode={mode}
+                setMode={setMode}
+                state={state}
+                availableVersion={availableVersion}
+                clientChecking={clientChecking}
+                clientUpdating={clientUpdating}
+                installing={installing}
+                disabled={busy || unavailable}
+                reportCopied={copied === "诊断信息"}
+                onClientUpdate={() => void checkClientUpdate()}
+                onToolUpdates={() => void act("check-updates")}
+                onCopyReport={() => void copy("copy-report", "诊断信息")}
+                onRestore={() => void act("restore")}
+              />
+            )}
+          </Suspense>
         </div>
       </main>
+      {testTarget && (
+        <TestMessageDialog
+          agent={testTarget.agent}
+          state={state}
+          identity={testTarget.identity}
+          disabled={busy || unavailable || switching}
+          onClose={() => setTestTarget(undefined)}
+          onSend={() => {
+            setTestTarget(undefined);
+            if (testMessageIdentity(stateRef.current, testTarget.agent) === testTarget.identity) {
+              void runAction("test-chat", testTarget.agent);
+            }
+          }}
+        />
+      )}
 
       {toastMessage && (
         <div className="desktop-toast fixed right-5 bottom-5 z-40 w-[min(26rem,calc(100vw-2.5rem))]">

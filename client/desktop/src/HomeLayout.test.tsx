@@ -280,6 +280,41 @@ describe("home layout", () => {
     expect(within(codex).getByText("可升级 CLI 0.9.0 · 桌面 2.2.0")).toBeInTheDocument();
   });
 
+  it.each([true, false])("retries the whole authorized setup after an interrupted install (cancelled=%s)", async (cancelled) => {
+    const state = fixture({
+      authorized: true,
+      statuses: [{ agent: "codex", name: "Codex", state: "nocli", badge: "未安装" }],
+      tools: [tool({ agent: "codex", cliInstalled: false, guiInstalled: false })],
+      installTasks: [{ agent: "codex", busy: false, cancelled, error: cancelled ? undefined : "下载失败", line: "未完成" }],
+    });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Codex" }));
+    await userEvent.click(await card.findByRole("button", { name: "重试安装并接上 · Codex" }));
+    expect(api.action).toHaveBeenCalledWith("connect", "codex", false);
+    expect(card.getByRole("button", { name: "仅安装 · Codex" })).toBeVisible();
+    expect(card.queryByRole("button", { name: "重试安装" })).toBeNull();
+  });
+
+  it.each(["claude", "codex"] as const)("connects %s with one action, keeping the chosen assistant through authorization", async (agent) => {
+    const name = agent === "claude" ? "Claude Code" : "Codex";
+    const fresh = fixture({
+      authorized: false,
+      statuses: [{ agent, name, state: "nocli", badge: "未安装" }],
+      tools: [tool({ agent, cliInstalled: false, guiInstalled: false })],
+    });
+    api.state.mockResolvedValue(fresh);
+    api.action.mockResolvedValue({ ...fresh, authorized: true });
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name }));
+    await userEvent.click(await card.findByRole("button", { name: /登录并安装/ }));
+    expect(api.action).toHaveBeenCalledWith("switch-account", agent, false);
+    await userEvent.click(await card.findByRole("button", { name: /安装并接上/ }));
+    expect(api.action).toHaveBeenCalledWith("connect", agent, false);
+    expect(api.action.mock.calls.map(([a]) => a)).toEqual(["switch-account", "connect"]);
+  });
+
   it("recommends Claude Code and hides disabled launch/check buttons before installation", async () => {
     api.state.mockResolvedValue(
       fixture({
@@ -295,15 +330,15 @@ describe("home layout", () => {
       }),
     );
     render(<App />);
-    await screen.findByRole("button", { name: "安装应用 · Claude Code" });
+    await screen.findByRole("button", { name: "登录并安装 · Claude Code" });
     const claude = await screen.findByRole("article", { name: "Claude Code" });
     const codex = screen.getByRole("article", { name: "Codex" });
     expect(within(claude).getByText("推荐先装")).toBeInTheDocument();
     expect(within(codex).queryByText("推荐先装")).not.toBeInTheDocument();
     expect(within(claude).queryByRole("button", { name: /打开桌面版/ })).not.toBeInTheDocument();
     expect(within(claude).queryByRole("button", { name: /检查连接/ })).not.toBeInTheDocument();
-    expect(within(claude).getByRole("button", { name: "安装应用 · Claude Code" })).toHaveClass("primary");
-    expect(within(codex).getByRole("button", { name: "安装应用 · Codex" })).not.toHaveClass("primary");
+    expect(within(claude).getByRole("button", { name: "登录并安装 · Claude Code" })).toHaveClass("primary");
+    expect(within(codex).getByRole("button", { name: "登录并安装 · Codex" })).not.toHaveClass("primary");
   });
 
   it("keeps downloading CTA text visible and deduplicates install failure alerts", async () => {

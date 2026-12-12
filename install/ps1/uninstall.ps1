@@ -541,7 +541,8 @@ function Invoke-RelayUninstall {
   $entries = Read-Manifest $root
   $recordedOrigin = ''
   if (Test-Path -LiteralPath $manifest -PathType Leaf) {
-    foreach ($line in [IO.File]::ReadLines($manifest)) {
+    # Close the reader before replacing or deleting the manifest on Windows.
+    foreach ($line in [IO.File]::ReadAllLines($manifest)) {
       if ($line.StartsWith($script:ClaudeOriginPrefix, [StringComparison]::Ordinal)) {
         $recordedOrigin = $line.Substring($script:ClaudeOriginPrefix.Length)
         break

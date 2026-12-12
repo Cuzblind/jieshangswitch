@@ -64,6 +64,14 @@ export function DesktopModelPicker({
 
   const models = useMemo(() => getDesktopCompatibleModels(catalog), [catalog]);
   const selected = models.find((m) => m.id === catalog.desktop_model);
+  // Choose only from this tier's desktop-compatible, visible models. An existing
+  // choice or pending write belongs to the user, even if the catalog has changed.
+  const candidates = models.filter((model) => model.visibility !== "hide");
+  const recommended = !catalog.desktop_model && !catalog.gui_model_pending && !feedback
+    ? candidates.find((model) => model.id === catalog.default_model)
+      ?? candidates.find((model) => model.id === catalog.claude_slots?.sonnet)
+      ?? candidates.find((model) => model.is_recommended)
+    : undefined;
   const term = query.trim().toLowerCase();
   const matches = useMemo(
     () =>
@@ -115,23 +123,42 @@ export function DesktopModelPicker({
         )}
       </div>
 
-      <div className="flex min-w-0 items-baseline justify-between gap-2">
-        <div
-          className={cn(
-            typeClass("body"),
-            "min-w-0 break-words",
-            selected ? "text-foreground" : "text-muted-foreground",
-          )}
-          style={{ fontVariationSettings: selected ? fontWeights.semibold : fontWeights.normal }}
-        >
-          {selected?.display_name || selected?.id || (models.length ? "尚未选择默认模型" : "本档暂无兼容模型")}
+      {recommended ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <p className={cn(typeClass("body"), "m-0 break-words")}>{recommended.display_name || recommended.id}</p>
+            <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>
+              {formatModelPrice(recommended) || "发送消息后按实际用量计费"}
+            </p>
+          </div>
+          <Button
+            size="compact" variant="secondary" disabled={disabled}
+            aria-label={`使用推荐模型 ${recommended.display_name || recommended.id}`}
+            onClick={() => onSelect(recommended.id)}
+          >
+            使用推荐模型
+          </Button>
         </div>
-        {selected?.display_name && selected.display_name !== selected.id && (
-          <span className={cn(typeClass("micro"), "shrink-0 truncate font-mono text-muted-foreground")}>
-            {selected.id}
-          </span>
-        )}
-      </div>
+      ) : (
+        <div className="flex min-w-0 items-baseline justify-between gap-2">
+          <div
+            className={cn(
+              typeClass("body"),
+              "min-w-0 break-words",
+              selected ? "text-foreground" : "text-muted-foreground",
+            )}
+            style={{ fontVariationSettings: selected ? fontWeights.semibold : fontWeights.normal }}
+          >
+            {selected?.display_name || selected?.id || (models.length ? "尚未选择默认模型" : "本档暂无兼容模型")}
+          </div>
+          {selected?.display_name && selected.display_name !== selected.id && (
+            <span className={cn(typeClass("micro"), "shrink-0 truncate font-mono text-muted-foreground")}>
+              {selected.id}
+            </span>
+          )}
+        </div>
+
+      )}
 
       {models.length === 0 && (
         <p className={cn(typeClass("micro"), "m-0 text-muted-foreground")}>

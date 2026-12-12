@@ -144,6 +144,7 @@ type App struct {
 	seenTickets           map[string]bool
 	installMu             sync.Mutex
 	installations         map[string]*desktopInstallation
+	progressReports       map[chan struct{}]struct{} // guarded by installMu, drained on desktop exit
 	updateMu              sync.Mutex
 	toolUpdates           UpdateCheckState
 	connectionMu          sync.Mutex // serializes connection changes and admission of remote results
