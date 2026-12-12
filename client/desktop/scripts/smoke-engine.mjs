@@ -21,6 +21,7 @@ const models = {
   codexAlternative: "gpt-5-mini",
 };
 const sandbox = mkdtempSync(join(tmpdir(), "jieshangai-engine-smoke-"));
+const windowsProbe = join(sandbox, "bin", "powershell.exe");
 const blockedRequests = [];
 const goEnv = {
   ...process.env, CGO_ENABLED: "0", GOENV: "off", GOFLAGS: "", GOOS: "", GOARCH: "",
@@ -259,15 +260,12 @@ function executable(file, content) {
 function windowsStubs(binDir, childEnv) {
   const realRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
   assert.ok(realRoot, "Windows smoke needs SystemRoot for the bundled configuration scripts");
-  const fakeRoot = join(sandbox, "windows");
   const stubSource = join(sandbox, "windows-stub.go");
-  const probePath = join(fakeRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  mkdirSync(dirname(probePath), { recursive: true });
   // Forward only the bundled connection/restore file invocations to the real
   // PowerShell. Appx and workspace probes see synthetic facts and installation
   // commands are refused. Using an EXE also keeps Go's Windows PATH lookup local.
   fixture(stubSource, `package main
-import ("encoding/json"; "fmt"; "os"; "os/exec"; "path/filepath"; "strings")
+import ("encoding/json"; "errors"; "fmt"; "net"; "os"; "os/exec"; "path/filepath"; "strings"; "syscall"; "time")
 func main() {
   switch strings.ToLower(filepath.Base(os.Args[0])) {
   case "claude.exe", "codex.exe":
@@ -278,6 +276,17 @@ func main() {
   }
   args := os.Args[1:]
   switch {
+  case len(args) == 2 && args[0] == "smoke-loopback":
+    conn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", args[1]), 5*time.Second)
+    if err != nil {
+      var errno syscall.Errno
+      errors.As(err, &errno)
+      fmt.Fprintf(os.Stderr, "[smoke] Windows sandbox loopback failed: %T errno=%d\\n", err, errno)
+      os.Exit(1)
+    }
+    conn.Close()
+    fmt.Println("[smoke] Windows sandbox TCP loopback OK")
+    return
   case len(args) == 4 && args[2] == "-Command" && strings.Contains(args[3], "Get-AppxPackage -Name"):
     path := filepath.Join(os.Getenv("RELAY_HOME"), "windows-fixture", "ClaudeSmoke.exe")
     if strings.Contains(args[3], "OpenAI.Codex") {
@@ -291,8 +300,7 @@ func main() {
   case len(args) == 6 && args[4] == "-File" && filepath.Dir(args[5]) == os.Getenv("TEMP") &&
       strings.HasPrefix(filepath.Base(args[5]), "jieshangai-") &&
       (os.Getenv("RELAY_SKIP_CLI") == "1" || os.Getenv("RELAY_CONFIRM") == "1"):
-    root := os.Getenv("SMOKE_WINDOWS_ROOT")
-    _ = os.Setenv("SystemRoot", root)
+    root := os.Getenv("SystemRoot")
     _ = os.Setenv("PATH", os.Getenv("PATH")+";"+filepath.Join(root,"System32"))
     command := exec.Command(filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), args...)
     command.Stdout, command.Stderr = os.Stdout, os.Stderr
@@ -306,11 +314,15 @@ func main() {
   os.Exit(1)
 }
 `);
-  execFileSync("go", ["build", "-o", probePath, stubSource], { env: goEnv, stdio: "inherit" });
-  for (const name of [...agents, "tasklist"]) copyFileSync(probePath, join(binDir, `${name}.exe`));
-  childEnv.SystemRoot = fakeRoot;
-  childEnv.SMOKE_WINDOWS_ROOT = realRoot;
+  execFileSync("go", ["build", "-o", windowsProbe, stubSource], { env: goEnv, stdio: "inherit" });
+  for (const name of [...agents, "tasklist"]) copyFileSync(windowsProbe, join(binDir, `${name}.exe`));
+  // Winsock loads providers under SystemRoot even for loopback. Redirect only
+  // the engine's PowerShell lookup, never the process-wide Windows directory.
+  childEnv.SystemRoot = realRoot;
+  childEnv.windir = realRoot;
   childEnv.PATHEXT = ".EXE";
+  execFileSync(windowsProbe, ["smoke-loopback", String(server.address().port)],
+    { cwd: sandbox, env: childEnv, stdio: "inherit" });
 }
 
 function sandboxEnvironment(origin) {
@@ -433,7 +445,7 @@ function startEngine(engineBin, env) {
   const killWindowsTree = () => {
     if (!child.pid) return;
     try {
-      execFileSync(join(env.SMOKE_WINDOWS_ROOT, "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"],
+      execFileSync(join(env.SystemRoot, "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"],
         { stdio: "ignore", timeout: 5000, windowsHide: true });
     } catch {
       child.kill("SIGKILL");
@@ -515,7 +527,8 @@ async function main() {
   const origin = `http://127.0.0.1:${port}`;
   console.log(`[smoke] mock gateway listening on ${origin}`);
   const engineBin = join(sandbox, isWin ? "jieshangai-engine.exe" : "jieshangai-engine");
-  const ldflags = `-X=main.version=0.2.0-smoke -X=jieshangai/client/runtime.TestOrigin=${origin}`;
+  let ldflags = `-X=main.version=0.2.0-smoke -X=jieshangai/client/runtime.TestOrigin=${origin}`;
+  if (isWin) ldflags += ` "-X=jieshangai/client/runtime.testPowerShell=${windowsProbe}"`;
   execFileSync("go", ["build", "-buildvcs=false", "-ldflags", ldflags, "-o", engineBin, "./cmd/jieshangai-engine"],
     { cwd: runtimeDir, stdio: "inherit", env: goEnv });
   console.log(`[smoke] built isolated engine binary: ${engineBin}`);
@@ -528,10 +541,12 @@ async function main() {
   const call = (action, agent, fields = {}) => request({ action, agent, ...fields });
   let ticketNumber = 0;
   async function connect(agent) {
+    const { claims, checks } = state;
     const desktop = await call("connect-ticket", agent, { ticket: `smoke_${agent}_ticket_${++ticketNumber}` });
     assertInstallIsolation(desktop);
     const status = desktop.statuses.find(item => item.agent === agent);
-    assert.equal(status?.state, "ok", `expected ${agent} connected, got ${JSON.stringify(desktop.view)}`);
+    assert.equal(status?.state, "ok", `expected ${agent} connected, screen=${desktop.view?.screen} kind=${desktop.view?.kind} ` +
+      `claims=${state.claims - claims} modelChecks=${state.checks - checks} blockedRequests=${blockedRequests.length}`);
     return desktop;
   }
 

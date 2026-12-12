@@ -9,6 +9,21 @@ import (
 	"testing"
 )
 
+func TestPowerShellOverrideRequiresTestBuild(t *testing.T) {
+	oldOrigin, oldShell := TestOrigin, testPowerShell
+	t.Cleanup(func() { TestOrigin, testPowerShell = oldOrigin, oldShell })
+	TestOrigin, testPowerShell = "", ""
+	systemShell := powershell()
+	testPowerShell = filepath.Join(t.TempDir(), "fixture shell.exe")
+	if powershell() != systemShell {
+		t.Fatal("production build accepted a smoke PowerShell override")
+	}
+	TestOrigin = "http://127.0.0.1:1"
+	if powershell() != testPowerShell {
+		t.Fatal("smoke build fell back to system PowerShell")
+	}
+}
+
 // A root spelled with forward slashes used to put absolute keys in the manifest:
 // restore matched nothing, kept the secret in settings.json and still exited 0.
 func TestRestoreWorksWhenHomeUsesForwardSlashes(t *testing.T) {

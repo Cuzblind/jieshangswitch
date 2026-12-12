@@ -35,7 +35,14 @@ func hidden(cmd *exec.Cmd) *exec.Cmd {
 	return cmd
 }
 
+// Linked only into the isolated smoke binary. The sandbox must leave
+// SystemRoot intact so Windows can load the system Winsock providers.
+var testPowerShell string
+
 func powershell() string {
+	if TestOrigin != "" && testPowerShell != "" {
+		return testPowerShell
+	}
 	p := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	if _, err := os.Stat(p); err == nil {
 		return p
