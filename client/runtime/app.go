@@ -31,6 +31,7 @@ var uiFS embed.FS
 // View is what the page renders. Only user-facing copy lives here: never
 // secrets, origins, paths or raw errors.
 type View struct {
+	guiSwitch    *guiSwitchRequest // private authorization challenge, never serialized
 	Screen       string            `json:"screen"`
 	Agent        string            `json:"agent,omitempty"`
 	Name         string            `json:"name,omitempty"`
@@ -153,6 +154,8 @@ type App struct {
 	secret           string
 	origin           string
 	view             View
+	pickerWatch      *claudePickerWatch
+	failedSeal       string
 	statuses         []AgentStatus
 	balance          *Balance
 	walletAgent      string
@@ -337,6 +340,7 @@ func (a *App) snapshot() snapshot {
 
 func (a *App) setView(v View) {
 	a.mu.Lock()
+	a.cancelPickerLocked()
 	a.view = v
 	a.mu.Unlock()
 }

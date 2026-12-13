@@ -40,7 +40,8 @@ export function TestMessageDialog({
         {ready && (
           <div className="mt-3 space-y-1 rounded-lg bg-surface-2 px-3 py-2 text-sm">
             <p>付费方 · {state?.workspace?.kind === "team" ? state.workspace.label || "团队" : "个人账户"}</p>
-            <p className="break-words">当前配置 · {model || "发送前读取当前模型"}</p>
+            <p className="break-words">{agent === "claude" ? "命令行模型" : "当前配置"} · {model || "发送前读取当前模型"}</p>
+            {agent === "claude" && <p>这项测试无法确认 Claude 桌面版是否已加载模型。</p>}
           </div>
         )}
         <div className="mt-5 flex justify-end gap-2">

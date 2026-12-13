@@ -103,5 +103,12 @@ export function useAssistantSwitches(state: DesktopState | undefined, blocked: b
     const entry = forAgent(agent);
     if (entry?.phase === "error") void run(agent, entry.choice, entry.operation);
   }
-  return { forAgent, run, retry, switching: switchPending(forAgent("claude")) || switchPending(forAgent("codex")) };
+  function finishDesktopSync(next: DesktopState) {
+    const entry = forAgent("claude");
+    if (entry?.phase !== "error" || entry.operation !== "sync-catalog") return;
+    if (scopeOf(next) !== scope || next.view.screen !== "home" || next.view.agent !== "claude") return;
+    if (!next.catalogs?.claude?.gui_model_synced || next.catalogs.claude.gui_model_pending) return;
+    setEntries((current) => current.claude === entry ? { ...current, claude: undefined } : current);
+  }
+  return { forAgent, run, retry, finishDesktopSync, switching: switchPending(forAgent("claude")) || switchPending(forAgent("codex")) };
 }

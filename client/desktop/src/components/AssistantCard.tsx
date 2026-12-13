@@ -326,7 +326,10 @@ export function AssistantCard({
   const switching = switchPending(feedback);
   const recovering = feedback?.phase !== "done" && (feedback?.operation === "check-tier" || feedback?.operation === "sync-catalog");
   const currentCatalog = state?.catalogs?.[agent];
-  const unknownTier = recovering && feedback?.choice.kind === "tier" && !(feedback.operation === "sync-catalog" && currentCatalog?.gui_model_pending);
+  // A confirmed tier with only a pending GUI write can finish syncing at launch.
+  // This is also where the engine can ask before replacing an old configuration.
+  const blockDesktop = recovering && !(feedback.operation === "sync-catalog" && currentCatalog?.gui_model_pending);
+  const unknownTier = blockDesktop && feedback?.choice.kind === "tier";
   const catalog = unknownTier ? undefined : currentCatalog ?? (switching ? feedback?.previousCatalog : undefined);
   useEffect(() => {
     setDesktopPickerOpen(false);
@@ -429,7 +432,7 @@ export function AssistantCard({
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-2">
                     <Badge variant="dot" color={statusBadgeColor(s?.state, checking)} size="compact">
-                      {checking ? "正在检测" : (s?.badge ?? "正在检测")}
+                      {checking ? "正在检测" : agent === "claude" && ready ? "账户已连接" : (s?.badge ?? "正在检测")}
                     </Badge>
 
                   </div>
@@ -454,7 +457,7 @@ export function AssistantCard({
               </Button>
             )}
             {desktopReady && (() => {
-              const needsPick = agent === "claude" && !!catalog && !catalog.desktop_model && !recovering;
+              const needsPick = agent === "claude" && !!catalog && !catalog.desktop_model && !blockDesktop;
               const canPick = needsPick && desktopModels.length > 0 && !!onSelectModel;
               const noCompatible = needsPick && desktopModels.length === 0;
               return (
@@ -463,7 +466,7 @@ export function AssistantCard({
                   variant="primary"
                   leadingIcon={Play}
                   title={noCompatible ? "当前线路暂无兼容的桌面模型，请先切换线路或打开命令行" : undefined}
-                  disabled={off || !!task?.busy || (agent === "claude" && (!!recovering || noCompatible))}
+                  disabled={off || !!task?.busy || (agent === "claude" && (blockDesktop || noCompatible))}
                   onClick={() => (canPick ? setDesktopPickerOpen(true) : act("launch-gui", agent))}
                 >
                   {canPick ? "先选桌面模型" : "打开桌面版"}
@@ -885,7 +888,7 @@ export function AssistantCard({
                     variant="ghost"
                     size="compact"
                     leadingIcon={MessageSquare}
-                    title="发送一条极短真实对话验证模型响应（产生微量扣费）"
+                    title={agent === "claude" ? "仅测试命令行模型的响应，按实际用量计费" : "发送一条极短真实对话验证模型响应（产生微量扣费）"}
                     disabled={off || (!!task?.busy && !cliUsableWhileGuiInstalls) || disabled}
                     onClick={() => act("test-chat", agent)}
                   >

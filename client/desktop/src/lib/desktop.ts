@@ -140,9 +140,9 @@ export interface View {
   secondAction?: string;
   busy?: boolean;
   cancellable?: boolean;
-  // One-line success message shown as a self-dismissing toast, never a dialog.
+  // Warnings and errors stay visible when the launched app takes focus.
   notice?: string;
-  noticeTone?: "info" | "success";
+  noticeTone?: "info" | "success" | "warning" | "error";
   switchStatus?: "done" | "retry" | "check-tier" | "sync-catalog";
 }
 export interface TierOption {

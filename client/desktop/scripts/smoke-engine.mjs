@@ -620,10 +620,10 @@ async function main() {
 
     // Strict /v1/models check + real test-chat message probe
     const stCheck = await request({ action: "check", agent: "claude" });
-    assert.equal(stCheck.view?.notice, "连接检查通过。");
+    assert.match(stCheck.view?.notice ?? "", /^模型目录连接检查通过/);
     assert.ok(state.checks >= 1);
     const stChat = await request({ action: "test-chat", agent: "claude" });
-    assert.ok(stChat.view?.notice?.includes("对话已通"), `expected Claude chat probe pass notice, got ${stChat.view?.notice}`);
+    assert.ok(stChat.view?.notice?.startsWith("命令行模型对话已通"), `expected Claude chat probe pass notice, got ${stChat.view?.notice}`);
     const codexChat = await call("test-chat", "codex");
     assert.match(codexChat.view?.notice ?? "", /对话已通/);
     assert.deepEqual(state.chatCalls, { claude: 1, codex: 1 });

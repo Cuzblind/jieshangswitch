@@ -88,7 +88,7 @@ export function DesktopModelPicker({
     setOpen(true);
   }
 
-  const synced = catalog.gui_model_synced && !catalog.gui_model_pending;
+  const written = !!selected && catalog.gui_model_synced && !catalog.gui_model_pending;
   const actionLabel = !selected ? "选择模型" : models.length > 1 ? "更换模型" : "查看清单";
 
   return (
@@ -102,14 +102,15 @@ export function DesktopModelPicker({
           {models.length > 0 && (
             <span
               role="status"
+              title={written ? "清单已写入本机配置。实际加载的模型请在 Claude 桌面版中查看。" : undefined}
               className={cn(
                 typeClass("micro"),
                 "rounded bg-background px-1.5 py-0.5 tabular-nums ring-1 ring-border/70",
-                synced ? "text-muted-foreground" : "text-foreground",
+                written ? "text-muted-foreground" : "text-foreground",
               )}
             >
-              {synced
-                ? `已同步 ${models.length} 款`
+              {written
+                ? `已写入 ${models.length} 款`
                 : pendingSyncAction
                   ? `本档可用 ${models.length} 款`
                   : `本档可用 ${models.length} 款 · 待同步`}
@@ -207,7 +208,7 @@ export function DesktopModelPicker({
           <DialogHeader>
             <DialogTitle>{tierLabel ? `${tierLabel}线路` : "当前线路"} · 桌面模型</DialogTitle>
             <DialogDescription>
-              本档共 {models.length} 款支持桌面版。默认模型用于新对话，其余可在 Claude 桌面版中随时切换。
+              本档可写入 {models.length} 款模型。Claude 桌面版加载清单后，新对话会使用所选的默认模型。
             </DialogDescription>
           </DialogHeader>
           <label className="flex shrink-0 items-center gap-2 rounded-md border border-[var(--control-border)] bg-background px-3 py-2 focus-within:ring-2 focus-within:ring-ring">

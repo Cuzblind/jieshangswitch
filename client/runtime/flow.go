@@ -42,6 +42,8 @@ type Env struct {
 	InspectTools        func()
 	InspectToolsContext func(context.Context)
 	inspectGUIContext   func(context.Context, string)
+	guiRunning          func(string) bool
+	watchClaudePicker   bool
 	InvalidateTools     func(string)
 	WorkspaceCheck      func(context.Context, bool, bool) error
 	CheckToolUpdates    func(context.Context) error
@@ -394,15 +396,15 @@ func cloneDesktopCatalog(cat *DesktopCatalogPayload) *DesktopCatalogPayload {
 	return &cp
 }
 
-func (a *App) writeDesktopCatalog(agent, secret string, cat *DesktopCatalogPayload) (string, error) {
+func (a *App) writeDesktopCatalog(agent, secret string, cat *DesktopCatalogPayload, opts guiWriteOptions) (string, error) {
 	prefs := loadConnectionModelPrefs(agent, a.origin, secret)
-	return a.writeDesktopCatalogWithPrefs(agent, secret, cat, &prefs, true)
+	return a.writeDesktopCatalogWithPrefs(agent, secret, cat, &prefs, true, opts)
 }
 
 // A failed GUI write can follow a successful CLI write. Keep the desired
 // selection and retry the GUI independently on the next explicit launch.
-func (a *App) syncClaudeGUI(secret string, snapshot, gui *DesktopCatalogPayload, prefs *modelPrefs, persist bool) error {
-	err := a.syncGUIModels("claude", secret, gui)
+func (a *App) syncClaudeGUI(secret string, snapshot, gui *DesktopCatalogPayload, prefs *modelPrefs, persist bool, opts guiWriteOptions) error {
+	err := a.syncGUIModels("claude", secret, gui, opts)
 	snapshot.GUIModelPending = err != nil
 	snapshot.GUIModelSynced = err == nil && gui.Enabled && gui.DefaultModel != ""
 	syncedTier := ""
@@ -423,21 +425,44 @@ func (a *App) syncClaudeGUI(secret string, snapshot, gui *DesktopCatalogPayload,
 
 var errGUIModels = errors.New("桌面版模型清单未同步，请检查配置权限后重试。")
 
-func (a *App) syncGUIModels(agent, secret string, cat *DesktopCatalogPayload) error {
-	if err := a.env.SyncGUIModels(agent, a.origin, secret, cat); err != nil {
-		if errors.Is(err, errGUIInUse) {
-			return errGUIInUse
+func (a *App) syncGUIModels(agent, secret string, cat *DesktopCatalogPayload, opts guiWriteOptions) error {
+	var err error
+	if a.env.SyncGUIModels != nil {
+		err = a.env.SyncGUIModels(agent, a.origin, secret, cat)
+	} else {
+		err = configureDesktopProfile(agent, a.origin, secret, cat, a.env.guiRunning, opts)
+	}
+	if err == nil {
+		return nil
+	}
+	// Do not forward filesystem errors, raw config or credential data to IPC.
+	if safe := guiSyncError(err); safe != nil {
+		return safe
+	}
+	return errGUIModels
+}
+
+func guiSyncError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var conflict *guiSwitchRequest
+	if errors.As(err, &conflict) {
+		return conflict
+	}
+	for _, safe := range []error{errGUIInUse, errGUIModels, errGUIAmbiguous, errGUIManaged, errGUIUnsafe, errGUIChanged} {
+		if errors.Is(err, safe) {
+			return safe
 		}
-		return errGUIModels
 	}
 	return nil
 }
 
 func guiSyncIncomplete(err error) bool {
-	return errors.Is(err, errGUIInUse) || errors.Is(err, errGUIModels)
+	return guiSyncError(err) != nil
 }
 
-func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCatalogPayload, prefs *modelPrefs, persistFallback bool) (string, error) {
+func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCatalogPayload, prefs *modelPrefs, persistFallback bool, opts guiWriteOptions) (string, error) {
 	switch agent {
 	case "claude":
 		if !cat.Enabled || len(cat.Models) == 0 {
@@ -450,7 +475,7 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 					return "", err
 				}
 			}
-			return "", a.syncClaudeGUI(secret, cat, cat, prefs, persistFallback)
+			return "", a.syncClaudeGUI(secret, cat, cat, prefs, persistFallback, opts)
 		}
 		sel := resolveClaudeSelection(cat, *prefs)
 		fallbackMsg := ""
@@ -496,7 +521,7 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 			// Claude uses the first entry as its default. Clear a stale menu until chosen.
 			guiCat.Models = nil
 		}
-		return fallbackMsg, a.syncClaudeGUI(secret, cat, &guiCat, prefs, persistFallback)
+		return fallbackMsg, a.syncClaudeGUI(secret, cat, &guiCat, prefs, persistFallback, opts)
 	case "codex":
 		if !cat.Enabled || len(cat.Models) == 0 {
 			if err := paths().WriteCodex(core.CodexOpts{

@@ -108,6 +108,7 @@ func DesktopEnv() (Env, error) {
 	e.WorkspaceCheck = tools.checkWorkspace
 	e.InstallDiagnostics = tools.diagnostics
 	e.Launch, e.LaunchGUI = tools.launchCLI, tools.launchGUI
+	e.watchClaudePicker = e.GOOS == "windows"
 	e.Edited = func() bool { return editedSinceWrite() || desktopGUIEdited() }
 	e.Restore = func(confirm bool) (bool, error) {
 		if _, err := readGUIBackups(); err != nil {
@@ -172,10 +173,8 @@ func clearDesktopAddons() error {
 }
 
 func NewDesktop(env Env, appVersion string) *App {
-	if env.SyncGUIModels == nil {
-		env.SyncGUIModels = func(agent, origin, secret string, cat *DesktopCatalogPayload) error {
-			return configureDesktopGUIWithCatalog(agent, origin, secret, cat, desktopGUIRunning)
-		}
+	if env.guiRunning == nil {
+		env.guiRunning = desktopGUIRunning
 	}
 	a := newApp(env)
 	a.desktop = true
@@ -375,7 +374,7 @@ func (a *App) finishDesktopConnection(agent string) {
 		v.Notice = name + " 的连接已失效或已停用，请检查账户后重新接上。"
 	case guiSyncIncomplete(catalogErr):
 		problem = "CLIENT_NOT_RELOADED"
-		v.Notice = name + " 命令行已接上。请先关闭桌面版，再从接上AI打开以同步模型。"
+		v.Notice = name + " 命令行已接上。" + guiSyncError(catalogErr).Error()
 	case catalogErr != nil:
 		v.Notice = name + " 已经接上，模型配置尚未同步。请稍后重试或重新选择模型。"
 	case cat == nil || !cat.Enabled || len(cat.Models) == 0:
@@ -665,12 +664,31 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if a.env.LaunchGUI == nil {
 			return errors.New("这个版本暂不支持桌面版启动")
 		}
+		var watch *claudePickerWatch
 		if r.Agent == "claude" {
-			err := a.loadDesktopCatalog(r.Agent, secret, true)
+			a.mu.Lock()
+			a.cancelPickerLocked()
+			read := a.reserveDesktopReadLocked(r.Agent, false)
+			read.gui.failedSeal = a.failedSeal
+			if v := a.view; r.Confirm && v.Screen == "confirm" && v.Agent == r.Agent && v.Action == r.Action {
+				read.gui.approved = v.guiSwitch
+			}
+			a.mu.Unlock()
+			err := a.loadReservedDesktopCatalog(read, secret, true)
 			a.connectionMu.Lock()
 			defer a.connectionMu.Unlock()
 			if a.configuredDesktopSecret(r.Agent) != secret {
 				return errors.New("接入账号已变更，请重新确认桌面模型")
+			}
+			var conflict *guiSwitchRequest
+			if errors.As(err, &conflict) {
+				a.setView(View{
+					Screen: "confirm", Agent: r.Agent, Action: r.Action, guiSwitch: conflict,
+					Line:   "Claude 桌面版正在使用其他配置，要切换到接上AI 吗？",
+					Extra:  "会先备份原配置。切换后，新会话将使用接上AI 的模型和额度。可在「设置」中使用「全部恢复设置」还原。",
+					Button: "备份并切换", Second: "先不", Second2: "home",
+				})
+				return nil
 			}
 			// Opening an existing, synchronized setup still works offline.
 			prefs := loadConnectionModelPrefs(r.Agent, a.origin, secret)
@@ -734,6 +752,15 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 					}
 				}
 			}
+			if a.env.SyncGUIModels == nil && catalog != nil {
+				gui := claudeDesktopCatalog(catalog, catalog.DesktopModel)
+				if !desktopMenuSynced(a.origin, secret, &gui) {
+					return errGUIChanged
+				}
+			}
+			if a.env.watchClaudePicker {
+				watch = prepareClaudePicker(a.origin, secret, catalog)
+			}
 		} else {
 			a.syncDesktopCatalog(r.Agent, secret)
 		}
@@ -744,7 +771,11 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			}
 			return err
 		}
-		a.setView(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开官方桌面版，请在新窗口中继续。"})
+		if watch != nil {
+			a.beginClaudePickerWatch(watch)
+		} else {
+			a.setView(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开官方桌面版，请在新窗口中继续。"})
+		}
 	case "check":
 		a.setView(working(r.Agent, "正在检查连接……"))
 		err := a.checkConnection(r.Agent, a.secretFor(r.Agent))
@@ -753,7 +784,11 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		} else if a.env.OfficialLogin(r.Agent) {
 			a.setView(errorView("conflict", r.Agent))
 		} else {
-			a.setView(View{Screen: "home", Notice: "连接检查通过。"})
+			notice := "连接检查通过。"
+			if r.Agent == "claude" {
+				notice = "模型目录连接检查通过，桌面版加载情况请在打开后查看。"
+			}
+			a.setView(View{Screen: "home", Notice: notice})
 		}
 		a.desktopRefresh()
 	case "test-chat":
@@ -763,11 +798,11 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			a.setView(View{Screen: "home"})
 			return err
 		}
-		a.setView(View{
-			Screen: "home",
-			Agent:  r.Agent,
-			Notice: fmt.Sprintf("对话已通（%s · 耗时 %dms），打开 %s 就能直接发话。", usedModel, elapsed.Milliseconds(), agentName(r.Agent)),
-		})
+		notice := fmt.Sprintf("对话已通（%s · 耗时 %dms），打开 %s 就能直接发话。", usedModel, elapsed.Milliseconds(), agentName(r.Agent))
+		if r.Agent == "claude" {
+			notice = fmt.Sprintf("命令行模型对话已通（%s · 耗时 %dms）。", usedModel, elapsed.Milliseconds())
+		}
+		a.setView(View{Screen: "home", Agent: r.Agent, Notice: notice})
 		a.desktopRefresh()
 	case "switch-tier", "check-tier", "sync-catalog":
 		secret, ok := a.env.Configured(r.Agent, a.origin)
@@ -898,7 +933,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			summary = chosenModel
 		}
 		snapshot := cloneDesktopCatalog(cat)
-		_, writeErr := a.writeDesktopCatalogWithPrefs(r.Agent, secret, snapshot, &prefs, false)
+		_, writeErr := a.writeDesktopCatalogWithPrefs(r.Agent, secret, snapshot, &prefs, false, guiWriteOptions{})
 		if writeErr != nil && !guiSyncIncomplete(writeErr) {
 			return errors.New("没能写入本地配置文件，默认模型未切换，请检查文件权限后再试")
 		}
@@ -1028,6 +1063,9 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 	refreshDone := make(chan struct{})
 	defer func() {
 		cancel()
+		a.mu.Lock()
+		a.cancelPickerLocked()
+		a.mu.Unlock()
 		a.cancelDesktopInstall()
 		a.installMu.Lock()
 		pending := []chan struct{}{refreshDone}

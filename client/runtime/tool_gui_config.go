@@ -2,12 +2,15 @@ package clientruntime
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -15,7 +18,29 @@ import (
 const desktopProfileID = "00000000-0000-4000-8000-0000005a1e00"
 
 var guiConfigMu sync.Mutex
-var errGUIInUse = errors.New("请先保存任务并退出 Claude 桌面版，再重试同步。")
+
+// Claude accepts only these identifiers when opening a library entry.
+var guiProfileID = regexp.MustCompile(`^[a-f0-9-]{36}$`)
+var (
+	errGUIInUse     = errors.New("请先保存任务并完全退出 Claude 桌面版（包括托盘），再重试同步。")
+	errGUIAmbiguous = errors.New("无法确定 Claude 使用的配置目录，已暂停写入。请检查是否安装了多个版本或指定了自定义数据目录。")
+	errGUIManaged   = errors.New("Claude 桌面版由系统或用户策略管理，接上AI未改动配置。请联系设备管理员。")
+	errGUIUnsafe    = errors.New("Claude 桌面版配置路径不可用或指向其他位置，已停止写入。请检查目录权限和链接。")
+	errGUIChanged   = errors.New("Claude 桌面版配置已变更，请完全退出 Claude 后重新打开。")
+)
+
+// This stays inside the engine. A confirmation is valid only for the exact
+// connection, model choice and local files the user was asked to switch.
+type guiSwitchRequest struct{ stamp [sha256.Size]byte }
+
+type guiWriteOptions struct {
+	approved   *guiSwitchRequest
+	failedSeal string // fingerprint only, scoped to one observed launch failure
+}
+
+func (*guiSwitchRequest) Error() string {
+	return "Claude 正在使用另一份配置。请点「打开桌面版」确认是否切换到接上AI。"
+}
 
 type guiFileBackup struct {
 	Existed         bool   `json:"existed"`
@@ -25,9 +50,27 @@ type guiFileBackup struct {
 }
 
 func desktopGUIFiles() []string {
-	normal, third := guiConfigDirs()
+	return guiFilesAt(guiConfigDirs())
+}
+func guiFilesAt(normal, third string) []string {
 	lib := filepath.Join(third, "configLibrary")
 	return []string{filepath.Join(normal, "claude_desktop_config.json"), filepath.Join(third, "claude_desktop_config.json"), filepath.Join(lib, desktopProfileID+".json"), filepath.Join(lib, "_meta.json")}
+}
+func activeGUIFiles() ([]string, error) {
+	if guiManagedElsewhere() {
+		return nil, errGUIManaged
+	}
+	normal, third, err := resolveGUIConfigDirs()
+	if err != nil {
+		return nil, err
+	}
+	files := guiFilesAt(normal, third)
+	for _, path := range files {
+		if !safeGUIConfigPath(path) {
+			return nil, errGUIUnsafe
+		}
+	}
+	return files, nil
 }
 func guiBackupPath() string { return filepath.Join(paths().Dir(), "desktop-gui-backup.json") }
 func readGUIBackups() (map[string]guiFileBackup, error) {
@@ -39,15 +82,19 @@ func readGUIBackups() (map[string]guiFileBackup, error) {
 	if e != nil {
 		return out, e
 	}
-	if e = json.Unmarshal(b, &out); e != nil {
+	if e = json.Unmarshal(b, &out); e != nil || out == nil {
 		return out, errors.New("桌面版备份文件无法读取，请联系客服")
 	}
 	allowed := map[string]bool{}
-	for _, p := range desktopGUIFiles() {
-		allowed[p] = true
+	// An OS upgrade or a change of installer can move Claude's active
+	// directory. Keep the exact old paths restorable, never a glob from disk.
+	for _, pair := range guiConfigRootCandidates() {
+		for _, p := range guiFilesAt(pair[0], pair[1]) {
+			allowed[p] = true
+		}
 	}
 	for p := range out {
-		if !allowed[p] {
+		if !allowed[p] || !safeGUIConfigPath(p) {
 			return nil, errors.New("桌面版备份包含无效路径")
 		}
 	}
@@ -62,7 +109,14 @@ func readJSONObject(path string) (map[string]any, error) {
 	if e != nil {
 		return nil, e
 	}
-	if json.Unmarshal(b, &v) != nil || v == nil {
+	return parseGUIObject(b)
+}
+
+func parseGUIObject(b []byte) (map[string]any, error) {
+	var v map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(b))
+	decoder.UseNumber() // never round unrelated settings while applying a menu
+	if !json.Valid(b) || decoder.Decode(&v) != nil || v == nil {
 		return nil, errors.New("桌面版现有配置无法读取，请先检查配置")
 	}
 	return v, nil
@@ -110,10 +164,6 @@ type DesktopCatalogPayload struct {
 	Models           []DesktopCatalogModel `json:"models"`
 }
 
-func configureDesktopGUI(agent, origin, secret string) error {
-	return configureDesktopGUIWithCatalog(agent, origin, secret, nil, desktopGUIRunning)
-}
-
 const guiKey = "inferenceGatewayApiKey"
 const guiOrigin = "inferenceGatewayBaseUrl"
 
@@ -159,7 +209,11 @@ func installedGUIOwnsKey(origin, secret string) bool {
 }
 
 func managedGUIProfile() (map[string]any, guiFileBackup, error) {
-	path := desktopGUIFiles()[2]
+	files, err := activeGUIFiles()
+	if err != nil {
+		return nil, guiFileBackup{}, err
+	}
+	path := files[2]
 	backups, err := readGUIBackups()
 	if err != nil {
 		return nil, guiFileBackup{}, err
@@ -193,6 +247,10 @@ func firstGUIModel(profile map[string]any) string {
 }
 
 func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCatalogPayload, running func(string) bool) error {
+	return configureDesktopProfile(agent, origin, secret, cat, running, guiWriteOptions{})
+}
+
+func configureDesktopProfile(agent, origin, secret string, cat *DesktopCatalogPayload, running func(string) bool, opts guiWriteOptions) error {
 	if !validAgent(agent) || secret == "" || (origin != ProductionOrigin && origin != TestOrigin) {
 		return errors.New("请先接上这个助手")
 	}
@@ -201,28 +259,54 @@ func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCa
 	} // Same user config.toml as CLI; its key comes from the persisted user env variable install.ps1 writes (Set-CodexProcessEnv), which shell-activated GUI processes also inherit.
 	guiConfigMu.Lock()
 	defer guiConfigMu.Unlock()
-	if guiManagedElsewhere() {
-		return errors.New("桌面版已由管理员配置，接上AI不会覆盖系统策略")
+	files, e := activeGUIFiles()
+	if e != nil {
+		return e
 	}
-	files := desktopGUIFiles()
 	backups, e := readGUIBackups()
 	if e != nil {
 		return e
 	}
 	profilePath := files[2]
-	changes, e := desiredGUIFiles(origin, secret, cat, backups[profilePath])
+	previous, e := readGUISnapshots(files)
 	if e != nil {
 		return e
 	}
-	// Don't rewrite a live desktop configuration underneath an active task.
-	if running != nil && running(agent) {
-		if !guiFilesMatch(changes) {
+	changes, conflict, e := desiredGUIFiles(files, previous, origin, secret, cat, backups[profilePath])
+	if e != nil {
+		return e
+	}
+	// Only retry an unreadable seal on an explicit, online launch. A healthy
+	// sealed profile must never be converted back to plaintext on routine sync.
+	if opts.failedSeal != "" && cat != nil && cat.Enabled && cat.DefaultModel != "" {
+		profile, err := parseGUIObject(changes[profilePath])
+		if err != nil {
+			return err
+		}
+		if guiSealFingerprint(origin, secret, profile) == opts.failedSeal {
+			profile[guiKey] = secret
+			raw, err := json.MarshalIndent(profile, "", "  ")
+			if err != nil {
+				return err
+			}
+			changes[profilePath] = append(raw, '\n')
+		}
+	}
+	// A live process can retain older settings and rewrite them on exit. Never
+	// stop it or write through it, even with a confirmed profile switch.
+	live := running != nil && running(agent)
+	// Avoid even a formatting-only rewrite when an installed profile and
+	// receipt already match. This also keeps user edits visible to restore.
+	matched := conflict == nil && guiFilesMatch(changes)
+	if live || matched && len(backups[profilePath].Applied) > 0 {
+		if !matched {
 			return errGUIInUse
 		}
 		// Record a newly sealed value without rewriting the live profile.
 		receipt := backups[profilePath]
-		var prior, observed map[string]any
-		if json.Unmarshal(receipt.Applied, &prior) == nil && json.Unmarshal(changes[profilePath], &observed) == nil {
+		prior, priorErr := parseGUIObject(receipt.Applied)
+		observed, observedErr := parseGUIObject(changes[profilePath])
+		if priorErr == nil && observedErr == nil {
 			sealed, _ := observed[guiKey].(string)
 			if prior[guiOrigin] == origin && prior[guiKey] == secret && isSealedGUIKey(sealed) {
 				prior[guiKey] = sealed // Leave unrelated user edits outside the receipt.
@@ -237,16 +321,26 @@ func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCa
 		}
 		return nil
 	}
-	previous := map[string]guiFileBackup{}
-	for _, p := range files {
-		b, e := os.ReadFile(p)
-		if e != nil && !os.IsNotExist(e) {
-			return e
+	if conflict != nil && (cat == nil || !cat.Enabled || cat.DefaultModel == "" || len(cat.Models) == 0) {
+		return errGUIModels
+	}
+	if conflict != nil && (opts.approved == nil || *opts.approved != *conflict) {
+		return conflict
+	}
+	originalBackups := maps.Clone(backups)
+	for i, p := range files {
+		if !guiSnapshotUnchanged(p, previous[p]) {
+			return errGUIChanged
 		}
-		snapshot := guiFileBackup{Existed: e == nil, Data: b}
-		previous[p] = snapshot
-		if _, ok := backups[p]; !ok {
-			backups[p] = snapshot
+		if saved, ok := backups[p]; !ok {
+			backups[p] = previous[p]
+		} else if conflict != nil && previous[p].Existed && !sameGUIObject(previous[p].Data, saved.Applied) {
+			// A different selection may have appeared after the first install.
+			// Preserve it on restore without adopting our own profile or key.
+			backups[p], e = backupBeforeSwitch(i, saved, previous[p])
+			if e != nil {
+				return e
+			}
 		}
 	}
 	// Save originals before writing. Publish new applied values only after
@@ -254,20 +348,26 @@ func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCa
 	if e = saveGUIBackups(backups); e != nil {
 		return e
 	}
+	written := make([]string, 0, len(files))
 	for _, p := range files {
+		if !guiSnapshotUnchanged(p, previous[p]) {
+			e = errGUIChanged
+			break
+		}
+		if sameGUIObject(previous[p].Data, changes[p]) {
+			continue
+		}
 		if e = os.MkdirAll(filepath.Dir(p), 0700); e == nil {
-			e = writePrivateFile(p, changes[p])
-			if e == nil {
-				var actual []byte
-				actual, e = os.ReadFile(p)
-				if e == nil && !bytes.Equal(actual, changes[p]) {
-					e = errors.New("桌面配置写入后发生变化")
-				}
-			}
+			// Don't change Claude's own directory permissions or Windows ACL.
+			e = writeRuntimeFile(p, changes[p], 0600)
 		}
 		if e != nil {
 			break
 		}
+		written = append(written, p)
+	}
+	if e == nil && !guiFilesMatch(changes) {
+		e = errGUIChanged
 	}
 	if e == nil {
 		for path, applied := range changes {
@@ -281,11 +381,25 @@ func configureDesktopGUIWithCatalog(agent, origin, secret string, cat *DesktopCa
 		e = saveGUIBackups(backups)
 	}
 	if e != nil {
-		for path, old := range previous {
+		reverted := true
+		for _, path := range written {
+			if !guiSnapshotUnchanged(path, guiFileBackup{Existed: true, Data: changes[path]}) {
+				reverted = false
+				continue // never roll back a newer edit from Claude or the user
+			}
+			old := previous[path]
 			if old.Existed {
-				_ = writePrivateFile(path, old.Data)
+				reverted = writeRuntimeFile(path, old.Data, 0600) == nil && reverted
 			} else {
-				_ = os.Remove(path)
+				reverted = os.Remove(path) == nil && reverted
+			}
+		}
+		if reverted {
+			// A future restore must not delete a file we never installed.
+			if len(originalBackups) == 0 {
+				_ = os.Remove(guiBackupPath())
+			} else {
+				_ = saveGUIBackups(originalBackups)
 			}
 		}
 		return errors.New("桌面版接入设置未写完，已尝试恢复原配置")
@@ -301,23 +415,147 @@ func saveGUIBackups(backups map[string]guiFileBackup) error {
 	if err != nil {
 		return err
 	}
-	return writePrivateFile(guiBackupPath(), data)
+	return writeRuntimeFile(guiBackupPath(), data, 0600)
 }
 
-func desiredGUIFiles(origin, secret string, cat *DesktopCatalogPayload, receipt guiFileBackup) (map[string][]byte, error) {
-	files := desktopGUIFiles()
+func readGUISnapshots(files []string) (map[string]guiFileBackup, error) {
+	previous := make(map[string]guiFileBackup, len(files))
+	for _, p := range files {
+		b, err := os.ReadFile(p)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		previous[p] = guiFileBackup{Existed: err == nil, Data: b}
+	}
+	return previous, nil
+}
+
+func guiSnapshotUnchanged(path string, before guiFileBackup) bool {
+	if !safeGUIConfigPath(path) {
+		return false
+	}
+	b, err := os.ReadFile(path)
+	if !before.Existed {
+		return os.IsNotExist(err)
+	}
+	return err == nil && bytes.Equal(b, before.Data)
+}
+
+func sameGUIObject(existing, desired []byte) bool {
+	if bytes.Equal(existing, desired) {
+		return true
+	}
+	obj, err := parseGUIObject(existing)
+	if err != nil {
+		return false
+	}
+	canonical, err := json.MarshalIndent(obj, "", "  ")
+	return err == nil && bytes.Equal(canonical, bytes.TrimSpace(desired))
+}
+
+func backupBeforeSwitch(index int, saved, current guiFileBackup) (guiFileBackup, error) {
+	now, err := parseGUIObject(current.Data)
+	if err != nil {
+		return saved, err
+	}
+	if index == 2 {
+		// Do not make a credential we installed part of a future restore.
+		applied, err := parseGUIObject(saved.Applied)
+		if err == nil && now[guiOrigin] != nil && !reflect.DeepEqual(now[guiOrigin], applied[guiOrigin]) && !reflect.DeepEqual(now[guiKey], applied[guiKey]) {
+			saved.Data, saved.Existed = current.Data, true
+		}
+		return saved, nil
+	}
+	before := map[string]any{}
+	if saved.Existed {
+		before, err = parseGUIObject(saved.Data)
+		if err != nil {
+			return saved, err
+		}
+	}
+	undo := func(key string, managed any) {
+		if now[key] == managed {
+			delete(now, key)
+			if original, ok := before[key]; ok {
+				now[key] = original
+			}
+		}
+	}
+	if index < 2 {
+		undo("deploymentMode", "3p")
+	} else {
+		undo("appliedId", desktopProfileID)
+		originalEntries, _ := before["entries"].([]any)
+		entries, _ := now["entries"].([]any)
+		var keep []any
+		for _, item := range entries {
+			row, _ := item.(map[string]any)
+			if row["id"] != desktopProfileID {
+				keep = append(keep, item)
+			}
+		}
+		for _, item := range originalEntries {
+			if row, _ := item.(map[string]any); row["id"] == desktopProfileID {
+				keep = append(keep, item)
+			}
+		}
+		delete(now, "entries")
+		if len(keep) > 0 || originalEntries != nil {
+			now["entries"] = append([]any{}, keep...)
+		}
+	}
+	if reflect.DeepEqual(now, before) {
+		return saved, nil
+	}
+	saved.Data, err = json.MarshalIndent(now, "", "  ")
+	saved.Existed = true
+	return saved, err
+}
+
+// Claude prefers a locally selected bootstrap over appliedId. Only an explicit
+// choice may displace that bootstrap or a foreign provider. Bind it to the
+// observed files, so a later user edit cannot inherit a prior confirmation.
+func desiredGUIFiles(files []string, previous map[string]guiFileBackup, origin, secret string, cat *DesktopCatalogPayload, receipt guiFileBackup) (map[string][]byte, *guiSwitchRequest, error) {
 	changes := map[string][]byte{}
+	needsSwitch := false
 	for i, p := range files {
-		v, e := readJSONObject(p)
-		if e != nil {
-			return nil, e
+		v := map[string]any{}
+		if old := previous[p]; old.Existed {
+			var e error
+			v, e = parseGUIObject(old.Data)
+			if e != nil {
+				return nil, nil, e
+			}
 		}
 		switch i {
 		case 0, 1:
+			if v["deploymentMode"] == "1p" {
+				needsSwitch = true
+			}
 			v["deploymentMode"] = "3p"
 		case 2:
+			ours := matchesGUIKey(v, origin, secret, receipt)
+			kind, _ := v["inferenceCredentialKind"].(string)
+			// Without an explicit kind, helper and interactive credentials
+			// take precedence over the static gateway key.
+			competingAuth := kind != "static" && (v["inferenceCredentialKind"] != nil ||
+				v["inferenceCredentialHelper"] != nil || v["inferenceCredentialHelperWindows"] != nil ||
+				v["inferenceGatewayOidc"] != nil || v["inferenceIdpOidc"] != nil ||
+				v["inferenceGatewayAuthScheme"] == "sso")
+			if (v["inferenceProvider"] != nil && v["inferenceProvider"] != "gateway") ||
+				(v[guiOrigin] != nil && v[guiOrigin] != origin) ||
+				(v["bootstrapUrl"] != nil && v["bootstrapEnabled"] != false) ||
+				(!ours && competingAuth) {
+				needsSwitch = true
+			}
+			if v["bootstrapUrl"] != nil {
+				v["bootstrapEnabled"] = false
+			}
 			v["inferenceProvider"] = "gateway"
-			if !matchesGUIKey(v, origin, secret, receipt) {
+			// Pin the method for new profiles and repair stale SSO/helper
+			// selections. Existing implicit static profiles can stay live.
+			if !ours || competingAuth {
+				v["inferenceCredentialKind"] = "static"
 				v[guiKey] = secret
 			}
 			v[guiOrigin] = origin
@@ -358,12 +596,19 @@ func desiredGUIFiles(origin, secret string, cat *DesktopCatalogPayload, receipt 
 				}
 			}
 		case 3:
+			if id, _ := v["appliedId"].(string); id != desktopProfileID && guiProfileID.MatchString(id) {
+				needsSwitch = true
+			}
+			if v["hybridPointer"] != nil {
+				needsSwitch = true
+				delete(v, "hybridPointer")
+			}
 			entries := []any{}
 			if value, ok := v["entries"]; ok {
 				var good bool
 				entries, good = value.([]any)
 				if !good {
-					return nil, errors.New("桌面版配置列表格式无效")
+					return nil, nil, errors.New("桌面版配置列表格式无效")
 				}
 			}
 			found := false
@@ -382,17 +627,25 @@ func desiredGUIFiles(origin, secret string, cat *DesktopCatalogPayload, receipt 
 		b, _ := json.MarshalIndent(v, "", "  ")
 		changes[p] = append(b, '\n')
 	}
-	return changes, nil
+	if needsSwitch {
+		scope := desktopCredentialScope(origin, secret)
+		var tier, model string
+		if cat != nil {
+			tier, model = cat.Tier, cat.DefaultModel
+		}
+		data, _ := json.Marshal([]any{scope, tier, model, previous})
+		return changes, &guiSwitchRequest{stamp: sha256.Sum256(data)}, nil
+	}
+	return changes, nil, nil
 }
 
 func guiFilesMatch(changes map[string][]byte) bool {
 	for path, desired := range changes {
-		actual, err := readJSONObject(path)
-		if err != nil {
+		if !safeGUIConfigPath(path) {
 			return false
 		}
-		current, err := json.MarshalIndent(actual, "", "  ")
-		if err != nil || !bytes.Equal(current, bytes.TrimSpace(desired)) {
+		actual, err := os.ReadFile(path)
+		if err != nil || !sameGUIObject(actual, desired) {
 			return false
 		}
 	}
@@ -409,8 +662,20 @@ func desktopMenuSynced(origin, secret string, gui *DesktopCatalogPayload) bool {
 	if err != nil {
 		return false
 	}
-	files, err := desiredGUIFiles(origin, secret, gui, backups[desktopGUIFiles()[2]])
-	return err == nil && !guiManagedElsewhere() && guiFilesMatch(files)
+	return guiMenuMatches(origin, secret, gui, backups)
+}
+
+func guiMenuMatches(origin, secret string, gui *DesktopCatalogPayload, backups map[string]guiFileBackup) bool {
+	files, err := activeGUIFiles()
+	if err != nil {
+		return false
+	}
+	previous, err := readGUISnapshots(files)
+	if err != nil {
+		return false
+	}
+	changes, conflict, err := desiredGUIFiles(files, previous, origin, secret, gui, backups[files[2]])
+	return err == nil && conflict == nil && guiFilesMatch(changes)
 }
 
 // Offline launch needs the active managed menu and connection. Preferences
@@ -418,16 +683,24 @@ func desktopMenuSynced(origin, secret string, gui *DesktopCatalogPayload) bool {
 func offlineClaudeDesktopModel(origin, secret string) string {
 	guiConfigMu.Lock()
 	defer guiConfigMu.Unlock()
-	profile, receipt, err := managedGUIProfile()
-	if err != nil || guiManagedElsewhere() || !matchesGUIKey(profile, origin, secret, receipt) {
+	files, err := activeGUIFiles()
+	if err != nil {
 		return ""
 	}
-	var applied map[string]any
-	if json.Unmarshal(receipt.Applied, &applied) != nil || !reflect.DeepEqual(applied["inferenceModels"], profile["inferenceModels"]) {
+	backups, err := readGUIBackups()
+	if err != nil {
 		return ""
 	}
-	files, err := desiredGUIFiles(origin, secret, nil, receipt)
-	if err != nil || !guiFilesMatch(files) {
+	receipt := backups[files[2]]
+	profile, err := readJSONObject(files[2])
+	if err != nil || !matchesGUIKey(profile, origin, secret, receipt) {
+		return ""
+	}
+	applied, err := parseGUIObject(receipt.Applied)
+	if err != nil || !reflect.DeepEqual(applied["inferenceModels"], profile["inferenceModels"]) {
+		return ""
+	}
+	if !guiMenuMatches(origin, secret, nil, backups) {
 		return ""
 	}
 	return firstGUIModel(profile)
@@ -452,7 +725,7 @@ func desktopGUIEdited() bool {
 		if json.Unmarshal(current, &actual) != nil || json.Unmarshal(b.Applied, &applied) != nil {
 			return true
 		}
-		if p == desktopGUIFiles()[2] {
+		if filepath.Base(p) == desktopProfileID+".json" {
 			key, _ := applied[guiKey].(string)
 			origin, _ := applied[guiOrigin].(string)
 			if !isSealedGUIKey(key) && matchesGUIKey(actual, origin, key, b) {
@@ -474,7 +747,10 @@ func restoreDesktopGUI() error {
 	}
 	for p, b := range backups {
 		if b.Existed {
-			if e = writePrivateFile(p, b.Data); e != nil {
+			if e = os.MkdirAll(filepath.Dir(p), 0700); e != nil {
+				return e
+			}
+			if e = writeRuntimeFile(p, b.Data, 0600); e != nil {
 				return e
 			}
 		} else {

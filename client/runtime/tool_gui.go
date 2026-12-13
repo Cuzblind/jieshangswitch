@@ -597,8 +597,10 @@ func (m *toolManager) launchGUI(agent, secret, origin string) error {
 	if e != nil || info.Path == "" {
 		return errors.New("请先安装桌面版")
 	}
-	if e = configureDesktopGUI(agent, origin, secret); e != nil {
-		return e
+	// DesktopAction has already applied and checked the selected menu. A
+	// second write here used to re-select profiles without a catalog.
+	if !validAgent(agent) || secret == "" || (origin != ProductionOrigin && origin != TestOrigin) {
+		return errors.New("请先接上这个助手")
 	}
 	env := m.environment()
 	if agent == "codex" {
@@ -784,6 +786,6 @@ func desktopGUIRunning(agent string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	info, err := inspectGUI(ctx, agent)
-	return err == nil && info.Path != "" && guiIsRunning(info)
+	return err != nil || info.Path != "" && guiIsRunning(info)
 }
 func (m *toolManager) managedCLIPath(agent string) string { return filepath.Join(m.root, "bin", agent) }

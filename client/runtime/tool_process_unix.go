@@ -4,6 +4,7 @@ package clientruntime
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -77,5 +78,18 @@ func guiConfigDirs() (string, string) {
 		base = filepath.Join(homeDir(), ".config")
 	}
 	return filepath.Join(base, "Claude"), filepath.Join(base, "Claude-3p")
+}
+func resolveGUIConfigDirs() (string, string, error) {
+	normal, third := guiConfigDirs()
+	return normal, third, nil
+}
+func guiConfigRootCandidates() [][2]string {
+	normal, third := guiConfigDirs()
+	return [][2]string{{normal, third}}
+}
+func safeGUIConfigPath(path string) bool {
+	return plainClaudePath(homeDir(), path, false, func(info os.FileInfo) bool {
+		return info.Mode()&os.ModeSymlink != 0
+	})
 }
 func guiManagedElsewhere() bool { return false }

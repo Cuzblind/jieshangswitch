@@ -15,7 +15,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
 
 type tailBuffer struct{ b []byte }
@@ -188,18 +187,9 @@ func guiIsRunning(info guiInfo) bool {
 	return err != windows.ERROR_NO_MORE_FILES
 }
 func guiConfigDirs() (string, string) {
-	base := os.Getenv("LOCALAPPDATA")
-	if base == "" {
-		base = filepath.Join(homeDir(), "AppData", "Local")
-	}
-	return filepath.Join(base, "Claude"), filepath.Join(base, "Claude-3p")
+	normal, third, _ := resolveGUIConfigDirs()
+	return normal, third
 }
 func guiManagedElsewhere() bool {
-	k, e := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Policies\Claude`, registry.QUERY_VALUE)
-	if e != nil {
-		return false
-	}
-	defer k.Close()
-	names, e := k.ReadValueNames(1)
-	return e == nil && len(names) > 0
+	return claudeWindowsManaged()
 }

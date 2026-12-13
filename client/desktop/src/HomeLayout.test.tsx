@@ -59,6 +59,49 @@ beforeEach(() => {
 });
 
 describe("home layout", () => {
+  it("distinguishes a connected account and a written menu from Claude loading it", async () => {
+    api.state.mockResolvedValue(fixture({ catalogs: { claude: {
+      enabled: true, agent: "claude", version: 1, tier: "balanced", gui_model_synced: true,
+      desktop_model: "gpt-6.3-astra", default_model: "claude-opus-5-5", active_model: "claude-opus-5-5",
+      models: [{ id: "gpt-6.3-astra", desktop_id: "claude-jieshang-test" }, { id: "claude-opus-5-5" }],
+    } } }));
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Claude Code" }));
+    expect(await card.findByText("账户已连接")).toBeVisible();
+    expect(card.queryByText("能用了")).toBeNull();
+    expect(card.getByText("已写入 2 款")).toHaveAttribute("title", expect.stringContaining("本机配置"));
+    await userEvent.click(card.getByRole("button", { name: /测试对话/ }));
+    const dialog = await screen.findByRole("dialog", { name: "发送一条测试消息？" });
+    expect(dialog).toHaveTextContent("命令行模型 · claude-opus-5-5");
+    expect(dialog).toHaveTextContent("无法确认 Claude 桌面版是否已加载模型");
+    expect(api.action).not.toHaveBeenCalled();
+  });
+
+  it("asks again after cancelling or failing to confirm a Claude desktop configuration change", async () => {
+    api.state.mockResolvedValue(fixture());
+    api.action.mockImplementation(async (action, agent, confirm) => {
+      if (action !== "launch-gui") return fixture();
+      if (confirm) throw "未能写入 Claude 桌面版配置";
+      return fixture({ view: {
+        screen: "confirm", agent, action, line: "Claude 正在使用其他配置。", button: "切换并打开",
+      } });
+    });
+    render(<App />);
+    const open = await screen.findByRole("button", { name: "打开桌面版 · Claude Code" });
+    await userEvent.click(open);
+    await userEvent.click(await screen.findByRole("button", { name: "先不" }));
+    expect(api.action).not.toHaveBeenCalledWith("launch-gui", "claude", true);
+    await userEvent.click(open);
+    await userEvent.click(await screen.findByRole("button", { name: "切换并打开" }));
+    expect(api.action).toHaveBeenLastCalledWith("launch-gui", "claude", true);
+    const error = await screen.findByRole("alert");
+    expect(error).toHaveTextContent("未能写入 Claude 桌面版配置");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await userEvent.click(within(error).getByRole("button", { name: "重试" }));
+    expect(api.action).toHaveBeenLastCalledWith("launch-gui", "claude", false);
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Claude 正在使用其他配置。");
+  });
+
   it("shows the whole compatible tier menu and distinguishes available from synced", async () => {
     const state = fixture({ catalogs: { claude: {
       enabled: true, agent: "claude", version: 1, tier: "vip", tier_label: "省钱",

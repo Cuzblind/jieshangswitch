@@ -8,6 +8,7 @@ import (
 // Remote reads bypass the action queue. Bind every result to its connection,
 // wallet generation and request order before admitting it into shared state.
 type desktopRead struct {
+	gui                 guiWriteOptions
 	agent, secret, tier string
 	epoch, sequence     uint64
 	usage               bool
@@ -33,6 +34,10 @@ func (a *App) bindCatalogCredentialLocked(agent, secret string) {
 	a.catalogSecrets[agent] = secret
 	if !known || previous == secret {
 		return
+	}
+	if agent == "claude" {
+		a.cancelPickerLocked()
+		a.failedSeal = ""
 	}
 	a.catalogEpoch[agent]++
 	delete(a.catalogObserved, agent)
@@ -141,6 +146,8 @@ func (a *App) applyDesktopRead(r desktopRead, allowOvertaken bool, apply func(la
 // data from before the attempt must not survive a changed local connection.
 func (a *App) invalidateConnectionData() {
 	a.mu.Lock()
+	a.cancelPickerLocked()
+	a.failedSeal = ""
 	a.walletEpoch++
 	a.connectionEpoch++
 	a.statusRequest++
@@ -257,7 +264,7 @@ func (a *App) loadDesktopCatalogContext(ctx context.Context, r desktopRead, expe
 		a.decorateCatalog(agent, r.secret, writeCat)
 	}
 	if err == nil && native && writeCat != nil {
-		fallbackMsg, err = a.writeDesktopCatalog(agent, r.secret, writeCat)
+		fallbackMsg, err = a.writeDesktopCatalog(agent, r.secret, writeCat, r.gui)
 	}
 	if (err == nil || guiSyncIncomplete(err)) && (latestRead || (native && writeCat != nil)) {
 		a.mu.Lock()

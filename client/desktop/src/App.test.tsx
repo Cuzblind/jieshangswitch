@@ -401,6 +401,7 @@ describe("desktop assistant flow", () => {
 
   it("checks an unconfirmed tier and retries local sync across pages without another tier change", async () => {
     const initial = fixture();
+    initial.tools = [{ agent: "claude", cliInstalled: true, guiInstalled: true, guiAvailable: true }];
     initial.statuses[0].tier = "balanced";
     initial.statuses[0].tiers = [{ name: "balanced", label: "均衡" }, { name: "economy", label: "省钱" }];
     const confirmed = { ...initial, statuses: [{ ...initial.statuses[0], tier: "economy" }, initial.statuses[1]] };
@@ -417,6 +418,7 @@ describe("desktop assistant flow", () => {
     const group = await screen.findByRole("group", { name: "Claude Code 线路档位" });
     await userEvent.click(within(group).getByRole("button", { name: "省钱" }));
     expect(within(group).queryByRole("button", { pressed: true })).toBeNull();
+    expect(screen.getByRole("button", { name: "打开桌面版 · Claude Code" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "重新检查" }));
     expect(api.action).toHaveBeenCalledWith("check-tier", "claude");
     expect(within(group).getByRole("button", { name: "省钱" })).toHaveAttribute("aria-pressed", "true");
@@ -425,6 +427,41 @@ describe("desktop assistant flow", () => {
     expect(await screen.findByText("模型清单已同步。")).toBeVisible();
     expect(api.action).toHaveBeenCalledWith("sync-catalog", "claude");
     expect(api.switchTier).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["tier", "model"])("allows a pending Claude desktop write to finish at launch after a %s change", async (change) => {
+    const initial = fixture();
+    initial.tools = [{ agent: "claude", cliInstalled: true, guiInstalled: true, guiAvailable: true }];
+    initial.statuses[0].tier = "balanced";
+    initial.statuses[0].tiers = [{ name: "balanced", label: "均衡" }, { name: "economy", label: "省钱" }];
+    const menu = {
+      enabled: true, version: 1, agent: "claude_code", tier: "balanced",
+      default_model: "claude-sonnet-5", models: [{ id: "claude-sonnet-5" }],
+    };
+    initial.catalogs = { claude: menu };
+    const tier = change === "tier" ? "economy" : "balanced";
+    const selected = { ...menu, tier, desktop_model: menu.default_model };
+    const pending: DesktopState = {
+      ...initial, statuses: [{ ...initial.statuses[0], tier }, initial.statuses[1]],
+      catalogs: { claude: { ...selected, gui_model_pending: true } },
+      view: { screen: "home", agent: "claude", switchStatus: "sync-catalog", notice: "请在打开桌面版时确认配置。" },
+    };
+    api.state.mockResolvedValue(initial);
+    api.switchTier.mockResolvedValue(pending);
+    api.selectModel.mockResolvedValue(pending);
+    api.action.mockResolvedValue({
+      ...pending, catalogs: { claude: { ...selected, gui_model_synced: true } },
+      view: { screen: "home", agent: "claude", noticeTone: "info", notice: "正在检查模型清单。" },
+    });
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Claude Code" }));
+    await userEvent.click(await card.findByRole("button", { name: change === "tier" ? "省钱" : /使用推荐模型/ }));
+    expect(await card.findByText("请在打开桌面版时确认配置。")).toBeVisible();
+    await userEvent.click(card.getByRole("button", { name: "打开桌面版 · Claude Code" }));
+    expect(api.action).toHaveBeenCalledWith("launch-gui", "claude", false);
+    expect(await card.findByText("已写入 1 款")).toBeVisible();
+    expect(card.queryByText("请在打开桌面版时确认配置。")).toBeNull();
+    expect(api.switchTier).toHaveBeenCalledTimes(change === "tier" ? 1 : 0);
   });
 
   it.each([

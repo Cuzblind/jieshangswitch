@@ -560,13 +560,19 @@ function DesktopShell() {
     setDismissedView("");
     setError("");
     try {
-      applyState(await desktopAction(action, agent, confirm));
+      const next = await desktopAction(action, agent, confirm);
+      applyState(next);
+      if (action === "launch-gui" && agent === "claude") switches.finishDesktopSync(next);
       setLaunchFeedback(undefined);
       setNoticeSeq((n) => n + 1);
     } catch (err) {
       const detail = message(err, "操作没能完成，请再试一次。");
-      if (launch) setLaunchFeedback({ ...launch, error: detail });
-      else setError(detail);
+      if (launch) {
+        // A rejected confirmation leaves the previous view in the engine.
+        // Show the error. Retrying must request fresh approval.
+        if (confirm) setDismissedView(viewKey);
+        setLaunchFeedback({ ...launch, error: detail });
+      } else setError(detail);
     } finally {
       if (!background) setPending(false);
     }
@@ -677,13 +683,13 @@ function DesktopShell() {
         .then(applyState)
         .catch(() => {});
   };
-  // Success notices fade on their own; only errors and confirmations ask for a click.
+  // Claude can be in front when it reports a failed model load.
   const noticeKey = `${viewKey}#${noticeSeq}`;
   const notice = !view?.switchStatus && view?.notice && goneNotice !== noticeKey ? view.notice : "";
   const diagnosticCopied = copied === "脱敏诊断信息";
   const toastMessage = launchFeedback?.error || (launchFeedback && "正在打开助手…") || (diagnosticCopied ? "已复制脱敏诊断信息" : notice);
   useEffect(() => {
-    if (!view?.notice) return;
+    if (!view?.notice || view.noticeTone === "warning" || view.noticeTone === "error") return;
     const key = noticeKey;
     const timer = window.setTimeout(() => setGoneNotice(key), 4500);
     return () => window.clearTimeout(timer);
@@ -1413,6 +1419,7 @@ function DesktopShell() {
       {toastMessage && (
         <div className="desktop-toast fixed right-5 bottom-5 z-40 w-[min(26rem,calc(100vw-2.5rem))]">
           <Banner
+            open
             status={launchFeedback?.error ? "error" : launchFeedback ? "info" : diagnosticCopied ? "success" : view?.noticeTone ?? "success"}
             icon={launchFeedback && !launchFeedback.error ? Loader2 : undefined}
             contrast="high"

@@ -111,6 +111,33 @@ describe("home screen stability", () => {
     }
   });
 
+  it("keeps a delayed desktop model warning until dismissed and ignores older snapshots", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      localStorage.setItem("jieshangai:tool-update-check", String(Date.now()));
+      let publish!: (next: DesktopState) => void;
+      api.subscribe.mockImplementationOnce(async callback => { publish = callback; return () => {}; });
+      const launching = fixture({ revision: 1, view: { screen: "home", agent: "claude", noticeTone: "info", notice: "正在检查模型清单。" } });
+      const failed = fixture({ revision: 2, view: { screen: "home", agent: "claude", noticeTone: "warning", notice: "Claude 未加载模型，请退出后重新打开。" } });
+      api.state.mockResolvedValue(launching);
+      render(<App />);
+      expect(await screen.findByText("正在检查模型清单。")).toBeVisible();
+      act(() => publish(failed));
+      act(() => publish(launching));
+      await act(() => vi.advanceTimersByTimeAsync(6000));
+      expect(screen.getByRole("alert")).toHaveTextContent("Claude 未加载模型");
+      await userEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+      act(() => publish({ ...failed, revision: 3 }));
+      expect(screen.queryByRole("alert")).toBeNull();
+      act(() => publish(fixture({ revision: 4, view: { screen: "home", agent: "claude", noticeTone: "success", notice: "Claude 已加载 37 款模型。" } })));
+      expect(screen.getByText("Claude 已加载 37 款模型。")).toBeVisible();
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(screen.queryByText("Claude 已加载 37 款模型。")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows the same notice again when the action is repeated", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
