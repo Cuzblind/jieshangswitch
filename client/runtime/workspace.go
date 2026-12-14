@@ -77,7 +77,7 @@ func (m *toolManager) checkWorkspace(ctx context.Context, repair, diagnostics bo
 
 // Called only during a user-requested Claude installation. Startup probes and
 // update checks must not repeatedly raise UAC or change Windows features.
-func (m *toolManager) repairWorkspaceAfterInstall(ctx context.Context, agent string, progress func(string)) {
+func (m *toolManager) workspaceHintAfterInstall(agent string, progress func(string)) {
 	if m.goos != "windows" || agent != "claude" {
 		return
 	}
@@ -85,8 +85,5 @@ func (m *toolManager) repairWorkspaceAfterInstall(ctx context.Context, agent str
 	if !status.canEnablePlatform() {
 		return
 	}
-	progress("正在配置 Claude 工作区，Windows 可能会请求管理员授权")
-	if err := m.checkWorkspace(ctx, true, false); err != nil {
-		m.diagnostic(agent, "gui", "workspace", "windows", "工作区自动配置未完成", err)
-	}
+	progress("如需 Claude 工作区，可稍后在首页手动启用组件。")
 }

@@ -858,6 +858,8 @@ func TestDesktopTierDefaultsSurviveRestartAndWithdrawal(t *testing.T) {
 	}
 	action(DesktopRequest{Action: "switch-tier", Tier: "economy"})
 	phase = "costly"
+	// A model change is applied by explicit sync, never by opening an unchanged app.
+	action(DesktopRequest{Action: "sync-catalog"})
 	action(DesktopRequest{Action: "launch-gui"})
 	if launched || app.getView().Screen != "confirm" {
 		t.Fatal("expected Opus price confirmation")

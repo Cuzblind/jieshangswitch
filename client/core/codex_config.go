@@ -308,3 +308,25 @@ func (p Paths) catalogStillReferenced(text string) bool {
 	}
 	return resolved == managed || (runtime.GOOS == "windows" && strings.EqualFold(resolved, managed))
 }
+
+// CodexLaunchModel checks the active provider, not just the presence of an
+// old relay block. Unrelated TOML changes are allowed and never rewritten.
+func (p Paths) CodexLaunchModel(origin string) (string, error) {
+	configMu.Lock()
+	defer configMu.Unlock()
+	text, err := readText(p.CodexConfig())
+	if err != nil {
+		return "", err
+	}
+	doc, err := parseCodex(text)
+	if err != nil || doc.block == nil || doc.root[providerKey] != ProviderID {
+		return "", ErrConfigUnreadable
+	}
+	providers, _ := doc.root["model_providers"].(map[string]any)
+	relay, _ := providers[ProviderID].(map[string]any)
+	if relay["base_url"] != strings.TrimSuffix(origin, "/")+"/v1" || relay["env_key"] != CodexEnvName {
+		return "", ErrConfigUnreadable
+	}
+	model, _ := doc.root[modelKey].(string)
+	return model, nil
+}

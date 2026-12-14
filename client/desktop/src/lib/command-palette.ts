@@ -1,4 +1,4 @@
-import type { Action, Agent, Assistant, DesktopState } from "@/lib/desktop";
+import { hasLocalConnection, type Action, type Agent, type Assistant, type DesktopState } from "@/lib/desktop";
 import { workDirKind } from "@/lib/diagnostics";
 import type { ThemeMode } from "@/lib/theme";
 
@@ -63,7 +63,7 @@ export function buildCommands({
   }
 
   const engineIdle = state && !busy && !switching && !unavailable && !installing;
-  if (engineIdle) {
+  if (state && !busy && !switching && !unavailable) {
     for (const status of state.statuses) {
       const { agent } = status;
       const name = agent === "claude" ? "Claude Code" : "Codex";
@@ -71,16 +71,20 @@ export function buildCommands({
       const catalog = state.catalogs?.[agent];
       const connected = isConnected(status);
       const configured = status.configured ?? connected;
+      const canLaunch = connected || hasLocalConnection(status);
       const cliInstalled = tool?.inspected !== false && status.installed !== false && (tool?.cliInstalled ?? status.installed ?? connected);
-      const guiInstalled = tool?.inspected !== false && tool?.guiInspected !== false && tool?.guiInstalled;
+      const guiInstalled = tool?.guiInspected !== false && tool?.guiInstalled;
       function assistantAction(action: Action, label: string, keywords: string, detail?: string) {
         add("助手操作", `${agent}-${action}`, `${label} · ${name}`, keywords, { kind: "action", action, agent }, detail);
       }
 
       const needsDesktopModel = agent === "claude" && catalog && !catalog.desktop_model;
-      if (connected && guiInstalled && !needsDesktopModel) assistantAction("launch-gui", "打开桌面版", "open launch desktop gui");
-      if (connected && cliInstalled) assistantAction("launch", "打开终端 CLI", "open launch terminal command line 打开命令行");
-      if (configured && cliInstalled) assistantAction("check", "检查连接", "check connection verify");
+      if (canLaunch && guiInstalled && !needsDesktopModel && tool?.guiInstall?.status !== "running") assistantAction("launch-gui", "打开桌面版", "open launch desktop gui");
+      if (canLaunch && cliInstalled && tool?.cliInstall?.status !== "running") assistantAction("launch", "打开终端 CLI", "open launch terminal command line 打开命令行");
+      if (installing) continue;
+      if (hasLocalConnection(status)) {
+        add("助手操作", `${agent}-check`, `重新检查连接 · ${name}`, "check connection verify", { kind: "action", action: "refresh" });
+      } else if (configured && cliInstalled) assistantAction("check", "检查连接", "check connection verify");
       if (connected) assistantAction("test-chat", "测试对话", "test chat message", "发送一条真实测试消息，产生微量扣费");
       const currentTier = status.tier || catalog?.tier;
       if (connected && currentTier && !status.tierLocked) {
@@ -91,11 +95,13 @@ export function buildCommands({
         }
       }
     }
+  }
+  if (engineIdle) {
     add("助手操作", "refresh", "刷新状态", "refresh status reload", { kind: "action", action: "refresh" });
     if (state.authorized && !balanceLoading) {
       add("助手操作", "balance", "刷新余额", "refresh balance wallet", { kind: "balance" });
     }
-    if (state.statuses.some(isConnected)) {
+    if (state.statuses.some(s => isConnected(s) || hasLocalConnection(s))) {
       add("工作目录", "pick-dir", "选择工作目录", "pick choose folder directory workspace 选择文件夹", { kind: "action", action: "pick-work-dir" });
       const recents = [...new Set(state.recentDirs)].filter((path) => path && path !== state.workDir);
       for (const path of recents) {
@@ -118,7 +124,7 @@ export function buildCommands({
   }
   if (engineIdle) {
     add("外观与系统", "copy-report", "复制诊断信息", "copy diagnostic report diagnostics support", { kind: "copy-report" });
-    add("外观与系统", "recharge", "打开充值网页", "open recharge top up balance", { kind: "action", action: "recharge" });
+    if (state.workspace) add("外观与系统", "recharge", "打开充值网页", "open recharge top up balance", { kind: "action", action: "recharge" });
     add("外观与系统", "pricing", "打开定价网页", "open pricing price compare 线路价格", { kind: "action", action: "open-pricing" });
     add("外观与系统", "web", "打开接上AI网页", "open website web 官网", { kind: "action", action: "open-web" });
   }

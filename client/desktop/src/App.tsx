@@ -60,6 +60,7 @@ import { buildDiagnosticJsonBundle, workDirKind } from "@/lib/diagnostics";
 import { useTranslation } from "react-i18next";
 import {
   desktopAction,
+  hasLocalConnection,
   desktopCatalog,
   desktopMcpAction,
   desktopSetWorkDir,
@@ -105,7 +106,7 @@ export const agents = [
 ];
 
 const pages: { page: Page; icon: typeof House; title: string; subtitle: string }[] = [
-  { page: "home", icon: House, title: "我的助手", subtitle: "打开助手就能聊天。更换线路会改变后续用量的价格。" },
+  { page: "home", icon: House, title: "我的助手", subtitle: "本机配置会保留。更换线路会改变后续用量的价格。" },
   { page: "usage", icon: BarChart3, title: "用量与日志", subtitle: "查看真实消费金额、Token 用量、年度活跃度与最近请求记录。" },
   { page: "models", icon: Cpu, title: "可用模型", subtitle: "当前线路最新可用模型清单，支持一键设为默认或复制模型 ID。" },
   { page: "skills", icon: BookOpen, title: "Skills", subtitle: "给助手装上专门的本领，比如写论文、做表格、查文献。" },
@@ -180,29 +181,42 @@ function DesktopShell() {
   const balanceRequest = useRef(false);
   const [balanceLoading, setBalanceLoading] = useState(false);
   const [balanceError, setBalanceError] = useState("");
-  async function refreshBalance() {
+  async function refreshBalance(manual = true) {
     if (balanceRequest.current) return;
     const wallet = desktopWalletIdentity(stateRef.current);
     balanceRequest.current = true;
     setBalanceLoading(true);
     setBalanceError("");
     try {
+      // An interrupted startup can leave no wallet selected. In that case
+      // retry both status checks so the cards and wallet recover together.
+      if (manual && stateRef.current?.statuses?.some(s => hasLocalConnection(s) || s.state === "withdrawn")) {
+        const next = await desktopAction("refresh");
+        if (wallet === desktopWalletIdentity(stateRef.current)) applyState(next);
+        return;
+      }
       const next = await desktopAction("balance-refresh");
       if (desktopWalletIdentity(next) === wallet) {
         setState(previous =>
           previous && desktopWalletIdentity(previous) === wallet && (previous.revision ?? 0) <= (next.revision ?? 0)
-            ? { ...previous, balance: next.balance, today: next.today }
+            ? { ...previous, balance: next.balance, today: next.today, statuses: previous.statuses.map(status => {
+                const updated = next.statuses.find(item => item.agent === status.agent);
+                return updated ? { ...status, balanceText: updated.balanceText } : status;
+              }) }
             : previous,
         );
       }
     } catch {
-      if (wallet === desktopWalletIdentity(stateRef.current)) setBalanceError("刷新失败，仍显示上次余额");
+      if (manual && wallet === desktopWalletIdentity(stateRef.current)) setBalanceError("刷新失败，仍显示上次余额");
     } finally {
       balanceRequest.current = false;
       setBalanceLoading(false);
     }
   }
   const [pending, setPending] = useState(false);
+  const [launching, setLaunching] = useState<Partial<Record<Agent, boolean>>>({});
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const [switchBoth, setSwitchBoth] = useState(false);
   const [testTarget, setTestTarget] = useState<{ agent: Agent; identity: string }>();
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
@@ -339,9 +353,9 @@ function DesktopShell() {
     const onFocus = () => {
       if (!active || busy || switching || unavailable || installing || !state?.authorized) return;
       const now = Date.now();
-      if (now - lastFocusRefreshRef.current < 5000) return;
+      if (now - lastFocusRefreshRef.current < 30000 || stateRef.current?.statuses?.some(hasLocalConnection)) return;
       lastFocusRefreshRef.current = now;
-      void refreshBalance();
+      void refreshBalance(false);
     };
     window.addEventListener("focus", onFocus);
     return () => {
@@ -545,6 +559,7 @@ function DesktopShell() {
   }
   async function act(action: Action, agent?: Agent, confirm = false) {
     if (busy || unavailable) return;
+    if (agent && launching[agent]) return;
     if (action === "test-chat") {
       if (agent) setTestTarget({ agent, identity: testMessageIdentity(stateRef.current, agent) });
       return;
@@ -556,14 +571,15 @@ function DesktopShell() {
       ? { action, agent } as const : undefined;
     setLaunchFeedback(launch);
     const background = ["refresh", "install-suite", "update-tool", "check-updates"].includes(action);
-    if (!background) setPending(true);
-    setDismissedView("");
+    if (launch) setLaunching(prev => ({ ...prev, [launch.agent]: true }));
+    else if (!background) setPending(true);
+    setDismissedView(action === "refresh" ? viewKey : "");
     setError("");
     try {
       const next = await desktopAction(action, agent, confirm);
       applyState(next);
       if (action === "launch-gui" && agent === "claude") switches.finishDesktopSync(next);
-      setLaunchFeedback(undefined);
+      setLaunchFeedback(prev => prev === launch ? undefined : prev);
       setNoticeSeq((n) => n + 1);
     } catch (err) {
       const detail = message(err, "操作没能完成，请再试一次。");
@@ -574,7 +590,8 @@ function DesktopShell() {
         setLaunchFeedback({ ...launch, error: detail });
       } else setError(detail);
     } finally {
-      if (!background) setPending(false);
+      if (launch) setLaunching(prev => ({ ...prev, [launch.agent]: false }));
+      else if (!background) setPending(false);
     }
   }
   // One button checks both assistants and this client; updates follow from it.
@@ -699,7 +716,9 @@ function DesktopShell() {
   const current = pages.find((p) => p.page === page)!;
   const test = state?.version?.includes("-test");
   const anyConnected = !!state?.statuses?.some((s) => s.state === "ok");
-  const firstSetup = page === "home" && !!state && !anyConnected && !unavailable;
+  const configured = state?.statuses?.filter(s => s.configured) ?? [];
+  const localAvailable = !!state?.statuses?.some(hasLocalConnection);
+  const firstSetup = page === "home" && !!state && !anyConnected && !configured.length && !unavailable && !state.statuses?.some(s => s.state === "checking");
   const repairNeeded = state?.statuses?.some((s) => ["broken", "offline", "expired", "conflict"].includes(s.state));
   const [setupTitle, setupHelp] = installing
     ? ["正在安装助手", "请保持接上AI 打开。如果系统询问安装权限，请先核对应用名称。"]
@@ -707,12 +726,15 @@ function DesktopShell() {
       ? ["恢复助手连接", "在要使用的助手下点「一键修复」，按提示重新连接。"]
       : state?.authorized
         ? ["选择要接上的助手", "接上后会自动配置推荐模型。原来的设置会备份，随时可以恢复。"]
-        : ["先选一个助手", "用邮箱登录后回到这里，接上AI 会帮你安装并配置模型。只选一个就能开始。"];
+        : ["先选一个助手", "将打开浏览器登录，授权后回到这里。已有应用会保留，只安装需要的组件。"];
   const claudeConnected = !!state?.statuses?.some((s) => s.agent === "claude" && s.state === "ok");
   const codexConnected = !!state?.statuses?.some((s) => s.agent === "codex" && s.state === "ok");
   const preferredSwitchAgent: Agent | undefined = codexConnected && !claudeConnected ? "codex" : undefined;
   const panelAgentConnected = !!state?.statuses?.some((s) => s.agent === panelAgent && s.state === "ok");
-  const workspaceLabel = state?.workspace?.label || "个人工作区";
+  const workspaceLabel = state?.workspace?.label || (state?.authorized || configured.length ? "工作区待确认" : "未登录");
+  const separateAccounts = configured.length > 1 && configured.some(s =>
+    (!!s.workspaceLabel && s.workspaceLabel !== state?.workspace?.label) ||
+    (!!s.accountLabel && s.accountLabel !== state?.accountLabel));
   const walletIdentity = desktopWalletIdentity(state);
   useEffect(() => setBalanceError(""), [walletIdentity]);
   const isTeamWorkspace = state?.workspace?.kind === "team";
@@ -794,7 +816,7 @@ function DesktopShell() {
                 index={0}
                 icon={ArrowLeftRight}
                 label="切换工作区 / 账号"
-                onSelect={() => void act("switch-account", preferredSwitchAgent)}
+                onSelect={() => configured.length > 1 ? setSwitchOpen(true) : void act("switch-account", configured[0]?.agent ?? preferredSwitchAgent)}
               />
               <MenuItem
                 index={1}
@@ -806,6 +828,7 @@ function DesktopShell() {
                 index={2}
                 icon={Wallet}
                 label="账户充值"
+                disabled={!state?.workspace}
                 onSelect={() => void act("recharge")}
               />
               <DropdownSeparator />
@@ -866,7 +889,7 @@ function DesktopShell() {
               <div className="flex items-center justify-between gap-2">
                 <span className={cn(typeClass("caption"), "inline-flex items-center gap-1.5 text-muted-foreground")}>
                   <Wallet size={12} aria-hidden="true" />
-                  账户余额
+                  {separateAccounts ? "当前工作区余额" : "账户余额"}
                 </span>
                 {state?.balance?.low && (
                   <Badge variant="solid" color="amber" size="compact">
@@ -888,7 +911,7 @@ function DesktopShell() {
                   variant="tertiary"
                   size="compact"
                   trailingIcon={ArrowUpRight}
-                  disabled={busy || unavailable}
+                  disabled={busy || unavailable || !state?.workspace}
                   onClick={() => void act("recharge")}
                 >
                   去网页充值
@@ -1040,7 +1063,7 @@ function DesktopShell() {
               <BannerActions>
                 <BannerAction
                   variant="secondary"
-                  disabled={busy || unavailable}
+                  disabled={busy || unavailable || !state.workspace}
                   onClick={() => void act("recharge")}
                 >
                   去网页充值
@@ -1049,6 +1072,21 @@ function DesktopShell() {
             </Banner>
           )}
 
+          {page === "home" && switchBoth && configured.length === 2 && (
+            <Banner status="info" contrast="low" size="compact">
+              <BannerTitle>请核对 Claude 的费用归属后，再为 Codex 选择相同工作区。未完成授权的助手保留原配置。</BannerTitle>
+              <BannerActions>
+                <BannerAction disabled={busy || installing} onClick={() => void act("switch-account", "codex")}>继续授权 Codex</BannerAction>
+                <BannerAction onClick={() => setSwitchBoth(false)}>收起</BannerAction>
+              </BannerActions>
+            </Banner>
+          )}
+          {page === "home" && separateAccounts && (
+            <Banner status="warning" contrast="low" size="compact">
+              <BannerTitle>请分别核对两张卡上的费用归属，侧栏只显示当前工作区。</BannerTitle>
+              <BannerActions><BannerAction onClick={() => setSwitchOpen(true)}>管理账号</BannerAction></BannerActions>
+            </Banner>
+          )}
           {/* Status & feedback banners */}
           <div className="flex flex-col gap-2">
             {(error || state?.engineError) && (
@@ -1121,7 +1159,7 @@ function DesktopShell() {
                       key={item.agent}
                       {...item}
                       state={state}
-                      busy={busy}
+                      busy={busy || !!launching[item.agent]}
                       feedback={switches.forAgent(item.agent)}
                       onRetry={() => switches.retry(item.agent)}
                       unavailable={unavailable}
@@ -1187,7 +1225,7 @@ function DesktopShell() {
                     </Card>
                   </Elevated>
                 )}
-                {anyConnected && state?.workDir && (() => {
+                {(anyConnected || localAvailable) && state?.workDir && (() => {
                   const fullDir = state.workDir;
                   const shortDir = fullDir.split(/[\\/]/).filter(Boolean).pop() || fullDir;
                   const isDefaultWorkDir = workDirKind(fullDir) === "default";
@@ -1394,7 +1432,8 @@ function DesktopShell() {
                 onClientUpdate={() => void checkClientUpdate()}
                 onToolUpdates={() => void act("check-updates")}
                 onCopyReport={() => void copy("copy-report", "诊断信息")}
-                onRestore={() => void act("restore")}
+                onRestore={(agent) => void act("restore", agent)}
+                onSignOut={() => void act("sign-out")}
               />
             )}
           </Suspense>
@@ -1445,6 +1484,23 @@ function DesktopShell() {
           <DialogTitle>脱敏诊断信息</DialogTitle>
           <DialogDescription>无法访问剪贴板，请选中下方内容并手动复制。</DialogDescription>
           <Textarea aria-label="脱敏诊断 JSON" readOnly rows={12} value={diagnosticFallback} />
+        </DialogContent>
+      </Dialog>
+      <Dialog open={switchOpen} onOpenChange={setSwitchOpen}>
+        <DialogContent size="sm">
+          <DialogTitle>选择要切换的助手</DialogTitle>
+          <DialogDescription>通过网页授权后只更改所选助手，另一个仍使用原来的账户和余额。请在网页确认费用归属。</DialogDescription>
+          {configured.map(s => (
+            <Button key={s.agent} variant="secondary" disabled={busy || installing || !!launching[s.agent]} onClick={() => {
+              setSwitchOpen(false);
+              void act("switch-account", s.agent);
+            }}>切换 {s.name} · {[s.workspaceLabel, s.accountLabel].filter(Boolean).join(" · ") || "费用归属待确认"}</Button>
+          ))}
+          <Button variant="tertiary" disabled={busy || installing || !!launching.claude || !!launching.codex} onClick={() => {
+            setSwitchOpen(false);
+            setSwitchBoth(true);
+            void act("switch-account", "claude");
+          }}>依次切换两个助手（先授权 Claude）</Button>
         </DialogContent>
       </Dialog>
       <OperationDialog

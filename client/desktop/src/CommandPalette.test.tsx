@@ -58,6 +58,20 @@ const search = () => screen.getByRole("combobox", { name: "搜索命令" });
 const option = (name: string | RegExp) => within(screen.getByRole("listbox", { name: "命令" })).getByRole("option", { name });
 
 describe("global command palette", () => {
+  it("offers only launch and connection checks while the gateway is offline", () => {
+    const state = snapshot();
+    state.statuses[0].state = "offline";
+    const commands = () => buildCommands({
+      state, busy: false, switching: false, unavailable: false, installing: false, balanceLoading: false, clientChecking: false,
+    }).filter(c => c.id.startsWith("claude-")).map(c => c.id);
+    expect(commands()).toEqual(["claude-launch-gui", "claude-launch", "claude-check"]);
+    for (const status of ["expired", "disabled", "stopped", "conflict"]) {
+      state.statuses[0].state = status;
+      expect(commands()).not.toContain("claude-launch-gui");
+      expect(commands()).not.toContain("claude-launch");
+    }
+  });
+
   it.each(["Meta", "Control"])("toggles with %s+K and restores focus on Escape", async (modifier) => {
     const user = userEvent.setup();
     await start();

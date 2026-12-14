@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -231,4 +232,32 @@ func TestGatewayGETHonorsCompiledOriginRedirectPolicy(t *testing.T) {
 	if _, err := app.gatewayGet(context.Background(), "/foreign", fakeKey, 128); err == nil || foreignRequests.Load() != 0 {
 		t.Fatalf("escaped compiled TestOrigin: err=%v foreign requests=%d", err, foreignRequests.Load())
 	}
+}
+
+func TestGatewayGetRecoversFromAttemptTimeout(t *testing.T) {
+	var calls int
+	app := NewDesktop(Env{Origin: ProductionOrigin, HTTP: &http.Client{
+		Transport: gatewayTestTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+				t.Fatal("retried a non-probe request")
+			}
+			if calls == 1 {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			// The retry also takes longer than the old two-second deadline.
+			select {
+			case <-time.After(2500 * time.Millisecond):
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"gpt-test"}]}`))}, nil
+		}),
+	}}, "test")
+	synctest.Test(t, func(t *testing.T) {
+		if err := app.check(fakeKey); err != nil || calls != 2 {
+			t.Fatalf("attempts=%d, err=%v", calls, err)
+		}
+	})
 }

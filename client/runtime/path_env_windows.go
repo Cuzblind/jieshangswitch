@@ -3,6 +3,7 @@
 package clientruntime
 
 import (
+	"os"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -119,4 +120,59 @@ func broadcastResult(callErr error) error {
 		return nil
 	}
 	return callErr
+}
+
+func removeCodexUserKey(secret string) error {
+	if secret == "" || os.Getenv("RELAY_HOME") != "" {
+		return nil
+	}
+	key, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE|registry.SET_VALUE)
+	if err == registry.ErrNotExist {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+	const name = "JIESHANGAI_CODEX_KEY"
+	value, _, err := key.GetStringValue(name)
+	if err == registry.ErrNotExist {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if value != secret {
+		return nil
+	}
+	if err = key.DeleteValue(name); err != nil {
+		return err
+	}
+	_ = broadcastEnvironment()
+	return nil
+}
+
+// Explorer activation reads the persisted variable, not the child environment.
+// Never silently launch under a different workspace's credential.
+func verifyCodexUserKey(env []string) error {
+	const name = "JIESHANGAI_CODEX_KEY"
+	key, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE)
+	if err != nil {
+		return errCodexUserKey
+	}
+	defer key.Close()
+	value, _, err := key.GetStringValue(name)
+	if err != nil || value == "" {
+		return errCodexUserKey
+	}
+	for i := len(env) - 1; i >= 0; i-- {
+		k, v, ok := strings.Cut(env[i], "=")
+		if ok && strings.EqualFold(k, name) {
+			if v == value {
+				return nil
+			}
+			break
+		}
+	}
+	return errCodexUserKey
 }

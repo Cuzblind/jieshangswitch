@@ -152,7 +152,7 @@ export function OperationDialog({
           )}
           {!support && (
             <Button
-              variant={confirm && view?.action === "restore-confirm" ? "destructive" : "primary"}
+              variant={confirm && (view?.action === "restore-confirm" || view?.action === "sign-out-confirm") ? "destructive" : "primary"}
               disabled={busy}
               onClick={() => onAct(viewAction(view?.action), view?.agent, confirm)}
             >

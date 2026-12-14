@@ -44,6 +44,7 @@ type Env struct {
 	inspectGUIContext   func(context.Context, string)
 	guiRunning          func(string) bool
 	watchClaudePicker   bool
+	codexLaunchModel    func(string) (string, error)
 	InvalidateTools     func(string)
 	WorkspaceCheck      func(context.Context, bool, bool) error
 	CheckToolUpdates    func(context.Context) error
@@ -1270,6 +1271,7 @@ func balanceView(f float64, low bool) *Balance {
 
 type session struct {
 	agent, ticket, secret string
+	keepExistingTools     bool
 }
 
 // restoreConnections trusts the machine state rather than the script's exit
@@ -1336,7 +1338,17 @@ func (a *App) finish(agent string, write bool) {
 	a.mu.Unlock()
 	cli := "present"
 	a.setView(connecting(agent, 1))
-	if !a.env.FindCLI(agent) {
+	hasCLI := a.env.FindCLI(agent)
+	if a.desktop && hasCLI {
+		a.mu.Lock()
+		a.current.keepExistingTools = true
+		a.mu.Unlock()
+	}
+	if a.desktop && !hasCLI && !a.hasDesktopApp(agent) {
+		// Finish cold desktop inspection before deciding to install a CLI.
+		a.shouldAutoInstallGUI(agent)
+	}
+	if !hasCLI && !(a.desktop && a.hasDesktopApp(agent)) {
 		var installErr error
 		if a.desktop {
 			a.progress(s.ticket, 2, "running", "")
@@ -1810,7 +1822,7 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 		}
 		st.Installed, st.Configured, st.Running = a.findDesktopCLI(ctx, agent), configured, a.env.Running(agent)
 		switch {
-		case !st.Installed:
+		case !st.Installed && !(a.desktop && a.hasDesktopApp(agent)):
 			st.State, st.Badge, st.Button, st.Action = "nocli", badgeNoCLI, "帮我装上", "install-cli"
 		case !configured:
 			st.State, st.Badge, st.Button, st.Action = "none", badgeUnconnected, "帮我接上 "+n, "connect"
@@ -1826,6 +1838,15 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 				st.State, st.Badge, st.Button, st.Action = "ok", "能用了", "恢复成原来的样子", "restore"
 				st.Tier, st.Tiers, st.TierLocked, st.TierLockReason = tm.tier, tm.tiers, tm.locked, tm.lockReason
 				c.active, c.balance, c.meta = true, b, m
+				if a.desktop && m != nil {
+					st.AccountLabel = m.accountLabel
+					if m.workspace != nil {
+						st.WorkspaceLabel = m.workspace.Label
+					}
+					if b != nil {
+						st.BalanceText = b.Text
+					}
+				}
 			case connExpired:
 				st.State, st.Badge, st.Button, st.Action = "broken", "暂时用不了", "重新接上", "connect"
 				if a.desktop {
@@ -1847,7 +1868,12 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 	if hydration {
 		var wg sync.WaitGroup
 		for i, agent := range agents {
-			wg.Go(func() { fetch(i, agent) })
+			wg.Go(func() {
+				fetch(i, agent)
+				if a.desktop && ctx.Err() == nil {
+					a.publishAssistant(ctx, cards[i].status, cards[i].secret, request, epochs[i])
+				}
+			})
 		}
 		wg.Wait()
 	} else {
@@ -1876,7 +1902,7 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 		}
 		out = append(out, st)
 		configured = configured || st.Configured
-		if c.active && walletAgent == "" {
+		if c.active && (walletAgent == "" || meta == nil && c.meta != nil) {
 			walletAgent, bal, meta = st.Agent, c.balance, c.meta
 		}
 		if c.expired {

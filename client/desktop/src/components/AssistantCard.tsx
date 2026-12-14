@@ -29,7 +29,7 @@ import type { IconComponent } from "@/lib/icon-context";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
-import { formatToolUpdateTarget, type Action, type Agent, type DesktopState } from "@/lib/desktop";
+import { formatToolUpdateTarget, hasLocalConnection, type Action, type Agent, type DesktopState } from "@/lib/desktop";
 
 const SpinningLoader: IconComponent = ({ className, ...props }) => (
   <Loader2 {...props} className={cn(className, "animate-spin")} />
@@ -319,6 +319,7 @@ export function AssistantCard({
   onSelectModel?: (agent: Agent, opts: { model?: string; mode?: "native" | "cn" | "desktop"; tier?: string }) => void;
   onOpenModels?: (agent: Agent) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const [desktopPickerOpen, setDesktopPickerOpen] = useState(false);
   const s = state?.statuses?.find((item) => item.agent === agent);
   const tool = state?.tools?.find((item) => item.agent === agent);
@@ -344,27 +345,33 @@ export function AssistantCard({
   const checking = tool?.inspected === false;
   // The desktop-app check finishes seconds after the CLI one.
   const windowsClaude = agent === "claude" && state?.os?.toLowerCase().startsWith("windows");
-  const guiChecking = checking || tool?.guiInspected === false;
-  const needsInstall = missingTool(tool) && !tool?.cliInstalled;
+  const guiChecking = !tool || tool.guiInspected === false || (checking && !tool.guiInstalled);
+  const needsInstall = missingTool(tool) && !tool?.cliInstalled && !tool?.guiInstalled;
   const needsDesktop = !guiChecking && !!tool?.cliInstalled && tool.guiAvailable && !tool.guiInstalled;
   const ready = s?.state === "ok";
-  const missing = s?.state === "nocli";
+  const local = hasLocalConnection(s);
+  const canLaunch = ready || local;
+  const missing = s?.state === "nocli" && !local && !tool?.guiInstalled;
+  const cliReady = canLaunch && !checking && (tool?.cliInstalled ?? s?.installed ?? ready);
+  const verify = s?.state === "withdrawn";
   const disabled = s?.state === "disabled";
-  const needsRepair = ["broken", "offline", "expired", "conflict"].includes(s?.state ?? "");
+  const expired = s?.state === "expired";
+  const stopped = s?.state === "stopped";
+  const needsRepair = !local && ["broken", "offline", "conflict"].includes(s?.state ?? "");
   // GUI-first: once connected on macOS/Windows, the primary CTA opens or installs
   // the official desktop app while keeping the CLI terminal one click away.
   const action: Action =
-    needsInstall || missing
+    expired ? "switch-account" : stopped ? "open-web" : verify ? "refresh" : needsInstall || missing || (canLaunch && !cliReady)
       ? "install-suite"
-      : ready
+      : canLaunch
         ? "launch"
         : needsRepair
           ? "repair"
           : state?.authorized
             ? "connect"
             : "switch-account";
-  const cliUsableWhileGuiInstalls = ready && !!tool?.cliInstalled && !!task?.busy;
-  const label = task?.busy && !cliUsableWhileGuiInstalls
+  const cliUsableWhileGuiInstalls = cliReady && !!task?.busy && tool?.cliInstall?.status !== "running";
+  const label = expired ? "重新授权" : stopped ? "查看账户" : verify ? "重新检查权限" : task?.busy && !cliUsableWhileGuiInstalls
     ? "正在安装…"
     : checking
       ? "正在检测"
@@ -372,8 +379,8 @@ export function AssistantCard({
         ? "账户暂不可用"
         : needsInstall
           ? "安装应用"
-          : ready
-            ? "打开命令行"
+          : canLaunch
+            ? cliReady ? "打开命令行" : "安装命令行"
             : missing
               ? "安装助手"
               : needsRepair
@@ -384,14 +391,15 @@ export function AssistantCard({
   const running = tool?.guiInstall?.status === "running" ? tool.guiInstall : tool?.cliInstall;
   const failure = tool?.cliInstall?.failure || tool?.guiInstall?.failure;
   const off = busy || unavailable || !!switching;
-  const desktopReady = ready && !guiChecking && !!tool?.guiInstalled;
-  const desktopInstallPrimary = ready && needsDesktop && !task?.busy;
+  const updatingOnlyCLI = tool?.cliInstall?.status === "running" && tool.guiInstall?.status !== "running";
+  const desktopReady = canLaunch && !guiChecking && !!tool?.guiInstalled;
+  const desktopInstallPrimary = canLaunch && needsDesktop && !task?.busy;
   const pending = !tool || checking;
-  const showCheck = !checking && !!s && !missing && !needsInstall && s.state !== "none";
+  const showCheck = !verify && !!s && !missing && !needsInstall && s.state !== "none";
   const primaryBusy = !!task?.busy && !cliUsableWhileGuiInstalls;
   const primaryLeadingIcon = primaryBusy || checking
     ? SpinningLoader
-    : ready
+    : canLaunch
       ? SquareTerminal
       : missing || needsInstall
         ? Download
@@ -405,8 +413,15 @@ export function AssistantCard({
   const firstInstall = action === "install-suite" && !s?.configured &&
     !task?.busy && !checking && !disabled && (missing || s?.state === "none");
   const retryConnection = firstInstall && !!state?.authorized && !!(task?.error || task?.cancelled);
+  const retryUpdate = task?.component === "update";
   const rawError = !task?.busy ? (task?.error || failure?.message || "") : "";
   const errorCode = failure?.nativeCode || failure?.code || "";
+  const summaryModel = agent === "claude" ? catalog?.desktop_model : catalog?.active_model || catalog?.default_model;
+  const compact = desktopReady && ready && !task?.busy && !rawError && !task?.cancelled &&
+    task?.component !== "sync-pending" && !recovering && !catalog?.needs_replacement &&
+    !catalog?.gui_model_pending && !(agent === "claude" && catalog && (!summaryModel || !catalog.gui_model_synced)) &&
+    !(windowsClaude && tool?.workspace && tool.workspace.state !== "ready");
+  const showDetails = !compact || expanded || desktopPickerOpen || !!feedback;
   const showErrorCode = !!errorCode && !rawError.toUpperCase().includes(errorCode.toUpperCase());
 
   return (
@@ -432,7 +447,7 @@ export function AssistantCard({
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-2">
                     <Badge variant="dot" color={statusBadgeColor(s?.state, checking)} size="compact">
-                      {checking ? "正在检测" : agent === "claude" && ready ? "账户已连接" : (s?.badge ?? "正在检测")}
+                      {local && s?.state !== "offline" ? "已配置" : checking && !s?.configured ? "正在检测" : agent === "claude" && ready ? "账户已连接" : (s?.badge ?? "正在检测")}
                     </Badge>
 
                   </div>
@@ -440,8 +455,30 @@ export function AssistantCard({
               </div>
             </div>
             <CardDescription className={cn(typeClass("body"), "mt-2 min-h-[2.4rem] text-muted-foreground")}>
-              {s?.note || description}
+              {s?.note || (expired ? "授权已过期，请在网页核对账号和工作区后重新授权。"
+                : stopped ? "此连接已停用，原配置仍保留。可前往账户查看设备状态。"
+                : firstInstall
+                ? (state?.authorized ? "" : "先在浏览器登录，返回后") + "自动安装缺少的组件并备份原设置。系统可能会请求安装权限。"
+                : s?.configured && canLaunch ? "配置已保存在本机，发送消息需要联网。" : description)}
+              {agent === "codex" && desktopReady && /mac|darwin/i.test(state?.os ?? "") && " 若从程序坞打开提示缺少密钥，请从这里打开。"}
             </CardDescription>
+            {s?.configured && (
+              <div className={cn(typeClass("caption"), "break-words text-muted-foreground")}>
+                {s.accountLabel || s.workspaceLabel
+                  ? ["费用归属", s.workspaceLabel, s.accountLabel, s.balanceText].filter(Boolean).join(" · ")
+                  : "费用归属待确认"}
+              </div>
+            )}
+            {compact && !showDetails && tool?.updateAvailable && (
+              <span className={cn(typeClass("caption"), "text-muted-foreground")}>
+                {["可升级", formatToolUpdateTarget(tool)].filter(Boolean).join(" ")}
+              </span>
+            )}
+            {compact && !showDetails && (summaryModel || catalogTier) && (
+              <p className={cn(typeClass("caption"), "break-words text-muted-foreground")}>
+                {[catalogTier, summaryModel].filter(Boolean).join(" · ")}
+              </p>
+            )}
           </CardHeader>
           <div className="flex flex-wrap items-center gap-2">
             {firstInstall && (
@@ -458,7 +495,7 @@ export function AssistantCard({
             )}
             {desktopReady && (() => {
               const needsPick = agent === "claude" && !!catalog && !catalog.desktop_model && !blockDesktop;
-              const canPick = needsPick && desktopModels.length > 0 && !!onSelectModel;
+              const canPick = ready && needsPick && desktopModels.length > 0 && !!onSelectModel;
               const noCompatible = needsPick && desktopModels.length === 0;
               return (
                 <Button
@@ -466,7 +503,7 @@ export function AssistantCard({
                   variant="primary"
                   leadingIcon={Play}
                   title={noCompatible ? "当前线路暂无兼容的桌面模型，请先切换线路或打开命令行" : undefined}
-                  disabled={off || !!task?.busy || (agent === "claude" && (blockDesktop || noCompatible))}
+                  disabled={off || (!!task?.busy && !updatingOnlyCLI) || (agent === "claude" && (blockDesktop || noCompatible))}
                   onClick={() => (canPick ? setDesktopPickerOpen(true) : act("launch-gui", agent))}
                 >
                   {canPick ? "先选桌面模型" : "打开桌面版"}
@@ -486,21 +523,30 @@ export function AssistantCard({
                 <span className="sr-only"> · {name}</span>
               </Button>
             )}
-            <Button
+            {compact && !feedback && (
+              <Button variant="tertiary" aria-expanded={showDetails} onClick={() => setExpanded(!expanded)}>
+                {showDetails ? "收起" : "更多"}<span className="sr-only"> · {name}</span>
+              </Button>
+            )}
+            {showDetails && <Button
               className={cn(!firstInstall && "flex-1", !firstInstall && isPrimaryCta && "primary")}
               variant={firstInstall ? "ghost" : isPrimaryCta ? "primary" : "tertiary"}
               aria-busy={primaryBusy || undefined}
               leadingIcon={primaryLeadingIcon}
-              disabled={off || checking || primaryBusy || !s || disabled || s.state === "checking"}
+              disabled={off || checking || primaryBusy || !s || disabled || (s.state === "checking" && !local)}
               onClick={() => act(action, agent)}
             >
               {firstInstall ? "仅安装" : label}
               <span className="sr-only"> · {name}</span>
-            </Button>
+            </Button>}
           </div>
 
-          <CardContent className="flex flex-1 flex-col gap-3 p-0">
+          {showDetails && <CardContent className="flex flex-1 flex-col gap-3 p-0">
             {!pending && !guiChecking && tool?.cliInstalled && (tool.guiInstalled || !tool.guiAvailable) && !task?.busy ? (
+              <details className="group">
+                <summary className={cn(typeClass("caption"), "cursor-pointer text-muted-foreground hover:text-foreground")}>
+                  {tool.updateAvailable ? "版本与可用更新" : "版本与安装信息"}
+                </summary>
               <div
                 aria-label={`${name} 组件`}
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2/70 px-3 py-2 ring-1 ring-border/60"
@@ -528,6 +574,10 @@ export function AssistantCard({
                   </span>
                 )}
               </div>
+              {(tool.guiExternal || tool.cliExternal) && <p className={typeClass("caption")}>
+                {[tool.guiExternal && "桌面版", tool.cliExternal && "命令行"].filter(Boolean).join("和")}由外部安装，请使用原渠道更新。
+              </p>}
+              </details>
             ) : (
               <ul className="m-0 flex flex-col p-0 list-none" aria-label={`${name} 组件`}>
                 <ComponentRow
@@ -555,7 +605,7 @@ export function AssistantCard({
               </ul>
             )}
 
-            {!ready && !checking && !needsInstall && !missing && !needsRepair && !disabled && !task?.busy && !rawError && (
+            {!canLaunch && !expired && !stopped && !verify && !checking && !needsInstall && !missing && !needsRepair && !disabled && !task?.busy && !rawError && (
               <div className="flex flex-col gap-1.5 rounded-lg bg-surface-2/70 px-3 py-2.5 ring-1 ring-border/60">
                 <span className={cn(typeClass("caption"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
                   一键接上后自动完成
@@ -574,7 +624,10 @@ export function AssistantCard({
                 <div className="flex flex-wrap gap-2">
                   <Button variant="ghost" size="compact" disabled={off} onClick={() => act("check-workspace", agent)}>检查工作区</Button>
                   {["disabled", "services"].includes(tool.workspace?.state ?? "") && (
-                    <Button variant="secondary" size="compact" disabled={off} onClick={() => act("enable-workspace", agent)}>启用工作区组件</Button>
+                    <>
+                      <p className={typeClass("caption")}>仅使用本机工作区时需要。启用可能需要管理员权限和重启，可稍后设置。</p>
+                      <Button variant="secondary" size="compact" disabled={off} onClick={() => act("enable-workspace", agent)}>启用工作区组件</Button>
+                    </>
                   )}
                 </div>
               </div>
@@ -618,8 +671,8 @@ export function AssistantCard({
                     查看诊断
                   </Button>
                   {!retryConnection && (
-                    <Button variant="primary" size="compact" disabled={off} onClick={() => act("install-suite", agent)}>
-                      重试安装
+                    <Button variant="primary" size="compact" disabled={off} onClick={() => act(retryUpdate ? "update-tool" : "install-suite", agent)}>
+                      {retryUpdate ? "重试更新" : "重试安装"}
                     </Button>
                   )}
                 </div>
@@ -640,8 +693,8 @@ export function AssistantCard({
                   <span className="min-w-0">{task.line}</span>
                 </span>
                 {task.cancelled && !retryConnection && (
-                  <Button variant="primary" size="compact" disabled={off} onClick={() => act("install-suite", agent)}>
-                    重试安装
+                  <Button variant="primary" size="compact" disabled={off} onClick={() => act(retryUpdate ? "update-tool" : "install-suite", agent)}>
+                    {retryUpdate ? "重试更新" : "重试安装"}
                   </Button>
                 )}
               </div>
@@ -868,9 +921,9 @@ export function AssistantCard({
                 <SwitchMessage feedback={modelFeedback} onRetry={onRetry} disabled={retryDisabled} fallback="可在「可用模型」中更换，已选模型仍可用时会保留。" />
               </div>
             )}
-          </CardContent>
+          </CardContent>}
 
-          {showCheck && (
+          {showDetails && showCheck && (
             <CardFooter className="flex flex-col items-stretch gap-2 p-0">
               <div className="flex items-center justify-end gap-1 border-t border-border/60 pt-2">
                 <Button
@@ -879,9 +932,9 @@ export function AssistantCard({
                   leadingIcon={Activity}
                   title="仅检查凭据与线路连通性，0 推理扣费"
                   disabled={off || (!!task?.busy && !cliUsableWhileGuiInstalls) || disabled}
-                  onClick={() => act("check", agent)}
+                  onClick={() => local ? act("refresh") : act("check", agent)}
                 >
-                  免费检查连接<span className="sr-only"> · {name}</span>
+                  {local ? "重新检查连接" : "免费检查连接"}<span className="sr-only"> · {name}</span>
                 </Button>
                 {ready && (
                   <Button

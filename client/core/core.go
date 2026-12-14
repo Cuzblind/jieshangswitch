@@ -485,23 +485,33 @@ func (p Paths) Clear() error {
 	if err := p.checkCleanupPaths(); err != nil {
 		return err
 	}
-	if err := p.clearFiles(m, nil, ""); err != nil {
+	if err := p.clearFiles(m, nil, "", ""); err != nil {
 		return err
 	}
-	if err := p.clearSiteFiles(); err != nil {
+	if err := p.clearSiteFiles(""); err != nil {
 		return err
 	}
 	_ = os.Remove(p.Dir())
 	return nil
 }
 
-func (p Paths) clearFiles(m *manifest, backups map[string]originalBackup, origin string) error {
+func inRestoreScope(key, agent string) bool {
+	if agent == "" {
+		return true
+	}
+	if key == claudeKey {
+		return agent == "claude"
+	}
+	return agent == "codex" && (key == codexKey || key == ".zshrc" || key == ".bashrc")
+}
+
+func (p Paths) clearFiles(m *manifest, backups map[string]originalBackup, origin, agent string) error {
 	if strings.TrimSpace(origin) == "" {
 		origin = m.claudeOrigin
 	}
 	skip := func(key string) bool {
 		_, restore := backups[key]
-		return restore || m.matchesOriginal(key)
+		return !inRestoreScope(key, agent) || restore || m.matchesOriginal(key)
 	}
 	if !skip(claudeKey) {
 		e := m.Files[claudeKey]
@@ -526,8 +536,11 @@ func (p Paths) clearFiles(m *manifest, backups map[string]originalBackup, origin
 	return nil
 }
 
-func (p Paths) clearSiteFiles() error {
+func (p Paths) clearSiteFiles(agent string) error {
 	for _, name := range siteFiles {
+		if agent != "" && !(agent == "codex" && (name == "codex.env" || name == "codex-catalog.json")) {
+			continue
+		}
 		if name == "codex-catalog.json" {
 			text, err := readText(p.CodexConfig())
 			if err != nil {

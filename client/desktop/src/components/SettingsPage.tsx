@@ -10,7 +10,7 @@ import { fontWeights } from "@/lib/font-weight";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
 import { buildDiagnosticJsonBundle } from "@/lib/diagnostics";
-import type { DesktopState } from "@/lib/desktop";
+import type { Agent, DesktopState } from "@/lib/desktop";
 import type { ThemeMode } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "react-i18next";
@@ -25,7 +25,7 @@ const engineLabels = { ready: "已连接", starting: "正在启动", unavailable
 const toolLabels = { installed: "已安装", missing: "未安装", checking: "检测中", unsupported: "此平台不可用", unknown: "待检测" };
 const connectionLabels = {
   ok: "可用", none: "未接入", nocli: "未安装命令行", broken: "需要修复",
-  offline: "连接失败", expired: "连接已过期", conflict: "配置冲突", disabled: "账户停用", stopped: "已停用", unknown: "待检测",
+  checking: "正在检查", withdrawn: "需要核对权限", offline: "连接待确认", expired: "连接已过期", conflict: "配置冲突", disabled: "账户停用", stopped: "已停用", unknown: "待检测",
 };
 const workspaceLabels = {
   ready: "基础组件已就绪", restart: "等待系统重启", disabled: "虚拟机平台未启用", policy: "受系统策略限制",
@@ -187,6 +187,7 @@ export function SettingsPage({
   onToolUpdates,
   onCopyReport,
   onRestore,
+  onSignOut,
 }: {
   mode: ThemeMode;
   setMode: (mode: ThemeMode) => void;
@@ -200,7 +201,8 @@ export function SettingsPage({
   onClientUpdate: () => void;
   onToolUpdates: () => void;
   onCopyReport?: () => void;
-  onRestore: () => void;
+  onRestore: (agent?: Agent) => void;
+  onSignOut: () => void;
 }) {
   const { t } = useTranslation();
   const shape = useShape();
@@ -325,18 +327,30 @@ export function SettingsPage({
           <h2 className={cn(typeClass("subtitle"), "mb-1 mt-0 text-destructive")} style={{ fontVariationSettings: fontWeights.semibold }}>
             恢复
           </h2>
+          {state?.statuses.filter(s => s.configured).map(s => (
+            <SettingRow key={s.agent} title={s.name} note="只解除这个助手的接入，保留另一个助手和本机登录。">
+              <Button variant="tertiary" size="compact" disabled={disabled || installing} onClick={() => onRestore(s.agent)}>
+                仅还原 {s.name}
+              </Button>
+            </SettingRow>
+          ))}
           <SettingRow
             title="全部恢复设置"
-            note="把两个助手恢复到接上之前的设置，停用这里加的 MCP 服务和 Skills，并移除命令行路径。会先请你确认。"
+            note="把两个助手恢复到接上之前的设置，停用这里加的 MCP 服务和 Skills，并移除命令行路径。保留本机登录。"
           >
             <Button
               variant="destructive"
               size="compact"
               leadingIcon={RotateCcw}
               disabled={disabled || installing}
-              onClick={onRestore}
+              onClick={() => onRestore()}
             >
               全部恢复设置
+            </Button>
+          </SettingRow>
+          <SettingRow title="退出本机" note="还原两个助手并清除本机登录授权和余额缓存。其他设备不受影响。">
+            <Button variant="destructive" size="compact" disabled={disabled || installing} onClick={onSignOut}>
+              退出本机并还原
             </Button>
           </SettingRow>
         </Card>

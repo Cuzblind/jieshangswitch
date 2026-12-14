@@ -109,6 +109,7 @@ func DesktopEnv() (Env, error) {
 	e.InstallDiagnostics = tools.diagnostics
 	e.Launch, e.LaunchGUI = tools.launchCLI, tools.launchGUI
 	e.watchClaudePicker = e.GOOS == "windows"
+	e.codexLaunchModel = paths().CodexLaunchModel
 	e.Edited = func() bool { return editedSinceWrite() || desktopGUIEdited() }
 	e.Restore = func(confirm bool) (bool, error) {
 		if _, err := readGUIBackups(); err != nil {
@@ -286,6 +287,11 @@ func (a *App) refreshDesktopBalance() error {
 		return errors.New("工作区已变更，请全部刷新")
 	}
 	a.balance = balance
+	for i := range a.statuses {
+		if a.statuses[i].Agent == agent {
+			a.statuses[i].BalanceText = balance.Text
+		}
+	}
 	a.today = meta.today
 	return nil
 }
@@ -303,8 +309,9 @@ type desktopConnectionCheck struct {
 }
 
 func (a *App) applyDesktopCheck(st *AgentStatus, secret string) {
-	// Balance errors (disabled, stopped, expired, offline) remain authoritative.
-	if st.State != "ok" {
+	// A timeout is inconclusive. Never let it mask a real authorization
+	// rejection or a conflicting login from the other check.
+	if st.State != "ok" && st.State != "offline" {
 		return
 	}
 	a.mu.Lock()
@@ -313,11 +320,13 @@ func (a *App) applyDesktopCheck(st *AgentStatus, secret string) {
 	switch {
 	case a.env.OfficialLogin(st.Agent):
 		st.State, st.Badge, st.Button, st.Action = "conflict", "需要修复登录", "一键修好", "fix"
-	case checked.secret == secret && checked.err != nil:
-		st.State, st.Badge, st.Button, st.Action = "offline", "暂时连不上", "一键修好", "fix"
-		if errors.Is(checked.err, errExpired) {
-			st.State, st.Badge, st.Button, st.Action = "expired", "需要重新接上", "重新接上", "connect"
-		}
+	case checked.secret == secret && errors.Is(checked.err, errExpired):
+		st.State, st.Badge, st.Button, st.Action = "expired", "需要重新接上", "重新接上", "connect"
+	case readCatalogCache(a.origin, st.Agent, secret).Withdrawn:
+		markWithdrawn(st)
+	case st.State == "offline" || checked.secret == secret && checked.err != nil:
+		st.State, st.Badge, st.Button, st.Action = "offline", "连接待确认", "重新检查", "check"
+		st.Note = "本机配置已保留，可以直接打开。发送消息仍需连通网关。"
 	}
 }
 
@@ -345,7 +354,7 @@ func (a *App) finishDesktopConnection(agent string) {
 	var shouldInstall bool
 	var checks sync.WaitGroup
 	checks.Go(func() { a.refreshStatus(true) })
-	checks.Go(func() { shouldInstall = a.shouldAutoInstallGUI(agent) })
+	checks.Go(func() { shouldInstall = !session.keepExistingTools && a.shouldAutoInstallGUI(agent) })
 	fallback, catalogErr := a.loadReservedDesktopCatalogWithNotice(read, secret, true)
 	checks.Wait()
 	a.mu.Lock()
@@ -355,9 +364,10 @@ func (a *App) finishDesktopConnection(agent string) {
 		st := &a.statuses[i]
 		if st.Agent == agent {
 			running = st.Running
-			if denied && st.State == "ok" {
+			if denied && (st.State == "ok" || st.State == "withdrawn") {
 				// A balance response alone cannot overturn a catalog denial.
 				st.State, st.Badge, st.Button, st.Action = "expired", "需要重新接上", "重新接上", "connect"
+				st.Note = ""
 			}
 			denied = denied || st.State == "disabled" || st.State == "expired" || st.State == "stopped"
 		}
@@ -408,25 +418,11 @@ func (a *App) finishDesktopConnection(agent string) {
 	a.setView(v)
 }
 
-// DesktopAction is called by a single worker. Only explicitly enumerated
+// DesktopAction serializes mutations, allowing independent launches. Only explicitly enumerated
 // operations are available; there is no generic process or filesystem API.
 func (a *App) DesktopAction(r DesktopRequest) error {
-	if (r.Action == "launch" || r.Action == "launch-gui") && r.Agent == "codex" && loadModelPrefs().CodexModel == "glm-5.3-flashx" {
-		secret, ok := a.env.Configured("codex", a.origin)
-		if ok {
-			if err := a.loadDesktopCatalog("codex", secret, false); err != nil {
-				return errors.New("暂时无法核对 GLM 的线路兼容性，请刷新后重试")
-			}
-			a.mu.Lock()
-			cat := a.publishedCatalogLocked("codex")
-			a.mu.Unlock()
-			if cat == nil || cat.NeedsReplacement {
-				return errors.New("当前线路的 GLM 暂不支持 Codex，请在可用模型中选择替代模型")
-			}
-		}
-	}
 	switch r.Action {
-	case "balance-refresh", "refresh", "home", "cancel-install", "check-updates", "restore", "restore-confirm", "support", "recharge", "open-pricing", "open-web", "usage-load", "skills-catalog-load", "switch-account", "pick-work-dir", "set-work-dir":
+	case "balance-refresh", "refresh", "home", "cancel-install", "check-updates", "restore", "restore-confirm", "sign-out", "sign-out-confirm", "support", "recharge", "open-pricing", "open-web", "usage-load", "skills-catalog-load", "switch-account", "pick-work-dir", "set-work-dir":
 	default:
 		if !validAgent(r.Agent) {
 			return errors.New("请选择 Claude Code 或 Codex")
@@ -442,9 +438,32 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		a.cancelDesktopInstall(r.Agent)
 	case "install-suite":
 		a.setView(View{Screen: "home"})
-		return a.startDesktopInstall(r.Agent, "all")
+		component := "all"
+		if a.env.ToolSnapshot != nil {
+			for _, tool := range a.env.ToolSnapshot() {
+				if tool.Agent != r.Agent {
+					continue
+				}
+				if tool.GUIInstalled && !tool.CLIInstalled {
+					component = "cli"
+				}
+				if tool.CLIInstalled && !tool.GUIInstalled && tool.GUIAvailable {
+					component = "gui"
+				}
+			}
+		}
+		return a.startDesktopInstall(r.Agent, component)
 	case "update-tool":
-		if a.env.Running(r.Agent) {
+		checkCLI, checkGUI := true, false
+		if a.env.ToolSnapshot != nil {
+			for _, tool := range a.env.ToolSnapshot() {
+				if tool.Agent == r.Agent {
+					checkCLI = !tool.CLIExternal && newerVersion(tool.LatestCLI, tool.CLIVersion)
+					checkGUI = !tool.GUIExternal && newerVersion(tool.LatestGUI, tool.GUIVersion)
+				}
+			}
+		}
+		if checkCLI && a.env.Running(r.Agent) || checkGUI && a.env.guiRunning != nil && a.env.guiRunning(r.Agent) {
 			return errors.New("请先保存任务并关闭这个助手，再更新")
 		}
 		a.setView(View{Screen: "home"})
@@ -496,6 +515,9 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		target := a.web() + "/account"
 		if ws != nil && ws.Kind == "team" {
 			target = a.web() + "/team"
+		}
+		if ws == nil || (ws.Kind != "team" && ws.Kind != "personal") {
+			return errors.New("暂时无法确认充值工作区，请先刷新账户再充值")
 		}
 		if err := a.env.Open(target); err != nil {
 			return errors.New("没能打开浏览器，请访问 jieshangai.com")
@@ -632,20 +654,21 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if !a.env.FindCLI(r.Agent) {
 			return errors.New("请先安装这个助手")
 		}
-		if _, ok := a.env.Configured(r.Agent, a.origin); !ok {
+		secret, ok := a.env.Configured(r.Agent, a.origin)
+		if !ok {
 			return errors.New("请先接上这个助手")
+		}
+		if err := a.checkLocalLaunch(r.Agent, secret, false); err != nil {
+			return err
 		}
 		if !(r.Agent == "codex" && a.env.GOOS == "windows") && a.env.Running(r.Agent) {
 			a.setView(View{Screen: "notice", Agent: r.Agent, Line: "请先保存正在进行的任务，并关闭这个助手。接上AI不会替你关闭任务。", Button: "已关闭，打开助手", Action: "launch"})
 			return nil
 		}
-		if a.env.OfficialLogin(r.Agent) {
-			return errors.New("请先修复这个助手的登录状态，再打开助手")
-		}
-		if err := a.env.Launch(r.Agent, a.secretFor(r.Agent)); err != nil {
+		if err := a.env.Launch(r.Agent, secret); err != nil {
 			return errors.New("没能打开助手，请再试一次或联系客服")
 		}
-		a.setView(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开 " + agentName(r.Agent) + "，请在新窗口中继续。"})
+		a.setLaunchNotice(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开 " + agentName(r.Agent) + "，请在新窗口中继续。"})
 	case "check-workspace", "enable-workspace":
 		if r.Agent != "claude" || a.env.GOOS != "windows" || a.env.WorkspaceCheck == nil {
 			return errors.New("此操作仅适用于 Windows 上的 Claude 桌面版")
@@ -661,6 +684,9 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if !ok {
 			return errors.New("请先接上这个助手")
 		}
+		if err := a.checkLocalLaunch(r.Agent, secret, true); err != nil {
+			return err
+		}
 		if a.env.LaunchGUI == nil {
 			return errors.New("这个版本暂不支持桌面版启动")
 		}
@@ -674,7 +700,14 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 				read.gui.approved = v.guiSwitch
 			}
 			a.mu.Unlock()
-			err := a.loadReservedDesktopCatalog(read, secret, true)
+			// A verified, unchanged managed menu needs neither a catalog GET nor a rewrite.
+			prefs := loadConnectionModelPrefs(r.Agent, a.origin, secret)
+			local := read.gui.failedSeal == "" && !prefs.ClaudeGUIPending && !prefs.ClaudeTierUnconfirmed &&
+				prefs.ClaudeSyncedTier != "" && offlineClaudeDesktopModel(a.origin, secret) != ""
+			var err error
+			if !local {
+				err = a.loadReservedDesktopCatalog(read, secret, true)
+			}
 			a.connectionMu.Lock()
 			defer a.connectionMu.Unlock()
 			if a.configuredDesktopSecret(r.Agent) != secret {
@@ -691,7 +724,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 				return nil
 			}
 			// Opening an existing, synchronized setup still works offline.
-			prefs := loadConnectionModelPrefs(r.Agent, a.origin, secret)
+			prefs = loadConnectionModelPrefs(r.Agent, a.origin, secret)
 			if err != nil && !(errors.Is(err, errNetwork) && !prefs.ClaudeGUIPending && !prefs.ClaudeTierUnconfirmed) {
 				return fmt.Errorf("桌面模型同步失败：%w", err)
 			}
@@ -699,7 +732,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			catalog := a.publishedCatalogLocked("claude")
 			currentTier := a.desktopTierLocked(r.Agent)
 			a.mu.Unlock()
-			if err != nil {
+			if local || err != nil {
 				entry := readCatalogCache(a.origin, r.Agent, secret)
 				confirmedTier := entry.Tier
 				if confirmedTier == "" && currentTier != "" {
@@ -761,10 +794,12 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			if a.env.watchClaudePicker {
 				watch = prepareClaudePicker(a.origin, secret, catalog)
 			}
-		} else {
-			a.syncDesktopCatalog(r.Agent, secret)
 		}
 		if err := a.env.LaunchGUI(r.Agent, secret, a.origin); err != nil {
+			if errors.Is(err, errCodexUserKey) {
+				a.setView(View{Screen: "error", Agent: "codex", Line: err.Error(), Button: "前往网页核对账户", Action: "switch-account"})
+				return nil
+			}
 			if a.env.GOOS == "windows" && errors.Is(err, errGUIStartItemMissing) {
 				a.setView(View{Screen: "notice", Agent: r.Agent, Line: err.Error(), Button: "打开 Windows 应用设置", Action: "open-app-repair"})
 				return nil
@@ -774,7 +809,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if watch != nil {
 			a.beginClaudePickerWatch(watch)
 		} else {
-			a.setView(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开官方桌面版，请在新窗口中继续。"})
+			a.setLaunchNotice(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开官方桌面版，请在新窗口中继续。"})
 		}
 	case "check":
 		a.setView(working(r.Agent, "正在检查连接……"))
@@ -993,21 +1028,39 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			a.setView(errorView("reauth", r.Agent))
 		}
 		a.finishDesktopConnection(r.Agent)
-	case "restore":
-		v := View{Screen: "confirm", Line: "这会恢复 Claude 和 Codex 命令行及桌面版的接入设置，并停用接上AI添加的 MCP 服务和 Skills，不会删除助手或你的文件。", Button: "全部恢复", Action: "restore-confirm", Second: "先不", Second2: "home", Note: "只恢复这台电脑。网上停用连接请前往我的账户。"}
-		if a.env.Edited() {
-			v.Extra = "检测到你接上后又修改过设置；继续会还原这些文件。"
+	case "restore", "sign-out":
+		return a.confirmRestore(r)
+	case "restore-confirm", "sign-out-confirm":
+		v := a.getView()
+		if !r.Confirm || v.Screen != "confirm" || v.Action != r.Action || v.Agent != r.Agent || v.restoreTarget == nil || *v.restoreTarget != a.restoreTarget() {
+			return errors.New("请先确认要恢复的设置")
 		}
-		a.setView(v)
-	case "restore-confirm":
-		if !r.Confirm || a.getView().Screen != "confirm" || a.getView().Action != "restore-confirm" {
-			return errors.New("请先确认全部恢复设置")
+		for _, op := range a.installTaskSnapshot() {
+			if op.Busy {
+				return errors.New("请先完成或取消安装")
+			}
 		}
-		a.setView(working("", "正在恢复设置……"))
-		if _, err := a.restoreConnections(); err != nil {
-			return errors.New("没能完整恢复，请联系客服")
+		a.setView(working(r.Agent, "正在恢复设置……"))
+		var cleanupErr error
+		notice := "两个助手的接上AI设置已经恢复。"
+		if r.Agent != "" {
+			if err := a.restoreAssistant(r.Agent, *v.restoreTarget); err != nil {
+				return errors.New("还原未完成，请关闭该助手并检查配置文件和备份后重试")
+			}
+			notice = agentName(r.Agent) + " 已还原，另一个助手和本机登录已保留。"
+		} else {
+			if _, err := a.restoreConnections(); err != nil {
+				return errors.New("没能完整恢复，请联系客服")
+			}
+			cleanupErr = clearDesktopAddons()
+			if r.Action == "sign-out-confirm" {
+				removeErr := a.clearClientAuth()
+				if removeErr != nil || loadClientAuth(a.origin) != "" {
+					cleanupErr = errors.Join(cleanupErr, errors.New("本机登录授权仍存在，请检查文件权限并重试退出"))
+				}
+				notice = "已退出本机并还原两个助手。"
+			}
 		}
-		cleanupErr := clearDesktopAddons()
 		for _, agent := range []string{"claude", "codex"} {
 			if list, err := ListMCP(agent); err == nil {
 				cacheMCP(agent, list)
@@ -1018,6 +1071,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		a.mu.Lock()
 		a.current = session{}
+		a.ticket = ""
 		a.balance = nil
 		a.walletAgent = ""
 		a.walletKey = ""
@@ -1035,7 +1089,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if cleanupErr != nil {
 			return fmt.Errorf("接入设置已恢复，但清理未完成：%w", cleanupErr)
 		}
-		a.setView(View{Screen: "home", Notice: "两个助手的接上AI设置已经恢复。"})
+		a.setView(View{Screen: "home", Notice: notice})
 	default:
 		return errors.New("这个操作不可用")
 	}
@@ -1088,24 +1142,44 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 			}
 		}
 	}()
+	run := func(r DesktopRequest) {
+		err := a.DesktopAction(r)
+		message := ""
+		if err != nil {
+			message = err.Error()
+			switch r.Action {
+			case "launch", "launch-gui", "switch-tier", "select-model", "check-tier", "sync-catalog":
+				// The renderer keeps errors and recovery at the initiating control.
+			default:
+				a.setView(View{Screen: "error", Agent: r.Agent, Line: message, Button: "返回首页", Action: "home"})
+			}
+		}
+		emit(r.ID, message)
+	}
 	go func() {
+		// One launch per assistant, with a barrier before any mutation.
+		var launches sync.WaitGroup
+		slots := map[string]chan struct{}{"claude": make(chan struct{}, 1), "codex": make(chan struct{}, 1)}
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case r := <-jobs:
-				err := a.DesktopAction(r)
-				message := ""
-				if err != nil {
-					message = err.Error()
-					switch r.Action {
-					case "switch-tier", "select-model", "check-tier", "sync-catalog":
-						// The renderer keeps errors and recovery at the initiating control.
+				if (r.Action == "launch" || r.Action == "launch-gui") && validAgent(r.Agent) {
+					slot := slots[r.Agent]
+					select {
+					case slot <- struct{}{}:
+						launches.Go(func() { defer func() { <-slot }(); run(r) })
 					default:
-						a.setView(View{Screen: "error", Agent: r.Agent, Line: message, Button: "返回首页", Action: "home"})
+						emit(r.ID, "这个助手正在打开，请稍候")
 					}
+					continue
 				}
-				emit(r.ID, message)
+				launches.Wait()
+				if ctx.Err() != nil {
+					return
+				}
+				run(r)
 			}
 		}
 	}()
@@ -1117,7 +1191,7 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 		}
 	}
 	for _, agent := range []string{"claude", "codex"} {
-		_, configured := a.env.Configured(agent, a.origin)
+		secret, configured := a.env.Configured(agent, a.origin)
 		installed, inspected := false, false
 		if cachedTools != nil {
 			// A cold --version process can take seconds. Publish cached facts and
@@ -1125,14 +1199,18 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 			installed, inspected = cachedTools[agent].CLIInstalled, cachedTools[agent].Inspected
 		}
 		st := AgentStatus{Agent: agent, Name: agentName(agent), Installed: installed, Configured: configured, State: "none", Badge: badgeUnconnected}
-		if !inspected {
-			st.State, st.Badge = "checking", "正在检查"
-		} else if !installed {
+		switch {
+		case configured && readCatalogCache(a.origin, agent, secret).Withdrawn:
+			markWithdrawn(&st)
+		case configured:
+			st.State, st.Badge = "checking", "已配置"
+		case !inspected:
+			st.State, st.Badge = "checking", "正在检查本机应用"
+		case !installed:
 			st.State, st.Badge = "nocli", badgeNoCLI
-		} else if configured {
-			st.State, st.Badge = "checking", "正在检查"
 		}
 		a.mu.Lock()
+		a.bindCatalogCredentialLocked(agent, secret)
 		a.statuses = append(a.statuses, st)
 		a.mu.Unlock()
 	}

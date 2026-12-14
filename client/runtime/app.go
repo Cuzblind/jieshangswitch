@@ -31,23 +31,24 @@ var uiFS embed.FS
 // View is what the page renders. Only user-facing copy lives here: never
 // secrets, origins, paths or raw errors.
 type View struct {
-	guiSwitch    *guiSwitchRequest // private authorization challenge, never serialized
-	Screen       string            `json:"screen"`
-	Agent        string            `json:"agent,omitempty"`
-	Name         string            `json:"name,omitempty"`
-	Line         string            `json:"line,omitempty"`
-	Extra        string            `json:"extra,omitempty"`
-	Button       string            `json:"button,omitempty"`
-	Action       string            `json:"action,omitempty"`
-	Second       string            `json:"second,omitempty"` // grey secondary text button
-	Second2      string            `json:"secondAction,omitempty"`
-	Note         string            `json:"note,omitempty"`
-	Busy         bool              `json:"busy,omitempty"`
-	Cancellable  bool              `json:"cancellable,omitempty"`
-	Notice       string            `json:"notice,omitempty"` // desktop: success line shown as a toast on home
-	NoticeTone   string            `json:"noticeTone,omitempty"`
-	SwitchStatus string            `json:"switchStatus,omitempty"`
-	Data         map[string]string `json:"data,omitempty"`
+	restoreTarget *restoreTarget
+	guiSwitch     *guiSwitchRequest // private authorization challenge, never serialized
+	Screen        string            `json:"screen"`
+	Agent         string            `json:"agent,omitempty"`
+	Name          string            `json:"name,omitempty"`
+	Line          string            `json:"line,omitempty"`
+	Extra         string            `json:"extra,omitempty"`
+	Button        string            `json:"button,omitempty"`
+	Action        string            `json:"action,omitempty"`
+	Second        string            `json:"second,omitempty"` // grey secondary text button
+	Second2       string            `json:"secondAction,omitempty"`
+	Note          string            `json:"note,omitempty"`
+	Busy          bool              `json:"busy,omitempty"`
+	Cancellable   bool              `json:"cancellable,omitempty"`
+	Notice        string            `json:"notice,omitempty"` // desktop: success line shown as a toast on home
+	NoticeTone    string            `json:"noticeTone,omitempty"`
+	SwitchStatus  string            `json:"switchStatus,omitempty"`
+	Data          map[string]string `json:"data,omitempty"`
 }
 
 type TierOption struct {
@@ -59,6 +60,9 @@ type TierOption struct {
 }
 
 type AgentStatus struct {
+	AccountLabel   string       `json:"accountLabel,omitempty"`
+	WorkspaceLabel string       `json:"workspaceLabel,omitempty"`
+	BalanceText    string       `json:"balanceText,omitempty"`
 	Installed      bool         `json:"installed"`
 	Configured     bool         `json:"configured"`
 	Running        bool         `json:"running"`

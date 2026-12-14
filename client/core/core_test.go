@@ -602,3 +602,52 @@ func TestPS1RestoreRules(t *testing.T) {
 		t.Fatalf("ps1 old user tree %q", got)
 	}
 }
+
+func TestScopedRestorePreservesOtherBackupAndUserEdits(t *testing.T) {
+	root := t.TempDir()
+	fx := fixtures["existing"]
+	seed(t, root, fx)
+	p := Paths{Root: root}
+	if err := p.WriteClaude(ClaudeOpts{Origin: testOrigin, Secret: testSecret}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WriteCodex(CodexOpts{Origin: testOrigin, Secret: testSecret, Shell: "/bin/bash"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(p.ClaudeSettings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := os.ReadFile(p.Bashrc())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc = append(rc, []byte("\nexport KEEP_USER_CHANGE=yes\n")...)
+	if err := os.WriteFile(p.Bashrc(), rc, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.RestoreAgent("codex", RestoreOpts{}); err != ErrNeedsConfirm {
+		t.Fatalf("missing confirmation: %v", err)
+	}
+	report, err := p.RestoreAgent("codex", RestoreOpts{Confirm: true, Origin: testOrigin})
+	if err != nil || len(report.RecoveryCopies) != 1 {
+		t.Fatal(err, report)
+	}
+	copyData, err := os.ReadFile(report.RecoveryCopies[0])
+	if err != nil || string(copyData) != string(rc) {
+		t.Fatal("lost post-install edits")
+	}
+	after, err := os.ReadFile(p.ClaudeSettings())
+	if err != nil || string(after) != string(before) {
+		t.Fatal("unrelated assistant modified")
+	}
+	if _, err := p.Restore(RestoreOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	for rel, body := range fx {
+		got, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil || string(got) != body {
+			t.Errorf("wrong original: %v %s", err, rel)
+		}
+	}
+}

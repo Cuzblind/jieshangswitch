@@ -261,7 +261,7 @@ func TestToolDownloadReportsPercentageProgress(t *testing.T) {
 	}
 }
 
-func TestConnectAutoStartsMissingGUIAndTierSwitchIncludesRestartHint(t *testing.T) {
+func TestConnectKeepsExistingCLIAndInstallsGUIOnlyOnRequest(t *testing.T) {
 	g := &fakeGW{models: 200}
 	base := g.handler()
 	var probes atomic.Int32
@@ -310,7 +310,20 @@ func TestConnectAutoStartsMissingGUIAndTierSwitchIncludesRestartHint(t *testing.
 	if err := a.DesktopAction(DesktopRequest{Action: "connect-ticket", Agent: "claude", Ticket: "goodticket123"}); err != nil {
 		t.Fatal(err)
 	}
-	<-installDone
+	a.installMu.Lock()
+	automatic := a.installations["claude"]
+	a.installMu.Unlock()
+	if automatic != nil || strings.Contains(a.getView().Notice, "安装官方桌面版") {
+		t.Fatal("connecting an existing CLI implicitly installed a desktop")
+	}
+	if err := a.DesktopAction(DesktopRequest{Action: "install-suite", Agent: "claude"}); err != nil {
+		t.Fatal(err)
+	}
+	waitDesktopRead(t, installDone)
+	a.installMu.Lock()
+	op := a.installations["claude"]
+	a.installMu.Unlock()
+	waitDesktopRead(t, op.done)
 	if got := probes.Load(); got != 1 {
 		t.Fatalf("new connection ran %d model probes, want 1", got)
 	}
@@ -318,10 +331,10 @@ func TestConnectAutoStartsMissingGUIAndTierSwitchIncludesRestartHint(t *testing.
 	gotComp := installedComponent
 	mu.Unlock()
 	if gotComp != "claude:gui" {
-		t.Fatalf("expected auto-install of claude:gui, got %q", gotComp)
+		t.Fatalf("expected targeted install of claude:gui, got %q", gotComp)
 	}
-	if !strings.Contains(a.getView().Notice, "安装官方桌面版") {
-		t.Fatalf("expected GUI background install notice, got %q", a.getView().Notice)
+	if op.state.Component != "sync-pending" {
+		t.Fatal("empty catalog reported ready")
 	}
 
 	// Include restart guidance without probing the desktop process for the notice.

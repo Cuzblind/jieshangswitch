@@ -433,6 +433,9 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 			return nil
 		}
 	}
+	if update && desktopGUIRunning(agent) {
+		return errors.New("桌面版正在运行，请保存任务并关闭后重试更新")
+	}
 	progress("正在为当前用户安装桌面版……")
 	out, e := m.installAppxCurrentUser(ctx, p)
 	if e != nil && appxNeedsElevation(out) {

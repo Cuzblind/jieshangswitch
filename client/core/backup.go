@@ -292,12 +292,34 @@ func (m *manifest) matchesOriginal(key string) bool {
 // Restore is the client's /u. Without Confirm it changes nothing when any
 // tracked file was edited after our write.
 func (p Paths) Restore(o RestoreOpts) (RestoreReport, error) {
+	return p.restore(o, "")
+}
+
+// RestoreAgent leaves the other assistant's manifest entries, the shared
+// tool path, preferences and desktop login intact.
+func (p Paths) RestoreAgent(agent string, o RestoreOpts) (RestoreReport, error) {
+	if agent != "claude" && agent != "codex" {
+		return RestoreReport{}, ErrConfigUnreadable
+	}
+	return p.restore(o, agent)
+}
+
+func (p Paths) restore(o RestoreOpts, agent string) (RestoreReport, error) {
 	configMu.Lock()
 	defer configMu.Unlock()
 	var r RestoreReport
 	m, err := p.loadManifest()
 	if err != nil {
 		return r, err
+	}
+	remaining := make(map[string]*BackupEntry)
+	if agent != "" {
+		for key, entry := range m.Files {
+			if !inRestoreScope(key, agent) {
+				remaining[key] = entry
+				delete(m.Files, key)
+			}
+		}
 	}
 	r.Edited = m.edited()
 	if len(r.Edited) > 0 && !o.Confirm {
@@ -318,6 +340,21 @@ func (p Paths) Restore(o RestoreOpts) (RestoreReport, error) {
 	}
 	for _, path := range r.Edited {
 		key := m.key(path)
+		if agent != "" {
+			data, readErr := os.ReadFile(path)
+			if os.IsNotExist(readErr) {
+				continue
+			}
+			if readErr != nil {
+				return r, readErr
+			}
+			copyPath, copyErr := p.saveRecoveryCopy(filepath.Base(path), data)
+			if copyErr != nil {
+				return r, copyErr
+			}
+			r.RecoveryCopies = append(r.RecoveryCopies, copyPath)
+			continue
+		}
 		if _, ok := backups[key]; !ok || (key != claudeKey && key != codexKey) {
 			continue
 		}
@@ -334,7 +371,7 @@ func (p Paths) Restore(o RestoreOpts) (RestoreReport, error) {
 		}
 	}
 	// Validate and clean fallback files before consuming any backups.
-	if err := p.clearFiles(m, backups, o.Origin); err != nil {
+	if err := p.clearFiles(m, backups, o.Origin, agent); err != nil {
 		return r, err
 	}
 	for _, key := range m.keys() {
@@ -359,10 +396,13 @@ func (p Paths) Restore(o RestoreOpts) (RestoreReport, error) {
 		}
 		r.Files = append(r.Files, FileResult{Path: path, UsedBackup: ok})
 	}
-	if err := p.clearSiteFiles(); err != nil {
+	if err := p.clearSiteFiles(agent); err != nil {
 		return r, err
 	}
-	clear(m.Files)
+	m.Files = remaining
+	if agent == "claude" {
+		m.claudeOrigin = ""
+	}
 	if err := m.save(); err != nil {
 		return r, err
 	}

@@ -105,3 +105,5 @@ func kill(agent string) error {
 	}
 	return nil
 }
+
+func removeCodexUserKey(string) error { return nil }

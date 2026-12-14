@@ -790,8 +790,11 @@ function Set-CodexProcessEnv([string]$Secret) {
   if (Test-TrialHome) { return }
   try {
     [Environment]::SetEnvironmentVariable($script:CodexEnvName, $Secret, 'User')
+    if ([Environment]::GetEnvironmentVariable($script:CodexEnvName, 'User') -cne $Secret) {
+      throw 'user-env-failed'
+    }
   } catch {
-    Write-EngineCode 'user-env-failed'
+    throw 'user-env-failed'
   }
   Set-Item -Path ('Env:' + $script:CodexEnvName) -Value $Secret
 }
@@ -1017,6 +1020,11 @@ function Invoke-RelayInstall {
       Set-CodexProcessEnv $secret
     }
   } catch {
+    if ($_.Exception.Message -eq 'user-env-failed') {
+      Write-EngineCode 'user-env-failed'
+      Say '未能保存 Windows 用户设置。请检查本机权限后再试，无需重装。'
+      return 1
+    }
     Write-EngineCode 'config-write-failed'
     Say '写连接的时候出错了。回到网页看看下一步，或打开帮助页联系我们。'
     return 1

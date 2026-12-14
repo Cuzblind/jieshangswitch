@@ -1,7 +1,6 @@
 package clientruntime
 
 import (
-	"context"
 	"testing"
 )
 
@@ -25,9 +24,7 @@ func TestWorkspaceReadiness(t *testing.T) {
 	}
 }
 
-func TestAutomaticWorkspaceRepairScope(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // exercise dispatch without starting a system command on the test machine
+func TestWorkspaceHintOnlyForOptionalSetup(t *testing.T) {
 	for _, tc := range []struct {
 		os, agent, state string
 		want             bool
@@ -39,7 +36,7 @@ func TestAutomaticWorkspaceRepairScope(t *testing.T) {
 	} {
 		m := &toolManager{goos: tc.os, root: t.TempDir(), states: map[string]ToolStatus{tc.agent: {Workspace: &workspaceStatus{State: tc.state}}}}
 		calls := 0
-		m.repairWorkspaceAfterInstall(ctx, tc.agent, func(string) { calls++ })
+		m.workspaceHintAfterInstall(tc.agent, func(string) { calls++ })
 		if (calls == 1) != tc.want {
 			t.Errorf("%+v: got %d calls", tc, calls)
 		}

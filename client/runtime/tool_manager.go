@@ -781,6 +781,9 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	if verifyErr != nil {
 		return processFailure("verify", usedSource, verifyOut, verifyErr)
 	}
+	if update && !m.isolate && running(agent) {
+		return errors.New("命令行正在运行，请保存任务并关闭后重试更新")
+	}
 	dest, err := os.MkdirTemp(base, release.Version+"-")
 	if err != nil {
 		return err

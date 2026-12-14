@@ -415,6 +415,7 @@ describe("desktop assistant flow", () => {
     }));
     api.catalog.mockResolvedValue(confirmed);
     render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "更多 · Claude Code" }));
     const group = await screen.findByRole("group", { name: "Claude Code 线路档位" });
     await userEvent.click(within(group).getByRole("button", { name: "省钱" }));
     expect(within(group).queryByRole("button", { pressed: true })).toBeNull();
@@ -459,6 +460,7 @@ describe("desktop assistant flow", () => {
     expect(await card.findByText("请在打开桌面版时确认配置。")).toBeVisible();
     await userEvent.click(card.getByRole("button", { name: "打开桌面版 · Claude Code" }));
     expect(api.action).toHaveBeenCalledWith("launch-gui", "claude", false);
+    await userEvent.click(await card.findByRole("button", { name: "更多 · Claude Code" }));
     expect(await card.findByText("已写入 1 款")).toBeVisible();
     expect(card.queryByText("请在打开桌面版时确认配置。")).toBeNull();
     expect(api.switchTier).toHaveBeenCalledTimes(change === "tier" ? 1 : 0);

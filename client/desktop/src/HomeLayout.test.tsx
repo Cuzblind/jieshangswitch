@@ -59,6 +59,53 @@ beforeEach(() => {
 });
 
 describe("home layout", () => {
+  it("keeps configured assistants launchable during a gateway timeout and rechecks on wallet refresh", async () => {
+    const saved = fixture({
+      statuses: fixture().statuses.map(s => ({ ...s, state: "offline", badge: "连接待确认", installed: true, configured: true })),
+    });
+    api.state.mockResolvedValue(saved);
+    api.action.mockImplementation(async action => action === "refresh" ? fixture({
+      balance: { text: "余额 ¥33.00", low: false },
+      statuses: saved.statuses.map(s => ({ ...s, state: "ok", badge: "能用了" })),
+    }) : saved);
+    render(<App />);
+    const codex = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(await codex.findByText("连接待确认")).toBeVisible();
+    expect(screen.queryByText("恢复助手连接")).toBeNull();
+    expect(screen.queryByRole("button", { name: /一键修复|测试对话/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "打开桌面版 · Claude Code" })).toBeEnabled();
+    await userEvent.click(codex.getByRole("button", { name: "打开桌面版 · Codex" }));
+    expect(api.action).toHaveBeenLastCalledWith("launch-gui", "codex", false);
+    await userEvent.click(codex.getByRole("button", { name: "打开命令行 · Codex" }));
+    expect(api.action).toHaveBeenLastCalledWith("launch", "codex", false);
+    await userEvent.click(screen.getByRole("button", { name: "刷新余额" }));
+    expect(await screen.findByText("余额 ¥33.00")).toBeVisible();
+    await userEvent.click(codex.getByRole("button", { name: "更多 · Codex" }));
+    expect(codex.getByRole("button", { name: /免费检查连接/ })).toBeEnabled();
+  });
+
+  it("does not let an unrelated CLI update block the installed Codex desktop", async () => {
+    const saved = fixture({
+      statuses: [{ agent: "codex", name: "Codex", state: "offline", badge: "连接待确认", installed: true, configured: true }],
+      tools: [tool({ agent: "codex", cliInstall: { status: "running", phase: "install" }, guiInstall: { status: "ready" } })],
+      installTasks: [{ agent: "codex", busy: true, line: "CLI · 正在安装" }],
+    });
+    api.state.mockResolvedValue(saved);
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "打开桌面版 · Codex" }));
+    expect(api.action).toHaveBeenLastCalledWith("launch-gui", "codex", false);
+  });
+
+  it("waits for the desktop installer itself before allowing a local launch", async () => {
+    api.state.mockResolvedValue(fixture({
+      statuses: [{ agent: "codex", name: "Codex", state: "offline", badge: "连接待确认", installed: true, configured: true }],
+      tools: [tool({ agent: "codex", cliInstall: { status: "running" }, guiInstall: { status: "running" } })],
+      installTasks: [{ agent: "codex", busy: true, line: "桌面版 · 正在安装" }],
+    }));
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "打开桌面版 · Codex" })).toBeDisabled();
+  });
+
   it("distinguishes a connected account and a written menu from Claude loading it", async () => {
     api.state.mockResolvedValue(fixture({ catalogs: { claude: {
       enabled: true, agent: "claude", version: 1, tier: "balanced", gui_model_synced: true,
@@ -69,6 +116,7 @@ describe("home layout", () => {
     const card = within(await screen.findByRole("article", { name: "Claude Code" }));
     expect(await card.findByText("账户已连接")).toBeVisible();
     expect(card.queryByText("能用了")).toBeNull();
+    await userEvent.click(card.getByRole("button", { name: "更多 · Claude Code" }));
     expect(card.getByText("已写入 2 款")).toHaveAttribute("title", expect.stringContaining("本机配置"));
     await userEvent.click(card.getByRole("button", { name: /测试对话/ }));
     const dialog = await screen.findByRole("dialog", { name: "发送一条测试消息？" });
@@ -243,8 +291,22 @@ describe("home layout", () => {
     expect(screen.queryByText(/补装桌面版/)).not.toBeInTheDocument();
   });
 
+  it("requires explicit web authorization for expired credentials and keeps stopped connections stopped", async () => {
+    const state = fixture();
+    state.statuses[0] = { ...state.statuses[0], state: "stopped", badge: "已停用", configured: true };
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "查看账户 · Claude Code" }));
+    expect(api.action).toHaveBeenLastCalledWith("open-web", "claude", false);
+    await userEvent.click(screen.getByRole("button", { name: "重新授权 · Codex" }));
+    expect(api.action).toHaveBeenLastCalledWith("switch-account", "codex", false);
+  });
+
   it("shows repair only for an assistant with a problem, once", async () => {
-    api.state.mockResolvedValue(fixture());
+    const state = fixture();
+    state.statuses[1] = { ...state.statuses[1], state: "conflict", badge: "登录冲突" };
+    api.state.mockResolvedValue(state);
     render(<App />);
     await screen.findByRole("button", { name: "一键修复 · Codex" });
     const claude = await screen.findByRole("article", { name: "Claude Code" });
@@ -253,11 +315,13 @@ describe("home layout", () => {
     expect(names(codex).filter((n) => n.includes("一键修复"))).toHaveLength(1);
   });
 
-  it("opens the desktop app as the primary left action and keeps CLI on the right", async () => {
+  it("keeps the desktop primary with the CLI one click away under More", async () => {
     api.state.mockResolvedValue(fixture());
     render(<App />);
     await screen.findByRole("button", { name: "打开桌面版 · Claude Code" });
     const claude = await screen.findByRole("article", { name: "Claude Code" });
+    expect(within(claude).queryByRole("button", { name: "打开命令行 · Claude Code" })).toBeNull();
+    await userEvent.click(within(claude).getByRole("button", { name: "更多 · Claude Code" }));
     const list = names(claude);
     expect(list.indexOf("打开桌面版 · Claude Code")).toBeGreaterThanOrEqual(0);
     expect(list.indexOf("打开桌面版 · Claude Code")).toBeLessThan(list.indexOf("打开命令行 · Claude Code"));
@@ -442,5 +506,61 @@ describe("home layout", () => {
     expect(alerts[0].textContent?.match(/0X80073D28/g)).toHaveLength(1);
     expect(within(codex).getByRole("button", { name: "重试安装" })).toBeEnabled();
     expect(within(codex).getByRole("button", { name: "查看诊断" })).toBeEnabled();
+  });
+});
+
+describe("daily use with saved settings", () => {
+  const saved = () => fixture({
+    workspace: { kind: "personal", label: "个人工作区" }, accountLabel: "A",
+    statuses: fixture().statuses.map(s => ({ ...s, configured: true, installed: true, state: "ok", badge: "已配置",
+      accountLabel: s.agent === "claude" ? "A" : "B", workspaceLabel: s.agent === "claude" ? "个人工作区" : "团队 B" })),
+  });
+
+  it("opens an existing desktop while checking even with no CLI", async () => {
+    const state = saved();
+    state.tools = [tool({}), tool({ agent: "codex", cliInstalled: false })];
+    state.statuses[1] = { ...state.statuses[1], installed: false, state: "checking" };
+    api.state.mockResolvedValue(state);
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "打开桌面版 · Codex" }));
+    expect(api.action).toHaveBeenLastCalledWith("launch-gui", "codex", false);
+  });
+
+  it("retries failed updates without starting a suite install", async () => {
+    api.state.mockResolvedValue({ ...saved(), installTasks: [{ agent: "codex", component: "update", busy: false, line: "桌面版更新失败", error: "请重试" }] });
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "重试更新" }));
+    expect(api.action).toHaveBeenLastCalledWith("update-tool", "codex", false);
+  });
+
+  it("rechecks a timeout without repair or reauthorization", async () => {
+    const state = saved();
+    state.view = { screen: "error", action: "retry", agent: "codex", button: "再试一次", line: "网关超时" };
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "再试一次" }));
+    expect(api.action).toHaveBeenLastCalledWith("refresh", "codex", false);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("shows separate spending identities and explicitly scopes the browser handoff", async () => {
+    api.state.mockResolvedValue(saved());
+    render(<App />);
+    expect(await screen.findByText(/费用归属 · 团队 B · B/)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "管理账号" }));
+    await userEvent.click(await screen.findByRole("button", { name: /切换 Codex · 团队 B/ }));
+    expect(api.action).toHaveBeenLastCalledWith("switch-account", "codex", false);
+  });
+
+  it("keeps scoped restore distinct from sign out", async () => {
+    api.state.mockResolvedValue(saved());
+    api.action.mockResolvedValue(saved());
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "设置" }));
+    await userEvent.click(await screen.findByRole("button", { name: "仅还原 Codex" }));
+    expect(api.action).toHaveBeenLastCalledWith("restore", "codex", false);
+    await userEvent.click(screen.getByRole("button", { name: "退出本机并还原" }));
+    expect(api.action).toHaveBeenLastCalledWith("sign-out", undefined, false);
   });
 });

@@ -8,6 +8,7 @@ import (
 )
 
 type InstallTask struct {
+	Component string `json:"component,omitempty"`
 	Agent     string `json:"agent"`
 	Line      string `json:"line"`
 	Busy      bool   `json:"busy"`
@@ -111,6 +112,7 @@ func (a *App) finishInstall(op *desktopInstallation, component string, err error
 	_, configured := a.env.Configured(op.state.Agent, a.origin)
 	a.installMu.Lock()
 	defer a.installMu.Unlock()
+	op.state.Component = component
 	op.state.Busy = false
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -119,6 +121,10 @@ func (a *App) finishInstall(op *desktopInstallation, component string, err error
 	case err != nil:
 		op.state.Error = installErrorMessage(err)
 		op.state.Line = "部分组件未完成，已经装好的组件会保留。"
+	case component == "sync-pending":
+		op.state.Line = "应用已安装，模型清单尚未同步。请联网后在可用模型中确认。"
+	case component == "update":
+		op.state.Line = "更新完成，原来的接入配置已保留。"
 	case component == "cli":
 		op.state.Line = "命令行已安装。"
 	case !configured:
@@ -169,9 +175,18 @@ func (a *App) startDesktopInstall(agent, component string) error {
 	go func() {
 		err := a.callDesktopInstaller(ctx, agent, component, func(s string) { a.taskProgress(op, s) })
 		a.desktopLocalRefresh()
-		if err == nil {
+		// Updating binaries never changes the active model or account.
+		if err == nil && component != "update" && component != "cli" {
 			if secret, ok := a.env.Configured(agent, a.origin); ok {
-				a.syncDesktopCatalog(agent, secret)
+				_, syncErr := a.loadReservedDesktopCatalogWithNotice(a.reserveDesktopRead(agent, false), secret, true)
+				a.mu.Lock()
+				cat := a.publishedCatalogLocked(agent)
+				complete := cat != nil && cat.Enabled && len(cat.Models) > 0 && !cat.NeedsReplacement && (agent != "claude" || cat.GUIModelSynced)
+				a.mu.Unlock()
+				if syncErr != nil || !complete {
+					a.finishInstall(op, "sync-pending", nil)
+					return
+				}
 			}
 		}
 		a.finishInstall(op, component, err)
@@ -265,13 +280,13 @@ func desktopInstallFailure(agent, component string, err error) View {
 func (a *App) desktopLocalRefresh() {
 	// Probe outside a.mu: slow process startup must not block snapshots.
 	type facts struct {
-		agent                 string
-		installed, configured bool
+		agent                      string
+		installed, configured, gui bool
 	}
 	var all []facts
 	for _, agent := range []string{"claude", "codex"} {
 		_, configured := a.env.Configured(agent, a.origin)
-		all = append(all, facts{agent, a.env.FindCLI(agent), configured})
+		all = append(all, facts{agent, a.env.FindCLI(agent), configured, a.hasDesktopApp(agent)})
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -282,8 +297,10 @@ func (a *App) desktopLocalRefresh() {
 				continue
 			}
 			s.Installed, s.Configured = f.installed, f.configured
-			if !s.Installed {
+			if !s.Installed && !(s.Configured && f.gui) {
 				s.State, s.Badge = "nocli", badgeNoCLI
+			} else if s.Configured && (s.State == "nocli" || s.State == "none") {
+				s.State, s.Badge = "checking", "已配置"
 			} else if s.State == "nocli" {
 				s.State, s.Badge = "none", badgeUnconnected
 			}

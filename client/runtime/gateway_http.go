@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	gatewayReadTimeout    = 5 * time.Second
-	gatewayAttemptTimeout = 2 * time.Second
+	gatewayReadTimeout    = 8 * time.Second
+	gatewayAttemptTimeout = 4 * time.Second
 	gatewayReadAttempts   = 3
 )
 
@@ -188,6 +188,11 @@ func gatewayAttempt(client *http.Client, req *http.Request, limit int64) (gatewa
 func gatewayRetryable(err *gatewayError) bool {
 	if err == nil {
 		return false
+	}
+	// Only the bounded GET loop uses this policy. A cold TLS connection
+	// can exhaust one attempt while the parent still has time to recover.
+	if err.kind == gatewayTimeout {
+		return true
 	}
 	switch err.status {
 	case 429, 502, 503, 504:

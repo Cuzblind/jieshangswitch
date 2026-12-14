@@ -3,6 +3,7 @@ package clientruntime
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -388,5 +389,72 @@ func TestWalletRefreshPreservesSwitchedWallet(t *testing.T) {
 	}
 	if app.balance.Text != "new wallet" {
 		t.Fatal("late wallet response replaced new balance")
+	}
+}
+
+func TestCodexLaunchAfterBalanceTimeoutUsesExistingConfiguration(t *testing.T) {
+	gw := httptest.NewServer(http.NotFoundHandler())
+	defer gw.Close()
+	a, _ := testDesktopApp(t, gw)
+	a.env.GOOS = "windows"
+	a.env.Configured = func(agent, origin string) (string, bool) {
+		if agent == "codex" {
+			return fakeKey, true
+		}
+		return "", false
+	}
+	var network, launches int
+	a.env.HTTP = &http.Client{Transport: gatewayTestTransport(func(req *http.Request) (*http.Response, error) {
+		network++
+		if req.URL.Path != "/api/install/balance" || req.Method != http.MethodGet {
+			t.Error("unexpected request", req.URL.Path)
+		}
+		return nil, context.DeadlineExceeded
+	})}
+	a.env.LaunchGUI = func(agent, secret, origin string) error {
+		if agent != "codex" || secret != fakeKey || origin != gw.URL {
+			t.Error("wrong connection")
+		}
+		launches++
+		return nil
+	}
+	a.refreshStatus(true)
+	st := a.DesktopState().Statuses[1]
+	if !st.Configured || !st.Installed || st.State != "offline" || st.Action == "fix" || !strings.Contains(st.Note, "保留") {
+		t.Fatalf("timeout prompted a repair: %+v", st)
+	}
+	before := network
+	open := DesktopRequest{Action: "launch-gui", Agent: "codex"}
+	if err := a.DesktopAction(open); err != nil || network != before || launches != 1 {
+		t.Fatal("offline launch did not use the installed profile", err)
+	}
+	a.env.Launch = func(agent, secret string) error {
+		if agent != "codex" || secret != fakeKey {
+			t.Error("wrong CLI connection")
+		}
+		launches++
+		return nil
+	}
+	cli := DesktopRequest{Action: "launch", Agent: "codex"}
+	if err := a.DesktopAction(cli); err != nil || network != before || launches != 2 {
+		t.Fatal("offline CLI launch did not use the installed profile", err)
+	}
+	writeCatalogCache(gw.URL, "codex", fakeKey, catalogCacheEntry{Withdrawn: true})
+	for _, request := range []DesktopRequest{open, cli} {
+		if err := a.DesktopAction(request); err == nil || launches != 2 {
+			t.Fatal("launched despite a known withdrawal")
+		}
+	}
+	a.desktopChecks["codex"] = desktopConnectionCheck{secret: fakeKey, err: errExpired}
+	a.applyDesktopCheck(&st, fakeKey)
+	if st.State != "expired" {
+		t.Fatal("timeout hid a credential rejection")
+	}
+	for _, state := range []string{"disabled", "stopped", "expired"} {
+		st.State = state
+		a.applyDesktopCheck(&st, fakeKey)
+		if st.State != state {
+			t.Fatal("changed explicit rejection", state)
+		}
 	}
 }

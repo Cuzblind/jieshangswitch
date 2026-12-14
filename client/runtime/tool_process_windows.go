@@ -114,6 +114,11 @@ func startGUI(info guiInfo, agent string, env []string) error {
 			// the persisted user variable (install.ps1 Set-CodexProcessEnv). The
 			// broadcast is a best-effort refresh so Explorer-brokered launches
 			// see a value written earlier this session.
+			if os.Getenv("RELAY_HOME") == "" {
+				if err := verifyCodexUserKey(env); err != nil {
+					return err
+				}
+			}
 			_ = broadcastEnvironment()
 		}
 		err := shellActivate(target)

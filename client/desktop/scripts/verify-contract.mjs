@@ -200,7 +200,7 @@ function crossCheckActions(policy, native, ts, go, goApp) {
     equal(policy.file, `Action::${variant} wire name`, name, serdeName);
   }
   const rustNames = [...nameByVariant.values()];
-  equal(policy.file, "Action count", rustNames.length, 54);
+  equal(policy.file, "Action count", rustNames.length, 56);
   const tsUnion = requireMatch(ts, /export type Action\s*=([^;]+);/, "Action");
   sameNames(ts.file, "Action", strings(tsUnion[1]), rustNames, policy.file);
   const clipboard = ["copy-qq", "copy-email", "copy-report", "copy-first-prompt"];
@@ -231,7 +231,7 @@ function crossCheckActions(policy, native, ts, go, goApp) {
   sameNames(go.file, "agent-optional cases", optional, optional.filter(name => dispatchNames.includes(name)));
   sameNames(policy.file, "requires_agent()", [...required, "connect-ticket"],
     dispatchNames.filter(name => !optional.includes(name)), go.file);
-  console.log(`[contract] 54 public actions, 4 native clipboard handlers, 2 engine-only actions and ${required.length} required-agent actions agree.`);
+  console.log(`[contract] ${rustNames.length} public actions, 4 native clipboard handlers, 2 engine-only actions and ${required.length} required-agent actions agree.`);
   return { ...nativeAction, params: requireMatch(native, /async fn desktop_action\(([^]*?)\)\s*->/, "desktop_action parameters")[1] };
 }
 

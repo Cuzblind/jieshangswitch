@@ -105,10 +105,11 @@ func (a *App) saveClientAuth(auth string) {
 	a.mu.Unlock()
 }
 
-func (a *App) clearClientAuth() {
-	_ = removeClientAuth(a.origin)
+func (a *App) clearClientAuth() error {
+	err := removeClientAuth(a.origin)
 	a.mu.Lock()
 	a.clientAuthVal = ""
 	a.clientAuthCached = true
 	a.mu.Unlock()
+	return err
 }

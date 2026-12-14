@@ -521,18 +521,18 @@ func (m *toolManager) install(ctx context.Context, agent, component string, prog
 			if kind == "gui" {
 				label = "桌面版"
 			}
+			s := m.state(agent)
+			if update && (kind == "gui" && (s.GUIExternal || !newerVersion(s.LatestGUI, s.GUIVersion)) ||
+				kind == "cli" && (s.CLIExternal || !newerVersion(s.LatestCLI, s.CLIVersion))) {
+				return
+			}
 			m.component(agent, kind, "running", "正在准备安装", nil)
 			report := func(line string) { m.component(agent, kind, "running", line, nil); progress(label + " · " + line) }
 			var err error
-			s := m.state(agent)
 			if kind == "cli" {
-				if !update || (!s.CLIExternal && newerVersion(s.LatestCLI, s.CLIVersion)) {
-					err = m.installCLI(ctx, agent, update, report)
-				}
+				err = m.installCLI(ctx, agent, update, report)
 			} else {
-				if !update || (!s.GUIExternal && newerVersion(s.LatestGUI, s.GUIVersion)) {
-					err = m.installGUI(ctx, agent, update, report)
-				}
+				err = m.installGUI(ctx, agent, update, report)
 			}
 			m.componentError(agent, kind, err)
 			if err != nil {
@@ -753,7 +753,7 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 	m.forgetGUIProbe(agent)
 	if info, e := inspectGUI(ctx, agent); e == nil && info.Path != "" && !update {
 		m.recordGUI(agent, info)
-		m.repairWorkspaceAfterInstall(ctx, agent, progress)
+		m.workspaceHintAfterInstall(agent, progress)
 		return nil
 	}
 	if err := checkGUIDisk(agent, homeDir(), freeDiskBytes); err != nil {
@@ -778,7 +778,7 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 		return err
 	}
 	if !update {
-		m.repairWorkspaceAfterInstall(ctx, agent, progress)
+		m.workspaceHintAfterInstall(agent, progress)
 	}
 	return nil
 }

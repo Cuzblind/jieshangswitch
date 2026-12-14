@@ -30,6 +30,8 @@ export type Action =
   | "repair"
   | "restore"
   | "restore-confirm"
+  | "sign-out"
+  | "sign-out-confirm"
   | "logout-confirm"
   | "support"
   | "recharge"
@@ -153,6 +155,9 @@ export interface TierOption {
   discount?: string;
 }
 export interface Assistant {
+  accountLabel?: string;
+  workspaceLabel?: string;
+  balanceText?: string;
   agent: Agent;
   name: string;
   state: string;
@@ -166,6 +171,12 @@ export interface Assistant {
   tierLocked?: boolean;
   tierLockReason?: string;
 }
+// A local launch is still possible when the last online checks timed out.
+// Keep online-only operations gated on an actual successful check.
+export function hasLocalConnection(status?: Assistant) {
+  return !!status?.configured && ["offline", "checking", "nocli"].includes(status.state);
+}
+
 export type UsageRange = "24h" | "7d" | "30d" | "90d";
 export interface WorkspaceInfo {
   kind: "personal" | "team" | string;
@@ -297,6 +308,7 @@ export interface DesktopState {
     guiInstall?: {status: string; source?: string; phase?: string; message?: string; notice?: string; failure?: {code: string; nativeCode?: string; message: string; retryable?: boolean}};
   }>;
   installTasks?: Array<{
+    component?: string;
     agent: Agent;
     line: string;
     busy: boolean;
@@ -431,9 +443,11 @@ export function formatToolUpdateTarget(tool: {
 export function viewAction(action?: string): Action {
   switch (action) {
     case "connect":
+    case "switch-account":
     case "home":
     case "open-web":
     case "restore-confirm":
+    case "sign-out-confirm":
     case "logout-confirm":
     case "launch":
     case "open-app-repair":
@@ -442,9 +456,10 @@ export function viewAction(action?: string): Action {
       return action;
     case "launch-try":
       return "launch";
+    case "retry":
+      return "refresh";
     case "fix-login":
     case "fix":
-    case "retry":
     case "fix-stale":
       return "repair";
     case "install-cli":

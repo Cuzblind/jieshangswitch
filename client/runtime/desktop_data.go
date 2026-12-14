@@ -45,6 +45,7 @@ func (a *App) bindCatalogCredentialLocked(agent, secret string) {
 	for i := range a.statuses {
 		if st := &a.statuses[i]; st.Agent == agent {
 			st.Tier, st.Tiers, st.TierLocked, st.TierLockReason = "", nil, false, ""
+			st.AccountLabel, st.WorkspaceLabel, st.BalanceText = "", "", ""
 		}
 	}
 }
