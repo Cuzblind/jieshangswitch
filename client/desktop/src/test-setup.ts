@@ -3,6 +3,10 @@ import { afterEach } from "vitest";
 import { cleanup } from "@testing-library/react";
 
 if (typeof window !== "undefined") {
+  // jsdom does not implement pointer capture on the switch's drag handle.
+  if (!window.HTMLElement.prototype.setPointerCapture) {
+    window.HTMLElement.prototype.setPointerCapture = () => {};
+  }
   if (!window.ResizeObserver) {
     window.ResizeObserver = class ResizeObserver {
       observe() {}

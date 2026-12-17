@@ -1,9 +1,9 @@
+import { versionGap, type Tool } from "@/lib/tool-versions";
 import { SwitchMessage, SwitchLabel } from "./SwitchFeedback";
 import { type SwitchFeedback, switchPending } from "@/hooks/use-assistant-switches";
 import { useEffect, useId, useMemo, useRef, useState, type Ref } from "react";
-import { Check, Copy, ExternalLink, GitCompareArrows, Monitor, RefreshCw, Search, Sparkles, Star, Terminal, X } from "lucide-react";
+import { Check, Copy, ExternalLink, GitCompareArrows, Monitor, RefreshCw, Search, Star, Terminal, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Banner, BannerAction, BannerActions, BannerDescription, BannerTitle } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Elevated } from "@/lib/elevated";
@@ -11,7 +11,6 @@ import { fontWeights } from "@/lib/font-weight";
 import {
   formatContextWindow,
   formatModelPrice,
-  getDesktopCompatibleModels,
   getModelTokenRates,
   groupModelsByVendor,
   isDesktopCompatibleModel,
@@ -78,6 +77,7 @@ type CopyKind = "id" | "cli";
 type CopyResult = { id: string; kind: CopyKind; ok: boolean };
 
 type ModelsPageProps = {
+  tool?: Tool;
   agent: Agent;
   catalog?: CatalogSnapshot;
   connected: boolean;
@@ -134,6 +134,7 @@ export function ModelsPage(props: ModelsPageProps) {
 }
 
 function ModelsCatalogPage({
+  tool,
   agent,
   catalog,
   connected,
@@ -202,14 +203,6 @@ function ModelsCatalogPage({
     });
   }
 
-  const desktopModels = useMemo(
-    () => (agent === "claude" ? getDesktopCompatibleModels(catalog) : []),
-    [agent, catalog],
-  );
-  const desktopModel =
-    agent === "claude" && catalog?.desktop_model
-      ? desktopModels.find((m) => m.id === catalog.desktop_model)?.display_name || catalog.desktop_model
-      : "";
 
   useEffect(() => {
     if (!copyResult) return;
@@ -258,7 +251,7 @@ function ModelsCatalogPage({
   const unknownTier = feedback?.operation === "check-tier" && feedback.phase !== "done";
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-4" role="region" aria-label="本档全部模型">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -267,7 +260,7 @@ function ModelsCatalogPage({
           </Badge>
           {tierShortLabel && !(recovering && feedback?.operation === "check-tier") && (
             <Badge variant="solid" color="blue" size="compact">
-              当前线路 · {tierShortLabel}
+              当前档位 · {tierShortLabel}
             </Badge>
           )}
           {tierLocked && (
@@ -298,7 +291,7 @@ function ModelsCatalogPage({
           )}
           {onOpenPricing && (
             <Button variant="ghost" size="compact" trailingIcon={ExternalLink} onClick={onOpenPricing}>
-              比较线路价格
+              比较各档价格
             </Button>
           )}
           <Button
@@ -318,7 +311,7 @@ function ModelsCatalogPage({
       {canSwitchTier && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 ring-1 ring-border/70">
           <div className="flex flex-wrap items-center gap-2">
-            <span className={cn(typeClass("caption"), "text-muted-foreground")}>计费线路</span>
+            <span className={cn(typeClass("caption"), "text-muted-foreground")}>档位</span>
             <div
               role="group"
               aria-label={`${agentTitle} 切换计费线路`}
@@ -352,7 +345,7 @@ function ModelsCatalogPage({
             </div>
           </div>
           <span className={cn(typeClass("micro"), "text-muted-foreground")}>
-            切换后，{agentTitle} 的后续请求直接按新线路计费
+            切换后，{agent === "codex" ? "Codex" : "Claude"} 的后续请求直接按新档位计费
           </span>
         </div>
       )}
@@ -410,38 +403,6 @@ function ModelsCatalogPage({
             </select>
           </div>
         </div>
-      )}
-
-      {(activeModel || desktopModel) && (
-        <Banner status="info" contrast="low" size="compact" icon={Sparkles}>
-          <BannerTitle>
-            {agent === "claude" ? (
-              <>
-                命令行默认：{activeModel || "未设置"}
-                {catalog?.claude_mode === "cn" ? "（国产省钱模式）" : ""}
-                {desktopModels.length > 0 && ` · 桌面默认：${desktopModel || "未选择"}`}
-              </>
-            ) : (
-              <>当前默认主模型：{activeModel}</>
-            )}
-          </BannerTitle>
-          <BannerDescription>
-            {agent === "claude"
-              ? "命令行与 Claude 桌面版分别记忆默认模型；点击下方卡片可一键设为默认，或复制模型 ID 临时使用。"
-              : `在 ${agentTitle} 中无需手动改文件即可直接开聊；点击下方任意模型卡片的「设为默认」可一键切换，或复制模型 ID 临时使用。`}
-          </BannerDescription>
-          {agent === "claude" && catalog?.claude_mode === "cn" && onSelectModel && (
-            <BannerActions>
-              <BannerAction
-                variant="secondary"
-                disabled={busy || loading || switching || recovering}
-                onClick={() => onSelectModel("", "native")}
-              >
-                <SwitchLabel spin={feedback?.phase === "slow" && target?.mode === "native"}>切回原版 Claude 三档</SwitchLabel>
-              </BannerAction>
-            </BannerActions>
-          )}
-        </Banner>
       )}
 
       {compareModels.length > 0 && (
@@ -503,8 +464,9 @@ function ModelsCatalogPage({
                   </Badge>
                 </div>
               )}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {group.models.map((m) => {
+                  const warnings = [versionGap(tool, m, "cli"), versionGap(tool, m, "gui")].filter(Boolean);
                   const isDefault = !!activeModel && m.id === activeModel;
                   const desktopCompatible = agent === "claude" && isDesktopCompatibleModel(m);
                   const isDesktopDefault = desktopCompatible && !!catalog?.desktop_model && m.id === catalog.desktop_model;
@@ -519,155 +481,160 @@ function ModelsCatalogPage({
                   const cliCopy = modelCopy?.kind === "cli" ? modelCopy : undefined;
                   const vendor = normalizeVendor(m.vendor);
                   return (
-                    <Elevated key={m.id} offset={2} shadowLevel={1} className="rounded-xl">
-                      <Card className="flex h-full flex-col gap-2 rounded-xl p-3.5">
+                    <div key={m.id} className={cn(
+                      "flex h-full flex-col gap-2 rounded-xl border bg-card p-3.5 transition-colors",
+                      isDefault || isDesktopDefault ? "border-[color-mix(in_oklab,var(--cta)_45%,transparent)]" : "border-border hover:border-foreground/20",
+                    )}>
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span
-                              className={cn(typeClass("body"), "text-foreground")}
-                              style={{ fontVariationSettings: fontWeights.semibold }}
-                            >
-                              {m.display_name || m.id}
-                            </span>
-                            {!group.label && (
-                              <Badge variant="ghost" color="gray" size="compact">
-                                {VENDOR_LABEL[vendor] ?? vendor}
-                              </Badge>
-                            )}
-                            <ModelBadges model={m} />
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {isDefault ? (
-                              <Badge variant="solid" color="green" size="compact">
-                                默认
-                              </Badge>
-                            ) : onSelectModel ? (
-                              <Button
-                                variant="tertiary"
-                                size="compact"
-                                leadingIcon={Check}
-                                loading={feedback?.phase === "slow" && isSettingCli}
-                                aria-busy={(switching && isSettingCli) || undefined}
-                                title={
-                                  agent === "claude" && m.is_cn_alternative
-                                    ? "设为默认后将切换为国产省钱模式，命令行各档位统一使用此模型"
-                                    : undefined
-                                }
-                                disabled={busy || loading || switching || recovering}
-                                onClick={() => onSelectModel(m.id)}
+                          <div className="min-w-0">
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                              <span
+                                title={m.id}
+                                className={cn(typeClass("body"), "text-foreground")}
+                                style={{ fontVariationSettings: fontWeights.semibold }}
                               >
-                                设为默认
-                              </Button>
-                            ) : null}
+                                {m.display_name || m.id}
+                              </span>
+                              {!group.label && (
+                                <Badge variant="ghost" color="gray" size="compact">
+                                  {VENDOR_LABEL[vendor] ?? vendor}
+                                </Badge>
+                              )}
+                              <ModelBadges model={m} />
+                            </div>
+                            <p className={cn(typeClass("caption"), "m-0 mt-0.5 tabular-nums text-muted-foreground")}>
+                              {feedback?.phase === "slow" && target?.model === m.id
+                                ? <span role="status">{feedback.message}</span>
+                                : [price, ctx].filter(Boolean).join(" · ") || "价格以账单为准"}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              aria-pressed={favorite}
+                              aria-label={`收藏 ${m.id}`}
+                              title={favorite ? "取消收藏" : "收藏"}
+                              onClick={() => onToggleFavorite(m.id)}
+                              className={cn("inline-flex size-7 items-center justify-center rounded-md hover:bg-hover", favorite ? "text-warning-ink" : "text-muted-foreground")}
+                            >
+                              <Star size={14} aria-hidden="true" className={favorite ? "fill-current" : undefined} />
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={comparing}
+                              aria-label={`对比 ${m.id}`}
+                              title={compareFull ? "最多对比 3 个模型" : comparing ? "移出对比" : "加入对比"}
+                              disabled={compareFull}
+                              onClick={() => toggleComparison(m.id)}
+                              className={cn("inline-flex size-7 items-center justify-center rounded-md hover:bg-hover disabled:opacity-40", comparing ? "text-[color:var(--action-ink)]" : "text-muted-foreground")}
+                            >
+                              <GitCompareArrows size={14} aria-hidden="true" />
+                            </button>
                           </div>
                         </div>
+                        {warnings.map(w => <span key={w} className={cn(typeClass("caption"), "text-warning-ink")}>{w}</span>)}
                         {feedback && target?.model === m.id && (feedback.phase === "error" || feedback.phase === "done") && (
                           <SwitchMessage feedback={feedback} onRetry={onRetry} disabled={busy} />
                         )}
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <code className={cn(typeClass("micro"), "truncate rounded bg-surface-2 px-1.5 py-0.5 font-mono text-foreground ring-1 ring-border/60")}>
-                              {feedback?.phase === "slow" && target?.model === m.id ? (
-                                <span role="status">{feedback.message}</span>
-                              ) : (
-                                m.id
-                              )}
-                            </code>
+                        {/* What this model is used for: one row per place it can be the default. */}
+                        <div className="mt-auto flex flex-col gap-1.5 border-t border-border/60 pt-2">
+                          {agent === "claude" ? (
+                            <>
+                              <div className="flex min-h-7 items-center justify-between gap-2">
+                                <span className={cn(typeClass("caption"), "inline-flex items-center gap-1 text-muted-foreground")}>
+                                  <Monitor size={12} aria-hidden="true" />
+                                  桌面版
+                                </span>
+                                {desktopCompatible && onSelectDesktopModel ? (
+                                  isDesktopDefault ? (
+                                    <Badge variant="solid" color="blue" size="compact">桌面默认</Badge>
+                                  ) : (
+                                    <Button
+                                      variant="tertiary"
+                                      size="compact"
+                                      loading={feedback?.phase === "slow" && isSettingDesktop}
+                                      aria-busy={(switching && isSettingDesktop) || undefined}
+                                      disabled={busy || loading || switching || recovering}
+                                      aria-label={`将 ${m.display_name || m.id} 设为桌面默认`}
+                                      onClick={() => onSelectDesktopModel(m.id, catalog?.tier)}
+                                    >
+                                      设为桌面默认
+                                    </Button>
+                                  )
+                                ) : (
+                                  <span className={cn(typeClass("caption"), "text-muted-foreground")}>不支持，仅命令行可用</span>
+                                )}
+                              </div>
+                              <div className="flex min-h-7 items-center justify-between gap-2">
+                                <span className={cn(typeClass("caption"), "inline-flex items-center gap-1 text-muted-foreground")}>
+                                  <Terminal size={12} aria-hidden="true" />
+                                  命令行
+                                </span>
+                                {isDefault ? (
+                                  <Badge variant="ghost" color="green" size="compact">命令行默认</Badge>
+                                ) : onSelectModel ? (
+                                  <Button
+                                    variant="ghost"
+                                    size="compact"
+                                    loading={feedback?.phase === "slow" && isSettingCli}
+                                    aria-busy={(switching && isSettingCli) || undefined}
+                                    title={m.is_cn_alternative ? "设为命令行默认后会切换为国产省钱模式，命令行各档位统一使用此模型" : undefined}
+                                    disabled={busy || loading || switching || recovering}
+                                    onClick={() => onSelectModel(m.id)}
+                                  >
+                                    设为命令行默认
+                                  </Button>
+                                ) : null}
+                              </div>
+                            </>
+                          ) : (
+                            <div className="flex min-h-7 items-center justify-end gap-2">
+                              {isDefault ? (
+                                <Badge variant="solid" color="green" size="compact">默认</Badge>
+                              ) : onSelectModel ? (
+                                <Button
+                                  variant="tertiary"
+                                  size="compact"
+                                  leadingIcon={Check}
+                                  loading={feedback?.phase === "slow" && isSettingCli}
+                                  aria-busy={(switching && isSettingCli) || undefined}
+                                  disabled={busy || loading || switching || recovering}
+                                  onClick={() => onSelectModel(m.id)}
+                                >
+                                  设为默认
+                                </Button>
+                              ) : null}
+                            </div>
+                          )}
+                          <div className="flex min-w-0 flex-wrap items-center gap-1 text-muted-foreground">
                             <button
                               type="button"
                               aria-label={`复制模型 ID ${m.id}`}
                               onClick={() => void copyModelText(m.id, "id")}
-                              className="inline-flex size-7 shrink-0 items-center justify-center rounded text-[color:var(--action-ink)] hover:bg-hover"
+                              className={cn(typeClass("caption"), "inline-flex items-center gap-1 rounded px-1 py-0.5 hover:bg-hover hover:text-foreground")}
                             >
-                              {modelCopy?.kind === "id" && modelCopy.ok ? (
-                                <Check size={12} className="text-success" aria-hidden="true" />
-                              ) : (
-                                <Copy size={12} aria-hidden="true" />
-                              )}
+                              {modelCopy?.kind === "id" && modelCopy.ok
+                                ? <Check size={12} className="text-success-ink" aria-hidden="true" />
+                                : <Copy size={12} aria-hidden="true" />}
+                              复制模型 ID
                             </button>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2 tabular-nums">
-                            {price && (
-                              <span className={cn(typeClass("micro"), "font-medium text-foreground")}>
-                                {price}
+                            <button
+                              type="button"
+                              aria-label={`复制 CLI 命令 ${m.id}`}
+                              onClick={() => void copyModelText(m.id, "cli")}
+                              className={cn(typeClass("caption"), "inline-flex items-center gap-1 rounded px-1 py-0.5 hover:bg-hover hover:text-foreground")}
+                            >
+                              {cliCopy?.ok ? <Check size={12} className="text-success-ink" aria-hidden="true" /> : <Terminal size={12} aria-hidden="true" />}
+                              {cliCopy ? (cliCopy.ok ? "已复制启动命令" : "复制失败，重试") : "复制启动命令"}
+                            </button>
+                            {modelCopy && (
+                              <span role="status" className={modelCopy.kind === "id" && !modelCopy.ok ? "text-xs text-muted-foreground" : "sr-only"}>
+                                {modelCopy.ok ? "已复制" : "复制失败，请重试"}
                               </span>
                             )}
-                            {ctx && <span className={cn(typeClass("micro"), "text-muted-foreground")}>{ctx}</span>}
                           </div>
                         </div>
-                        <div className="mt-auto flex flex-wrap items-center gap-1.5">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="compact"
-                            leadingIcon={Star}
-                            active={favorite}
-                            aria-pressed={favorite}
-                            aria-label={`收藏 ${m.id}`}
-                            className={cn(favorite && "text-[color:var(--action-ink)] [&_svg]:fill-current")}
-                            onClick={() => onToggleFavorite(m.id)}
-                          >
-                            {favorite ? "已收藏" : "收藏"}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="compact"
-                            leadingIcon={GitCompareArrows}
-                            active={comparing}
-                            aria-pressed={comparing}
-                            aria-label={`对比 ${m.id}`}
-                            className={cn(comparing && "text-[color:var(--action-ink)]")}
-                            disabled={compareFull}
-                            title={compareFull ? "最多对比 3 个模型" : undefined}
-                            onClick={() => toggleComparison(m.id)}
-                          >
-                            {comparing ? "已加入对比" : "对比"}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="compact"
-                            leadingIcon={cliCopy?.ok ? Check : Terminal}
-                            aria-label={`复制 CLI 命令 ${m.id}`}
-                            className="text-[color:var(--action-ink)]"
-                            onClick={() => void copyModelText(m.id, "cli")}
-                          >
-                            {cliCopy ? (cliCopy.ok ? "已复制 CLI 命令" : "复制失败，重试") : "复制 CLI 命令"}
-                          </Button>
-                          {modelCopy && (
-                            <span role="status" className={modelCopy.kind === "id" && !modelCopy.ok ? "text-xs text-muted-foreground" : "sr-only"}>
-                              {modelCopy.ok ? "已复制" : "复制失败，请重试"}
-                            </span>
-                          )}
-                        </div>
-                        {desktopCompatible && onSelectDesktopModel && (
-                          <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/60 pt-2">
-                            <span className={cn(typeClass("micro"), "inline-flex items-center gap-1 text-muted-foreground")}>
-                              <Monitor size={11} aria-hidden="true" />
-                              支持 Claude 桌面版
-                            </span>
-                            {isDesktopDefault ? (
-                              <Badge variant="solid" color="blue" size="compact">
-                                桌面默认
-                              </Badge>
-                            ) : (
-                              <Button
-                                variant="ghost"
-                                size="compact"
-                                loading={feedback?.phase === "slow" && isSettingDesktop}
-                                aria-busy={(switching && isSettingDesktop) || undefined}
-                                disabled={busy || loading || switching || recovering}
-                                aria-label={`将 ${m.display_name || m.id} 设为桌面默认`}
-                                onClick={() => onSelectDesktopModel(m.id, catalog?.tier)}
-                              >
-                                设为桌面默认
-                              </Button>
-                            )}
-                          </div>
-                        )}
-                      </Card>
-                    </Elevated>
+                    </div>
                   );
                 })}
               </div>

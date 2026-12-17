@@ -23,7 +23,7 @@ describe("SkillsPanel", () => {
   it("imports from a zip through the native picker without sending a path", async () => {
     const run = vi.fn().mockResolvedValue(true);
     render(<SkillsPanel agent="codex" skills={[]} busy={false} run={run} />);
-    await userEvent.click(screen.getByRole("button", { name: "从 zip 导入" }));
+    await userEvent.click(screen.getByRole("button", { name: "从 ZIP 导入" }));
     expect(run).toHaveBeenLastCalledWith("skill-import-zip", "");
   });
 
@@ -214,7 +214,7 @@ describe("SkillsPanel", () => {
     await user.click(status.getByRole("radio", { name: "冲突" }));
     expect(screen.getByRole("button", { name: "启用 · 冲突" })).toBeDisabled();
     expect(screen.queryByText("表格")).toBeNull();
-    await user.click(status.getByRole("radio", { name: "外部未托管" }));
+    await user.click(status.getByRole("radio", { name: "未由接上AI 管理" }));
     expect(screen.getByText("自己的")).toBeVisible();
     expect(screen.queryByText("论文写作")).toBeNull();
     await user.click(status.getByRole("radio", { name: "已启用" }));
@@ -228,25 +228,25 @@ describe("SkillsPanel", () => {
     const imported: Skill = { ...skills[1], origin: "claude", description: "整理列名。\n检查缺失值和重复项。" };
     render(<SkillsPanel agent="codex" skills={[hosted, imported, ...skills.slice(2)]} busy={false} run={vi.fn()} />);
     await user.click(screen.getByRole("button", { name: "详情 · 论文写作" }));
-    expect(screen.getByRole("region", { name: "论文写作 详情" })).toHaveTextContent("官方广场 · 接上AI 托管");
+    expect(screen.getByRole("region", { name: "论文写作 详情" })).toHaveTextContent("官方广场 · 由接上AI 管理");
     await user.click(screen.getByRole("button", { name: "详情 · 表格" }));
     const details = within(screen.getByRole("region", { name: "表格 详情" }));
-    expect(details.getByText("从 Claude Code 导入 · 接上AI 托管")).toBeVisible();
+    expect(details.getByText("从 Claude Code 导入 · 由接上AI 管理")).toBeVisible();
     expect(details.getByText("~/.jieshangai/skills/files/sheet")).toBeVisible();
     expect(details.getByText("整理列名。 检查缺失值和重复项。")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "详情 · 自己的" }));
-    expect(screen.getByRole("region", { name: "自己的 详情" })).toHaveTextContent("外部未托管");
+    expect(screen.getByRole("region", { name: "自己的 详情" })).toHaveTextContent("未由接上AI 管理");
     await user.click(screen.getByRole("button", { name: "详情 · 冲突" }));
     const conflict = within(screen.getByRole("region", { name: "冲突 详情" }));
     expect(conflict.getAllByText("~/.codex/skills/clash")).toHaveLength(2);
     expect(conflict.getByText(/先将现有文件或文件夹移到助手的 Skills 目录之外/)).toBeVisible();
     expect(conflict.getByText(/重新打开 Skills 页面/)).toHaveTextContent("点击「启用」");
 
-    const checklist = screen.getByText("ZIP 导入检查清单");
+    const checklist = screen.getByText("导入要求");
     await user.click(checklist);
     expect(checklist.closest("details")).toHaveAttribute("open");
     expect(within(checklist.closest("details")!).getByText("SKILL.md")).toBeVisible();
-    expect(within(checklist.closest("details")!).getByText(/放在 ZIP 根目录/)).toBeVisible();
+    expect(within(checklist.closest("details")!).getByText(/放在最外层/)).toBeVisible();
   });
 
   it("enables selected managed skills sequentially and continues after an item fails", async () => {

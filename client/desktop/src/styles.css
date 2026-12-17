@@ -70,6 +70,9 @@
   --color-dm-hi-base: var(--dm-hi-base);
   --color-warning: var(--warning);
   --color-success: var(--success);
+  /* Bright amber and green fail contrast as text; these are for words. */
+  --color-warning-ink: var(--warning-ink);
+  --color-success-ink: var(--success-ink);
   --color-info: var(--info);
   --lh-micro-compact: var(--lh-micro-compact);
   --fs-micro-compact: var(--fs-micro-compact);
@@ -182,6 +185,9 @@
   --popover-foreground: #171717;
   --primary: #171717;
   --primary-foreground: #fafafa;
+  /* The one solid call-to-action per screen. Blue so it never reads as body text. */
+  --cta: #2563eb;
+  --cta-foreground: #ffffff;
   --secondary: #f5f5f5;
   --secondary-foreground: #171717;
   --muted: #f5f5f5;
@@ -231,18 +237,19 @@
   --lh-title: 22px;
   --fs-title-compact: 15px;
   --lh-title-compact: 20px;
-  --fs-subtitle: 14px;
-  --lh-subtitle: 20px;
-  --fs-subtitle-compact: 13px;
-  --lh-subtitle-compact: 18px;
-  --fs-body: 13px;
-  --lh-body: 20px;
-  --fs-body-compact: 12px;
-  --lh-body-compact: 18px;
-  --fs-caption: 12px;
-  --lh-caption: 16px;
-  --fs-caption-compact: 11px;
-  --lh-caption-compact: 14px;
+  /* Chinese sentences need at least 13px; 11–12px is for short labels only. */
+  --fs-subtitle: 15px;
+  --lh-subtitle: 22px;
+  --fs-subtitle-compact: 14px;
+  --lh-subtitle-compact: 20px;
+  --fs-body: 14px;
+  --lh-body: 22px;
+  --fs-body-compact: 13px;
+  --lh-body-compact: 20px;
+  --fs-caption: 13px;
+  --lh-caption: 19px;
+  --fs-caption-compact: 12px;
+  --lh-caption-compact: 17px;
   --fs-micro: 11px;
   --lh-micro: 14px;
   --fs-micro-compact: 10px;
@@ -250,6 +257,8 @@
   --info: #3B82F6;
   --success: #22C55E;
   --warning: #F59E0B;
+  --success-ink: #187043;
+  --warning-ink: #92400E;
 }
 
 .dark {
@@ -269,6 +278,8 @@
   --popover-foreground: #f5f5f5;
   --primary: #f5f5f5;
   --primary-foreground: #171717;
+  --cta: #7da2ff;
+  --cta-foreground: #0b1220;
   --secondary: #262626;
   --secondary-foreground: #f5f5f5;
   --muted: #262626;
@@ -314,6 +325,8 @@
   --info: #93C5FD;
   --success: #86EFAC;
   --warning: #FCD34D;
+  --success-ink: #86EFAC;
+  --warning-ink: #FCD34D;
 }
 
 @layer base {

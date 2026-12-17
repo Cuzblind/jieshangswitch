@@ -26,11 +26,11 @@ export interface Command {
 
 const pages: ReadonlyArray<{ page: Page; label: string; keywords: string }> = [
   { page: "home", label: "首页", keywords: "home dashboard overview" },
-  { page: "usage", label: "用量与日志", keywords: "usage logs activity billing 消费" },
-  { page: "models", label: "可用模型", keywords: "models catalog 模型目录" },
-  { page: "skills", label: "Skills", keywords: "skills 技能 扩展" },
-  { page: "mcp", label: "MCP 服务", keywords: "mcp servers tools 工具" },
-  { page: "prompts", label: "提示词", keywords: "prompts instructions 指令" },
+  { page: "usage", label: "用量与花费", keywords: "usage logs activity billing 消费 用量与日志 明细" },
+  { page: "models", label: "模型与价格", keywords: "models catalog 模型目录 可用模型 助手详情 price" },
+  { page: "skills", label: "扩展 · Skills", keywords: "skills 技能 扩展 extensions" },
+  { page: "mcp", label: "扩展 · MCP 服务", keywords: "mcp servers tools 工具 扩展 extensions" },
+  { page: "prompts", label: "扩展 · 提示词", keywords: "prompts instructions 指令 扩展 extensions" },
   { page: "settings", label: "设置", keywords: "settings preferences diagnostics 偏好 诊断" },
 ];
 
@@ -79,18 +79,18 @@ export function buildCommands({
       }
 
       const needsDesktopModel = agent === "claude" && catalog && !catalog.desktop_model;
-      if (canLaunch && guiInstalled && !needsDesktopModel && tool?.guiInstall?.status !== "running") assistantAction("launch-gui", "打开桌面版", "open launch desktop gui");
-      if (canLaunch && cliInstalled && tool?.cliInstall?.status !== "running") assistantAction("launch", "打开终端 CLI", "open launch terminal command line 打开命令行");
+      if (canLaunch && guiInstalled && !needsDesktopModel && tool?.guiInstall?.status !== "running") assistantAction("launch-gui", "打开桌面版", "open launch desktop gui 打开");
+      if (canLaunch && cliInstalled && tool?.cliInstall?.status !== "running") assistantAction("launch", "在命令行中打开", "open launch terminal command line cli 打开命令行 终端");
       if (installing) continue;
       if (hasLocalConnection(status)) {
         add("助手操作", `${agent}-check`, `重新检查连接 · ${name}`, "check connection verify", { kind: "action", action: "refresh" });
       } else if (configured && cliInstalled) assistantAction("check", "检查连接", "check connection verify");
-      if (connected) assistantAction("test-chat", "测试对话", "test chat message", "发送一条真实测试消息，产生微量扣费");
+      if (connected) assistantAction("test-chat", "测试模型回复", "test chat message 测试对话 发一句话", "确认后发送一条真实测试消息，会产生少量费用");
       const currentTier = status.tier || catalog?.tier;
       if (connected && currentTier && !status.tierLocked) {
         for (const tier of status.tiers ?? []) {
           if (!tier.name || tier.name === currentTier) continue;
-          add("助手操作", `${agent}-tier-${tier.name}`, `切换线路 · ${name} · ${tier.label}`,
+          add("助手操作", `${agent}-tier-${tier.name}`, `切换档位 · ${name} · ${tier.label}`,
             `switch tier route ${tier.name}`, { kind: "tier", agent, tier: tier.name });
         }
       }
@@ -125,7 +125,7 @@ export function buildCommands({
   if (engineIdle) {
     add("外观与系统", "copy-report", "复制诊断信息", "copy diagnostic report diagnostics support", { kind: "copy-report" });
     if (state.workspace) add("外观与系统", "recharge", "打开充值网页", "open recharge top up balance", { kind: "action", action: "recharge" });
-    add("外观与系统", "pricing", "打开定价网页", "open pricing price compare 线路价格", { kind: "action", action: "open-pricing" });
+    add("外观与系统", "pricing", "打开定价网页", "open pricing price compare 线路价格 档位价格", { kind: "action", action: "open-pricing" });
     add("外观与系统", "web", "打开接上AI网页", "open website web 官网", { kind: "action", action: "open-web" });
   }
   return commands;

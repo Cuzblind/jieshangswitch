@@ -111,7 +111,7 @@ func (a *App) checkLocalLaunch(agent, secret string, gui bool) error {
 				return errors.New("暂时无法核对 GLM 的线路兼容性，请刷新后重试")
 			}
 			if codexNeedsReplacement(entry.Catalog, prefs) {
-				return errors.New("当前线路的 GLM 暂不支持 Codex，请在可用模型中选择替代模型")
+				return errors.New("当前线路的 GLM 暂不支持 Codex，请在 Codex 的「模型与价格」中选择替代模型")
 			}
 		}
 	}
@@ -121,9 +121,12 @@ func (a *App) checkLocalLaunch(agent, secret string, gui bool) error {
 func (a *App) setLaunchNotice(v View) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.view.claudeImport != nil {
+		return
+	}
 	if a.view.Screen == "confirm" && a.view.Agent != v.Agent || a.pickerWatch != nil && v.Agent != "claude" {
 		return
 	}
-	a.cancelPickerLocked()
+	a.cancelManualPickerLocked()
 	a.view = v
 }

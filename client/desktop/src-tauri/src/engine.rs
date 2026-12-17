@@ -156,7 +156,7 @@ impl Engine {
                 }
             }
             engine.alive.store(false, Ordering::SeqCst);
-            engine.fail("客户端服务已停止。请关闭接上AI后重新打开；未完成的操作不会自动重试。");
+            engine.fail("客户端服务已停止。请在菜单栏（Windows 在右下角托盘）选择「完全退出接上AI」，再重新打开；未完成的操作不会自动重试。");
         });
     }
 

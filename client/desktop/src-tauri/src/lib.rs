@@ -4,6 +4,7 @@
 mod engine;
 mod payload;
 mod policy;
+mod tray;
 mod update;
 
 use engine::Engine;
@@ -17,6 +18,7 @@ use tauri::{Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_window_state::StateFlags;
 
 #[tauri::command]
 fn desktop_state(engine: State<'_, Arc<Engine>>) -> Value {
@@ -218,16 +220,28 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        // Hiding to the tray lasts only for this session. Keep restoring window geometry.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             desktop_state,
             desktop_action,
+            tray::tray_prefs_get,
+            tray::tray_prefs_set,
+            tray::system_notify,
             update::check_app_update,
             update::apply_app_update,
             update::cancel_app_update
         ])
         .setup(|app| {
+            if let Err(error) = tray::setup(app.handle()) {
+                eprintln!("无法创建接上AI托盘图标，关闭窗口将退出应用：{error}");
+            }
             let engine = Engine::new(app.handle().clone());
             engine.start();
             app.manage(engine.clone());
@@ -257,14 +271,13 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_page_load(|webview, _| {
-            let _ = webview.window().show();
-        })
+        .on_window_event(tray::on_window_event)
         .build(tauri::generate_context!())
         .expect("接上AI启动失败");
-    app.run(|app, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
-            app.state::<Arc<Engine>>().stop();
-        }
+    app.run(|app, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => focus(app),
+        tauri::RunEvent::Exit => app.state::<Arc<Engine>>().stop(),
+        _ => {}
     });
 }

@@ -1,5 +1,9 @@
 import { useRef, useState } from "react";
-import { Check, Copy, Download, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
+import { Check, ChevronsUpDown, Copy, Download, FolderOpen, LifeBuoy, LogOut, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
+import { DropdownContent, DropdownLabel, DropdownMenu, DropdownSeparator, DropdownTrigger } from "@/components/ui/dropdown";
+import { MenuItem } from "@/components/ui/menu-item";
+import { Switch } from "@/components/ui/switch";
+import type { TrayPrefs } from "@/lib/tray";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -9,7 +13,7 @@ import { Elevated } from "@/lib/elevated";
 import { fontWeights } from "@/lib/font-weight";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
-import { buildDiagnosticJsonBundle } from "@/lib/diagnostics";
+import { buildDiagnosticJsonBundle, workDirKind } from "@/lib/diagnostics";
 import type { Agent, DesktopState } from "@/lib/desktop";
 import type { ThemeMode } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -39,6 +43,13 @@ const shortcuts = [
   { keys: "Enter", label: "执行命令" },
   { keys: "Esc", label: "关闭弹窗" },
 ];
+
+function recentLabel(dir: string, all: string[]) {
+  const base = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() || path;
+  const parts = dir.split(/[\\/]/).filter(Boolean);
+  const name = base(dir);
+  return all.filter(d => d && base(d) === name).length > 1 && parts.length >= 2 ? `${parts[parts.length - 2]}/${name}` : name;
+}
 
 function SettingRow({
   title,
@@ -79,14 +90,13 @@ function HealthTile({ title, rows }: { title: string; rows: [string, string][] }
 }
 
 function DiagnosticsInspector({
-  state, disabled, reportCopied, onCopyReport,
+  state, initialOpen = false,
 }: {
   state?: DesktopState;
-  disabled: boolean;
-  reportCopied: boolean;
-  onCopyReport?: () => void;
+  initialOpen?: boolean;
 }) {
   const [exportMessage, setExportMessage] = useState("");
+  const [open, setOpen] = useState(initialOpen);
   const diagnostic = buildDiagnosticJsonBundle(state);
   const json = JSON.stringify(diagnostic, null, 2);
   const workspace = diagnostic.workspace === "team" ? "团队工作区" : diagnostic.workspace === "personal" ? "个人工作区" : "等待读取";
@@ -120,13 +130,24 @@ function DiagnosticsInspector({
     }
   }
 
+  // A one-line verdict first; the tiles are for support conversations.
+  const issues = (diagnostic.engine !== "ready" ? 1 : 0) +
+    diagnostic.assistants.filter(a => a.configured && a.connection !== "ok").length;
   return (
-    <Elevated offset={2} shadowLevel={2} className="rounded-xl">
-      <Card className="rounded-xl px-5 py-4">
-        <h2 className={cn(typeClass("subtitle"), "mb-1 mt-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-          诊断与排障
-        </h2>
-        <section aria-labelledby="system-health-heading" className="mt-3">
+    <div id="diagnostics" role="region" aria-label="诊断与排障" className="flex flex-col gap-2 border-t border-border/70 py-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <p className={cn(typeClass("body"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>详细诊断</p>
+          <p className={cn(typeClass("caption"), "m-0 mt-0.5", issues ? "text-warning-ink" : "text-muted-foreground")}>
+            {!state ? "等待读取" : issues ? `有 ${issues} 项需要处理` : "未发现异常"}
+          </p>
+        </div>
+        <Button variant="ghost" size="compact" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+          {open ? "收起详细诊断" : "查看详细诊断"}
+        </Button>
+      </div>
+      {open && (<>
+        <section aria-labelledby="system-health-heading" className="mt-1">
           <h3 id="system-health-heading" className={cn(typeClass("caption"), "mb-2 mt-0 text-muted-foreground")}>系统健康</h3>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <HealthTile title="客户端" rows={[
@@ -147,16 +168,11 @@ function DiagnosticsInspector({
                 ["连接", connectionLabels[assistant.connection]],
               ];
               if (assistant.workspace) rows.push(["桌面工作区", workspaceLabels[assistant.workspace]]);
-              return <HealthTile key={assistant.agent} title={assistant.agent === "claude" ? "Claude Code" : "Codex"} rows={rows} />;
+              return <HealthTile key={assistant.agent} title={assistant.agent === "claude" ? "Claude" : "Codex"} rows={rows} />;
             })}
           </div>
         </section>
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          {onCopyReport && (
-            <Button variant="tertiary" size="compact" leadingIcon={reportCopied ? Check : Copy} disabled={disabled} onClick={onCopyReport}>
-              {reportCopied ? "已复制诊断信息" : "复制诊断信息"}
-            </Button>
-          )}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
           <Button variant="tertiary" size="compact" leadingIcon={Download} disabled={!state} onClick={() => void exportJson()}>
             导出 JSON 诊断包
           </Button>
@@ -168,8 +184,8 @@ function DiagnosticsInspector({
           </summary>
           <pre className={cn(typeClass("micro"), "mb-0 mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-muted-foreground")}>{json}</pre>
         </details>
-      </Card>
-    </Elevated>
+      </>)}
+    </div>
   );
 }
 
@@ -188,7 +204,34 @@ export function SettingsPage({
   onCopyReport,
   onRestore,
   onSignOut,
+  availableNotes,
+  onUpdateAll,
+  onSupport,
+  workDir,
+  recentDirs = [],
+  onPickWorkDir,
+  onSelectWorkDir,
+  trayPrefs,
+  trayAvailable = false,
+  onTrayPrefs,
+  onCopyFirstPrompt,
+  firstPromptCopied = false,
+  diagnosticsOpen = false,
 }: {
+  onCopyFirstPrompt?: () => void;
+  firstPromptCopied?: boolean;
+  /** Arriving from 「查看详细诊断」 opens the diagnostics right away. */
+  diagnosticsOpen?: boolean;
+  availableNotes?: string;
+  onUpdateAll?: () => void;
+  onSupport?: () => void;
+  workDir?: string;
+  recentDirs?: string[];
+  onPickWorkDir?: () => void;
+  onSelectWorkDir?: (dir: string) => void;
+  trayPrefs?: TrayPrefs;
+  trayAvailable?: boolean;
+  onTrayPrefs?: (prefs: TrayPrefs) => void;
   mode: ThemeMode;
   setMode: (mode: ThemeMode) => void;
   state?: DesktopState;
@@ -215,146 +258,199 @@ export function SettingsPage({
     ? "助手更新检查未完成，已保留上次结果。"
     : checked && !Number.isNaN(checked.getTime())
       ? `上次检查 ${checked.toLocaleString()}`
-      : "每天自动检查一次";
+      : "每 6 小时自动检查一次";
+
+  const card = (label: string, title: string, children: React.ReactNode, danger = false) => (
+    <Elevated offset={2} shadowLevel={2} className="rounded-xl">
+      <Card className="rounded-xl px-5 py-4" role="region" aria-label={label}>
+        <h2 className={cn(typeClass("subtitle"), "mb-1 mt-0", danger ? "text-destructive" : "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+          {title}
+        </h2>
+        {children}
+      </Card>
+    </Elevated>
+  );
 
   return (
     <section aria-label="设置" className="flex flex-col gap-5">
-      <Elevated offset={2} shadowLevel={2} className="rounded-xl">
-        <Card className="rounded-xl px-5 py-4">
-          <h2 className={cn(typeClass("subtitle"), "mb-1 mt-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-            外观
-          </h2>
-          <SettingRow title="主题" note="跟随系统或手动切换浅色 / 深色界面">
-            <div
-              ref={themeGroupRef}
-              role="group"
-              aria-label="主题"
-              className="relative inline-flex items-center gap-0.5 rounded-lg bg-surface-2 p-0.5 ring-1 ring-border"
-              {...themeHover.handlers}
+      {card("常用设置", "常用", <>
+        <SettingRow title="主题" note="跟随系统，或固定用浅色、深色">
+          <div
+            ref={themeGroupRef}
+            role="group"
+            aria-label="主题"
+            className="relative inline-flex items-center gap-0.5 rounded-lg bg-surface-2 p-0.5 ring-1 ring-border"
+            {...themeHover.handlers}
+          >
+            <FluidHoverHighlight hover={themeHover} className={cn(shape.bg, "z-0")} />
+            {modes.map(({ mode: value, icon: Icon, key }, index) => {
+              const active = mode === value;
+              return (
+                <button
+                  key={value}
+                  ref={(el) => themeHover.registerItem(index, el)}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setMode(value)}
+                  className={cn(
+                    "relative z-10 inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 whitespace-nowrap transition-colors duration-80",
+                    typeClass("caption"),
+                    active ? "choice-active" : "choice-idle",
+                  )}
+                  style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
+                >
+                  <Icon size={13} strokeWidth={1.75} aria-hidden="true" />
+                  {t(key)}
+                </button>
+              );
+            })}
+          </div>
+        </SettingRow>
+        {trayAvailable && trayPrefs && onTrayPrefs && (
+          <>
+            <SettingRow
+              title="关闭窗口后留在后台"
+              note="关掉窗口时接上AI 留在菜单栏（Windows 在右下角托盘），可以从那里直接打开 Claude 或 Codex。完全退出后不再提醒。"
             >
-              <FluidHoverHighlight hover={themeHover} className={cn(shape.bg, "z-0")} />
-              {modes.map(({ mode: value, icon: Icon, key }, index) => {
-                const active = mode === value;
-                return (
-                  <button
-                    key={value}
-                    ref={(el) => themeHover.registerItem(index, el)}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setMode(value)}
-                    className={cn(
-                      "relative z-10 inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 whitespace-nowrap transition-colors duration-80",
-                      typeClass("caption"),
-                      active ? "choice-active" : "choice-idle",
-                    )}
-                    style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
-                  >
-                    <Icon size={13} strokeWidth={1.75} aria-hidden="true" />
-                    {t(key)}
-                  </button>
-                );
-              })}
+              <Switch hideLabel label="关闭窗口后留在后台" checked={trayPrefs.closeToTray} onToggle={() => onTrayPrefs({ ...trayPrefs, closeToTray: !trayPrefs.closeToTray })} />
+            </SettingRow>
+            <SettingRow title="系统通知" note="余额偏低、助手需要更新或连接需要处理时，发一条系统通知，并写明下一步怎么做。">
+              <Switch hideLabel label="系统通知" checked={trayPrefs.notify} onToggle={() => onTrayPrefs({ ...trayPrefs, notify: !trayPrefs.notify })} />
+            </SettingRow>
+          </>
+        )}
+      </>)}
+
+      {card("更新", "更新", <>
+        <SettingRow
+          title="接上AI"
+          note={`当前版本 ${state?.version ?? "—"}${availableVersion ? `，可更新到 ${availableVersion}。${availableNotes || "更新后会自动保留当前的连接配置。"}` : ""}`}
+        >
+          <Button
+            variant="tertiary"
+            size="compact"
+            loading={clientChecking}
+            disabled={clientChecking || clientUpdating || installing}
+            onClick={onClientUpdate}
+          >
+            {clientChecking ? "正在检查…" : availableVersion ? `接上AI有更新 ${availableVersion}` : "检查客户端更新"}
+          </Button>
+        </SettingRow>
+        <SettingRow title="Claude 和 Codex" note={toolUpdateNote}>
+          <Button variant="tertiary" size="compact" loading={toolChecking} disabled={disabled || toolChecking} onClick={onToolUpdates}>
+            {toolChecking ? "正在检查更新…" : "检查助手更新"}
+          </Button>
+          {onUpdateAll && (
+            <Button className="ml-1.5" variant="secondary" size="compact" disabled={disabled || installing} onClick={onUpdateAll}>
+              全部更新
+            </Button>
+          )}
+        </SettingRow>
+      </>)}
+
+      {card("帮助与诊断", "帮助与诊断", <>
+        {onSupport && (
+          <SettingRow title="联系客服" note="客服 QQ 和邮箱，点一下就能复制。">
+            <Button variant="tertiary" size="compact" leadingIcon={LifeBuoy} disabled={disabled} onClick={onSupport}>联系客服</Button>
+          </SettingRow>
+        )}
+        {onCopyReport && (
+          <SettingRow title="复制问题报告" note="遇到问题时复制下来发给客服，已去掉账号和密钥等隐私信息。">
+            <Button variant="tertiary" size="compact" leadingIcon={reportCopied ? Check : Copy} disabled={disabled} onClick={onCopyReport}>
+              {reportCopied ? "已复制问题报告" : "复制问题报告"}
+            </Button>
+          </SettingRow>
+        )}
+        {onCopyFirstPrompt && (
+          <SettingRow title="不知道怎么开始？" note="复制一句示例，打开 Claude 或 Codex 粘贴发送试试。发送后按用量计费。">
+            <Button variant="tertiary" size="compact" leadingIcon={firstPromptCopied ? Check : Copy} onClick={onCopyFirstPrompt}>
+              {firstPromptCopied ? "已复制" : "复制一个例子"}
+            </Button>
+          </SettingRow>
+        )}
+        <DiagnosticsInspector state={state} initialOpen={diagnosticsOpen} />
+      </>)}
+
+      {card("高级设置", "高级", <>
+        {workDir !== undefined && (
+          <SettingRow
+            title="命令行默认文件夹"
+            note={`${workDir || "默认文件夹"} · 只影响「在命令行中打开」，桌面版不受影响`}
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              {recentDirs.length > 0 && (
+                <DropdownMenu size="compact" disabled={disabled}>
+                  <DropdownTrigger
+                    render={
+                      <Button variant="ghost" size="compact" trailingIcon={ChevronsUpDown}>
+                        最近目录
+                      </Button>
+                    }
+                  />
+                  <DropdownContent align="end" sideOffset={6} className="w-64">
+                    <DropdownLabel>最近使用过的工作文件夹</DropdownLabel>
+                    <DropdownSeparator />
+                    {recentDirs.map((dir, index) => (
+                      <MenuItem key={dir} index={index} icon={FolderOpen} label={recentLabel(dir, [workDir ?? "", ...recentDirs])} onSelect={() => onSelectWorkDir?.(dir)} />
+                    ))}
+                    <DropdownSeparator />
+                    <MenuItem index={recentDirs.length} icon={RotateCcw} label="恢复默认工作区" onSelect={() => onSelectWorkDir?.("")} />
+                  </DropdownContent>
+                </DropdownMenu>
+              )}
+              {workDirKind(workDir) !== "default" && (
+                <Button variant="ghost" size="compact" leadingIcon={RotateCcw} disabled={disabled} onClick={() => onSelectWorkDir?.("")}>
+                  恢复默认
+                </Button>
+              )}
+              <Button variant="tertiary" size="compact" leadingIcon={FolderOpen} disabled={disabled} onClick={onPickWorkDir}>
+                选择文件夹
+              </Button>
             </div>
           </SettingRow>
-        </Card>
-      </Elevated>
+        )}
+        <SettingRow title="快捷键" note="按 ⌘K / Ctrl+K 打开命令面板，可以搜索所有操作。">
+          <details className={cn(typeClass("caption"), "text-muted-foreground")}>
+            <summary className="cursor-pointer hover:text-foreground">快捷键一览</summary>
+            <dl className="m-0 mt-2 grid gap-y-1.5">
+              {shortcuts.map(({ keys, label }) => (
+                <div key={keys} className="flex items-center justify-between gap-4">
+                  <dt>{label}</dt>
+                  <dd className="m-0">
+                    <kbd className="whitespace-nowrap rounded border border-border bg-surface-2 px-1.5 py-0.5 font-sans text-foreground">{keys}</kbd>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </details>
+        </SettingRow>
+      </>)}
 
-      <Elevated offset={2} shadowLevel={2} className="rounded-xl">
-        <Card className="rounded-xl px-5 py-4">
-          <div className="mb-1 flex items-center gap-2">
-            <h2 className={cn(typeClass("subtitle"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-              更新
-            </h2>
-            {availableVersion && (
-              <Badge variant="solid" color="accent" size="compact">
-                新版本 {availableVersion}
-              </Badge>
-            )}
-          </div>
-          <SettingRow
-            title="接上AI"
-            note={`当前版本 ${state?.version ?? "—"}${availableVersion ? `，可更新到 ${availableVersion}` : ""}`}
-          >
-            <Button
-              variant="tertiary"
-              size="compact"
-              loading={clientChecking}
-              disabled={clientChecking || clientUpdating || installing}
-              onClick={onClientUpdate}
-            >
-              {clientChecking ? "正在检查…" : availableVersion ? `接上AI有更新 ${availableVersion}` : "检查客户端更新"}
-            </Button>
-          </SettingRow>
-          <SettingRow
-            title="Claude Code 和 Codex"
-            note={toolUpdateNote}
-          >
-            <Button
-              variant="tertiary"
-              size="compact"
-              loading={toolChecking}
-              disabled={disabled || toolChecking}
-              onClick={onToolUpdates}
-            >
-              {toolChecking ? "正在检查更新…" : "检查助手更新"}
-            </Button>
-          </SettingRow>
-        </Card>
-      </Elevated>
-
-      <DiagnosticsInspector state={state} disabled={disabled} reportCopied={reportCopied} onCopyReport={onCopyReport} />
-
-      <Elevated offset={2} shadowLevel={2} className="rounded-xl">
-        <Card className="rounded-xl px-5 py-4">
-          <h2 className={cn(typeClass("subtitle"), "mb-2 mt-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-            快捷键一览
-          </h2>
-          <dl className={cn(typeClass("caption"), "m-0 grid gap-x-6 gap-y-2 sm:grid-cols-2")}>
-            {shortcuts.map(({ keys, label }) => (
-              <div key={keys} className="flex items-center justify-between gap-3">
-                <dt className="text-muted-foreground">{label}</dt>
-                <dd className="m-0">
-                  <kbd className="whitespace-nowrap rounded border border-border bg-surface-2 px-1.5 py-0.5 font-sans text-foreground">{keys}</kbd>
-                </dd>
-              </div>
-            ))}
-          </dl>
-        </Card>
-      </Elevated>
-
-      <Elevated offset={2} shadowLevel={2} className="rounded-xl">
-        <Card className="rounded-xl px-5 py-4">
-          <h2 className={cn(typeClass("subtitle"), "mb-1 mt-0 text-destructive")} style={{ fontVariationSettings: fontWeights.semibold }}>
-            恢复
-          </h2>
-          {state?.statuses.filter(s => s.configured).map(s => (
-            <SettingRow key={s.agent} title={s.name} note="只解除这个助手的接入，保留另一个助手和本机登录。">
+      {card("还原原设置", "还原原设置", <>
+        {state?.statuses.filter(s => s.configured).map(s => {
+          const short = s.agent === "claude" ? "Claude" : "Codex";
+          return (
+            <SettingRow key={s.agent} title={`仅还原 ${short}`} note="只解除这个助手的接入，保留另一个助手和本机登录。">
               <Button variant="tertiary" size="compact" disabled={disabled || installing} onClick={() => onRestore(s.agent)}>
-                仅还原 {s.name}
+                仅还原 {short}
               </Button>
             </SettingRow>
-          ))}
-          <SettingRow
-            title="全部恢复设置"
-            note="把两个助手恢复到接上之前的设置，停用这里加的 MCP 服务和 Skills，并移除命令行路径。保留本机登录。"
-          >
-            <Button
-              variant="destructive"
-              size="compact"
-              leadingIcon={RotateCcw}
-              disabled={disabled || installing}
-              onClick={() => onRestore()}
-            >
-              全部恢复设置
-            </Button>
-          </SettingRow>
-          <SettingRow title="退出本机" note="还原两个助手并清除本机登录授权和余额缓存。其他设备不受影响。">
-            <Button variant="destructive" size="compact" disabled={disabled || installing} onClick={onSignOut}>
-              退出本机并还原
-            </Button>
-          </SettingRow>
-        </Card>
-      </Elevated>
+          );
+        })}
+        <SettingRow
+          title="还原两个助手"
+          note="把两个助手恢复到接上之前的设置，停用这里加的 MCP 服务和 Skills，并移除命令行路径。保留本机登录。"
+        >
+          <Button variant="destructive" size="compact" leadingIcon={RotateCcw} disabled={disabled || installing} onClick={() => onRestore()}>
+            还原两个助手
+          </Button>
+        </SettingRow>
+        <SettingRow title="退出登录并还原" note="还原两个助手，并清除本机登录和余额缓存。其他设备不受影响。">
+          <Button variant="destructive" size="compact" leadingIcon={LogOut} disabled={disabled || installing} onClick={onSignOut}>
+            退出登录并还原
+          </Button>
+        </SettingRow>
+      </>, true)}
     </section>
   );
 }

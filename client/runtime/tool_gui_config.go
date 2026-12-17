@@ -39,7 +39,7 @@ type guiWriteOptions struct {
 }
 
 func (*guiSwitchRequest) Error() string {
-	return "Claude 正在使用另一份配置。请点「打开桌面版」确认是否切换到接上AI。"
+	return "Claude 正在使用另一份配置。请点「打开 Claude」确认是否切换到接上AI。"
 }
 
 type guiFileBackup struct {
@@ -123,19 +123,21 @@ func parseGUIObject(b []byte) (map[string]any, error) {
 }
 
 type DesktopCatalogModel struct {
-	DesktopID       *string  `json:"desktop_id,omitempty"`
-	ID              string   `json:"id"`
-	DisplayName     string   `json:"display_name,omitempty"`
-	Vendor          string   `json:"vendor,omitempty"`
-	ContextWindow   int      `json:"context_window,omitempty"`
-	Visibility      string   `json:"visibility,omitempty"`
-	IsLatest        bool     `json:"is_latest,omitempty"`
-	IsRecommended   bool     `json:"is_recommended,omitempty"`
-	IsCnAlternative bool     `json:"is_cn_alternative,omitempty"`
-	RoleLabel       string   `json:"role_label,omitempty"`
-	InputCNY        *float64 `json:"input_cny,omitempty"`
-	OutputCNY       *float64 `json:"output_cny,omitempty"`
-	PriceLabel      string   `json:"price_label,omitempty"`
+	MinCLIVersion     string   `json:"min_cli_version,omitempty"`
+	MinRuntimeVersion string   `json:"min_runtime_version,omitempty"`
+	DesktopID         *string  `json:"desktop_id,omitempty"`
+	ID                string   `json:"id"`
+	DisplayName       string   `json:"display_name,omitempty"`
+	Vendor            string   `json:"vendor,omitempty"`
+	ContextWindow     int      `json:"context_window,omitempty"`
+	Visibility        string   `json:"visibility,omitempty"`
+	IsLatest          bool     `json:"is_latest,omitempty"`
+	IsRecommended     bool     `json:"is_recommended,omitempty"`
+	IsCnAlternative   bool     `json:"is_cn_alternative,omitempty"`
+	RoleLabel         string   `json:"role_label,omitempty"`
+	InputCNY          *float64 `json:"input_cny,omitempty"`
+	OutputCNY         *float64 `json:"output_cny,omitempty"`
+	PriceLabel        string   `json:"price_label,omitempty"`
 }
 
 type DesktopClaudeSlots struct {
@@ -149,6 +151,7 @@ type DesktopCatalogPayload struct {
 	NeedsReplacement bool                  `json:"needs_replacement,omitempty"`
 	DesktopModel     string                `json:"desktop_model,omitempty"`
 	GUIModelSynced   bool                  `json:"gui_model_synced,omitempty"`
+	GUIModelIssue    string                `json:"gui_model_issue,omitempty"`
 	GUIModelPending  bool                  `json:"gui_model_pending,omitempty"`
 	Enabled          bool                  `json:"enabled"`
 	Source           string                `json:"source,omitempty"`

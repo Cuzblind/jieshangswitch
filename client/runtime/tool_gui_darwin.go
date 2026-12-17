@@ -213,6 +213,13 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 		return errors.New("桌面版复制失败")
 	}
 	dest := filepath.Join(dir, name)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// The user may have reopened the app while its package downloaded.
+	if update && info.Path != "" && guiIsRunning(info) {
+		return errors.New("请先保存任务并退出桌面版，再更新")
+	}
 	old := ""
 	if _, e = os.Stat(dest); e == nil {
 		backup, e := os.MkdirTemp(m.root, "desktop-backup-")

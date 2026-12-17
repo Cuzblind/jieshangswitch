@@ -44,7 +44,8 @@ type DesktopRequest struct {
 	Tier string `json:"tier,omitempty"`
 	// Model and Mode carry user model selection for select-model ("native" | "cn" or explicit model ID).
 	Model string `json:"model,omitempty"`
-	Mode  string `json:"mode,omitempty"`
+	// Update modes select a component, an official guide, or a local runtime refresh.
+	Mode string `json:"mode,omitempty"`
 	// Range selects the usage time window (24h / 7d / 30d / 90d) for usage-load.
 	Range string `json:"range,omitempty"`
 	// WorkDir sets the CLI launch working directory for pick-work-dir / set-work-dir.
@@ -105,6 +106,7 @@ func DesktopEnv() (Env, error) {
 	e.InstallDesktop = tools.install
 	e.InstallCLI = func(agent string) error { return tools.installCLI(context.Background(), agent, false, func(string) {}) }
 	e.ToolSnapshot, e.InspectTools, e.CheckToolUpdates = tools.snapshot, tools.inspect, tools.checkUpdates
+	e.inspectRuntime = tools.inspectRuntime
 	e.WorkspaceCheck = tools.checkWorkspace
 	e.InstallDiagnostics = tools.diagnostics
 	e.Launch, e.LaunchGUI = tools.launchCLI, tools.launchGUI
@@ -174,9 +176,6 @@ func clearDesktopAddons() error {
 }
 
 func NewDesktop(env Env, appVersion string) *App {
-	if env.guiRunning == nil {
-		env.guiRunning = desktopGUIRunning
-	}
 	a := newApp(env)
 	a.desktop = true
 	a.appVersion = appVersion
@@ -332,7 +331,7 @@ func (a *App) applyDesktopCheck(st *AgentStatus, secret string) {
 
 // New connections and repairs share model setup and recovery. Merely passing
 // the credentials check is not proof that the native menu was written.
-func (a *App) finishDesktopConnection(agent string) {
+func (a *App) finishDesktopConnection(agent string, autoOpen bool) {
 	if a.getView().Screen != "success" {
 		a.refreshStatus(true)
 		return
@@ -390,24 +389,63 @@ func (a *App) finishDesktopConnection(agent string) {
 	case cat == nil || !cat.Enabled || len(cat.Models) == 0:
 		v.Notice = name + " 已经接上，当前线路暂无可用模型，请检查线路与模型权限。"
 	case cat.NeedsReplacement || !catalogContainsModel(cat, cat.ActiveModel):
-		v.Notice = name + " 已经接上，请在可用模型中选择一个模型。"
+		v.Notice = name + " 已经接上，请在「模型与价格」中选择一个模型。"
 	default:
 		problem = ""
 		v.Notice = name + " 已经接上，可以打开使用了。"
 	}
-	if problem == "" {
+	var flow *claudeImport
+	if autoOpen && !denied && (shouldInstall || a.hasDesktopApp(agent)) {
+		var conflict *guiSwitchRequest
+		switch {
+		case errors.As(catalogErr, &conflict) && cat != nil && cat.DesktopModel != "" && !shouldInstall:
+			// Ask before touching a foreign profile. The launch handler rechecks
+			// this exact challenge and the menu on approval.
+			a.setView(claudeSwitchView(conflict, &claudeImport{ticket: session.ticket, scope: desktopCredentialScope(a.origin, secret)}))
+			return
+		case problem == "" && cat.GUIModelSynced && cat.DesktopModel != "":
+			flow = &claudeImport{ticket: session.ticket, scope: desktopCredentialScope(a.origin, secret)}
+		case problem == "":
+			problem = "MODEL_UNAVAILABLE"
+			v.Notice = "Claude 已连接，请先选择可用的桌面模型。"
+		}
+	}
+	if !denied && shouldInstall {
+		err := a.startDesktopInstallForConnection(agent, "gui", flow)
+		if err != nil && flow != nil {
+			a.setView(View{Screen: "home", Agent: agent, NoticeTone: "warning", Notice: "桌面版安装尚未完成，请在安装完成后打开 Claude。"})
+			a.progress(session.ticket, -1, "failed", "CLIENT_NOT_RELOADED")
+			return
+		}
+		if err == nil {
+			if flow != nil {
+				a.installMu.Lock()
+				flow.installed = a.installations[agent].done
+				a.installMu.Unlock()
+				v.claudeImport = flow
+			}
+			if problem == "" {
+				v.Notice = name + " 已接通，正在后台为你安装官方桌面版……"
+			} else {
+				v.Notice += "正在后台安装官方桌面版。"
+			}
+			v.NoticeTone = "info"
+		}
+	}
+	if flow != nil {
+		if flow.installed == nil {
+			a.openImportedClaude(flow)
+			return
+		}
+		a.progress(session.ticket, 4, "running", "")
+	} else if problem == "" {
 		a.progress(session.ticket, 5, "done", "")
 	} else {
 		a.progress(session.ticket, -1, "failed", problem)
 		v.NoticeTone = "info"
-	}
-	if !denied && shouldInstall && a.startDesktopInstall(agent, "gui") == nil {
-		if problem == "" {
-			v.Notice = name + " 已接通，正在后台为你安装官方桌面版……"
-		} else {
-			v.Notice += "正在后台安装官方桌面版。"
+		if autoOpen {
+			v.NoticeTone = "warning"
 		}
-		v.NoticeTone = "info"
 	}
 	if !denied && fallback != "" {
 		v.Notice += fallback
@@ -416,6 +454,160 @@ func (a *App) finishDesktopConnection(agent string) {
 		v.Note = "助手还在运行。请先保存任务并关闭它，再打开以使用新的设置。"
 	}
 	a.setView(v)
+}
+
+func claudeSwitchView(conflict *guiSwitchRequest, flow *claudeImport) View {
+	return View{
+		Screen: "confirm", Agent: "claude", Action: "launch-gui", guiSwitch: conflict, claudeImport: flow,
+		Line:   "Claude 桌面版正在使用其他配置，要切换到接上AI 吗？",
+		Extra:  "会先备份原配置。切换后，新会话将使用接上AI 的模型和额度。可在「设置」中使用「全部恢复设置」还原。",
+		Button: "备份并切换", Second: "先不", Second2: "home",
+	}
+}
+
+// Manual opens and import use the same account, desktop menu, consent and price checks.
+func (a *App) launchDesktop(r DesktopRequest, flow *claudeImport) error {
+	secret, ok := a.env.Configured(r.Agent, a.origin)
+	if !ok {
+		return errors.New("请先接上这个助手")
+	}
+	if flow != nil && desktopCredentialScope(a.origin, secret) != flow.scope {
+		return errors.New("接入账号已变更，请重新确认桌面模型")
+	}
+	if err := a.checkLocalLaunch(r.Agent, secret, true); err != nil {
+		return err
+	}
+	if a.env.LaunchGUI == nil {
+		return errors.New("这个版本暂不支持桌面版启动")
+	}
+	var watch *claudePickerWatch
+	if r.Agent == "claude" {
+		a.mu.Lock()
+		if pending := a.view.claudeImport; flow == nil && pending != nil && pending.installed != nil {
+			a.mu.Unlock()
+			return errors.New("正在安装 Claude 桌面版，安装完成后将继续打开。")
+		}
+		if w := a.pickerWatch; flow == nil && w != nil && w.imported != nil &&
+			w.epoch == a.catalogEpoch["claude"] && w.imported.scope == desktopCredentialScope(a.origin, secret) {
+			// An immediate second click must not discard the import's log cursor.
+			a.mu.Unlock()
+			return nil
+		}
+		a.cancelPickerLocked()
+		read := a.reserveDesktopReadLocked(r.Agent, false)
+		read.gui.failedSeal = a.failedSeal
+		if v := a.view; r.Confirm && v.Screen == "confirm" && v.Agent == r.Agent && v.Action == r.Action {
+			read.gui.approved = v.guiSwitch
+		}
+		a.mu.Unlock()
+		// A verified, unchanged managed menu needs neither a catalog GET nor a rewrite.
+		prefs := loadConnectionModelPrefs(r.Agent, a.origin, secret)
+		local := read.gui.failedSeal == "" && !prefs.ClaudeGUIPending && !prefs.ClaudeTierUnconfirmed &&
+			prefs.ClaudeSyncedTier != "" && offlineClaudeDesktopModel(a.origin, secret) != ""
+		var err error
+		if !local {
+			err = a.loadReservedDesktopCatalog(read, secret, true)
+		}
+		a.connectionMu.Lock()
+		defer a.connectionMu.Unlock()
+		if a.configuredDesktopSecret(r.Agent) != secret {
+			return errors.New("接入账号已变更，请重新确认桌面模型")
+		}
+		var conflict *guiSwitchRequest
+		if errors.As(err, &conflict) {
+			a.setView(claudeSwitchView(conflict, flow))
+			return nil
+		}
+		// Opening an existing, synchronized setup still works offline.
+		prefs = loadConnectionModelPrefs(r.Agent, a.origin, secret)
+		if err != nil && !(errors.Is(err, errNetwork) && !prefs.ClaudeGUIPending && !prefs.ClaudeTierUnconfirmed) {
+			return fmt.Errorf("桌面模型同步失败：%w", err)
+		}
+		a.mu.Lock()
+		catalog := a.publishedCatalogLocked("claude")
+		currentTier := a.desktopTierLocked(r.Agent)
+		a.mu.Unlock()
+		if local || err != nil {
+			entry := readCatalogCache(a.origin, r.Agent, secret)
+			confirmedTier := entry.Tier
+			if confirmedTier == "" && currentTier != "" {
+				confirmedTier = currentTier
+			} else if confirmedTier == "" && prefs.scopeChanged {
+				// Older profiles recorded the tier with the synchronized menu.
+				confirmedTier = prefs.ClaudeSyncedTier
+			}
+			cached := offlineClaudeDesktopModel(a.origin, secret)
+			if cached == "" || confirmedTier == "" || prefs.ClaudeSyncedTier != confirmedTier || entry.Withdrawn {
+				return errors.New("无法确认桌面模型，请联网刷新后再打开")
+			}
+			if entry.Catalog != nil && entry.Tier == confirmedTier {
+				catalog = entry.Catalog
+				a.decorateCatalog(r.Agent, secret, catalog)
+			}
+			if catalog != nil {
+				gui := claudeDesktopCatalog(catalog, prefs.ClaudeDesktopByTier[catalog.Tier])
+				if catalog.Tier != prefs.ClaudeSyncedTier || !desktopMenuSynced(a.origin, secret, &gui) {
+					return errors.New("当前线路的桌面清单待同步，请联网刷新后再打开")
+				}
+			} else if strings.Contains(strings.ToLower(cached), "opus") && !prefs.desktopOpusApproved(prefs.ClaudeSyncedTier, cached) {
+				return errors.New("无法确认桌面模型价格，请联网刷新后再打开")
+			}
+		} else if catalog == nil {
+			return errors.New("当前线路的桌面清单待同步，请联网刷新后再打开")
+		}
+		if catalog != nil {
+			model := catalog.DesktopModel
+			if model == "" {
+				if gui := claudeDesktopCatalog(catalog, ""); catalog.Enabled && len(gui.Models) > 0 {
+					return errors.New("请先为当前线路选择桌面默认模型")
+				}
+				return errors.New("当前线路没有可用的 Claude 桌面模型，请使用命令行或切换线路")
+			}
+			if strings.Contains(strings.ToLower(model), "opus") && !prefs.desktopOpusApproved(catalog.Tier, model) {
+				if !r.Confirm || a.desktopOpusConfirmation(catalog.Tier, prefs.ClaudeScope) != model {
+					price := ""
+					for _, m := range catalog.Models {
+						if m.ID == model && m.InputCNY != nil && m.OutputCNY != nil {
+							price = fmt.Sprintf("，每百万 token 输入 ¥%.2f、输出 ¥%.2f，缓存另计", *m.InputCNY, *m.OutputCNY)
+						}
+					}
+					a.setView(View{Screen: "confirm", Agent: "claude", claudeImport: flow, Line: "桌面版将使用 " + model + price, Note: model, Data: map[string]string{"tier": catalog.Tier, "scope": prefs.ClaudeScope}, Button: "使用此模型打开", Action: "launch-gui", Second: "取消", Second2: "home"})
+					return nil
+				}
+				prefs.approveDesktopOpus(catalog.Tier, model)
+				if err := saveModelPrefs(prefs); err != nil {
+					return err
+				}
+			}
+		}
+		if a.env.SyncGUIModels == nil && catalog != nil {
+			gui := claudeDesktopCatalog(catalog, catalog.DesktopModel)
+			if !desktopMenuSynced(a.origin, secret, &gui) {
+				return errGUIChanged
+			}
+		}
+		if a.env.watchClaudePicker {
+			watch = prepareClaudePicker(a.origin, secret, catalog)
+			watch.imported = flow
+		}
+	}
+	if err := a.env.LaunchGUI(r.Agent, secret, a.origin); err != nil {
+		if errors.Is(err, errCodexUserKey) {
+			a.setView(View{Screen: "error", Agent: "codex", Line: err.Error(), Button: "前往网页核对账户", Action: "switch-account"})
+			return nil
+		}
+		if a.env.GOOS == "windows" && errors.Is(err, errGUIStartItemMissing) {
+			a.setView(View{Screen: "notice", Agent: r.Agent, Line: err.Error(), Button: "打开 Windows 应用设置", Action: "open-app-repair"})
+			return nil
+		}
+		return err
+	}
+	if watch != nil {
+		a.beginClaudePickerWatch(watch)
+	} else {
+		a.setLaunchNotice(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开官方桌面版，请在新窗口中继续。"})
+	}
+	return nil
 }
 
 // DesktopAction serializes mutations, allowing independent launches. Only explicitly enumerated
@@ -433,6 +625,10 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 	case "refresh":
 		a.desktopHydrate(context.Background(), true)
 	case "home":
+		if v := a.getView(); v.Action == "launch-gui" && v.claudeImport != nil {
+			// The user declined an in-progress switch or price confirmation.
+			a.progress(v.claudeImport.ticket, -1, "failed", "CLIENT_NOT_RELOADED")
+		}
 		a.setView(View{Screen: "home"})
 	case "cancel-install":
 		a.cancelDesktopInstall(r.Agent)
@@ -454,21 +650,50 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		return a.startDesktopInstall(r.Agent, component)
 	case "update-tool":
-		checkCLI, checkGUI := true, false
+		// Fixed destinations only. The renderer never supplies an arbitrary URL.
+		if r.Mode == "guide-cli" {
+			if r.Agent == "claude" {
+				return a.env.Open("https://code.claude.com/docs/en/setup")
+			}
+			return a.env.Open("https://developers.openai.com/codex/cli/")
+		}
+		if r.Mode == "guide-gui" {
+			if r.Agent == "claude" {
+				return a.env.Open("https://claude.com/download")
+			}
+			return a.env.Open("https://chatgpt.com/download/")
+		}
+		if r.Mode != "" && r.Mode != "cli" && r.Mode != "gui" {
+			return errors.New("请选择命令行或桌面版")
+		}
+		checkCLI, checkGUI := false, false
 		if a.env.ToolSnapshot != nil {
 			for _, tool := range a.env.ToolSnapshot() {
 				if tool.Agent == r.Agent {
-					checkCLI = !tool.CLIExternal && newerVersion(tool.LatestCLI, tool.CLIVersion)
-					checkGUI = !tool.GUIExternal && newerVersion(tool.LatestGUI, tool.GUIVersion)
+					checkCLI = r.Mode != "gui" && tool.updatable("cli")
+					checkGUI = r.Mode != "cli" && tool.updatable("gui")
 				}
 			}
 		}
-		if checkCLI && a.env.Running(r.Agent) || checkGUI && a.env.guiRunning != nil && a.env.guiRunning(r.Agent) {
+		if !checkCLI && !checkGUI {
+			return errors.New("没有可直接更新的组件，请重新检查更新")
+		}
+		if checkCLI && a.env.Running(r.Agent) || checkGUI && a.env.guiBusy(r.Agent) {
 			return errors.New("请先保存任务并关闭这个助手，再更新")
 		}
 		a.setView(View{Screen: "home"})
-		return a.startDesktopInstall(r.Agent, "update")
+		component := "update"
+		if !checkGUI {
+			component = "update-cli"
+		} else if !checkCLI {
+			component = "update-gui"
+		}
+		return a.startDesktopInstall(r.Agent, component)
 	case "check-updates":
+		if r.Mode == "runtime" {
+			a.refreshRuntimeEvidence()
+			return nil
+		}
 		a.startUpdateCheck()
 	case "open-web":
 		a.mu.Lock()
@@ -619,11 +844,27 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		cacheMCP(r.Agent, list)
 	case "connect", "connect-ticket":
+		autoOpen := a.windowsClaudeImport(r.Agent)
+		if autoOpen && r.Action == "connect" && r.Confirm {
+			v := a.getView()
+			if v.Screen != "confirm" || v.Action != "connect" || v.claudeImport == nil {
+				return errors.New("这次导入已取消，请重新发起。")
+			}
+			if v.claudeImport.scope != desktopCredentialScope(a.origin, a.configuredDesktopSecret("claude")) {
+				return errors.New("Claude 的连接已更改，本次导入已取消。")
+			}
+			if v.claudeImport.ticket != "" {
+				r.Action, r.Ticket = "connect-ticket", v.claudeImport.ticket
+			}
+		}
 		if r.Action == "connect-ticket" {
 			if !reTicket.MatchString(r.Ticket) {
 				return errors.New("连接无效，请回网页重新接上")
 			}
 			if a.seenTickets[r.Ticket] {
+				return nil
+			}
+			if autoOpen && a.pauseClaudeImport(r.Ticket) {
 				return nil
 			}
 			a.seenTickets[r.Ticket] = true
@@ -636,12 +877,15 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 				delete(a.seenTickets, r.Ticket)
 			}
 		} else if a.hasClientAuth() {
+			if autoOpen && a.pauseClaudeImport("") {
+				return nil
+			}
 			a.setView(connecting(r.Agent, 1))
 			a.connectFromAuth(r.Agent)
 		} else {
 			a.setView(errorView("reauth", r.Agent))
 		}
-		a.finishDesktopConnection(r.Agent)
+		a.finishDesktopConnection(r.Agent, autoOpen)
 	case "install":
 		err := a.installDesktopComponent(r.Agent, "cli")
 		a.desktopLocalRefresh()
@@ -680,137 +924,15 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		return a.env.Open("ms-settings:appsfeatures")
 	case "launch-gui":
-		secret, ok := a.env.Configured(r.Agent, a.origin)
-		if !ok {
-			return errors.New("请先接上这个助手")
+		var flow *claudeImport
+		if v := a.getView(); r.Confirm && v.Screen == "confirm" && v.Action == r.Action && v.Agent == r.Agent {
+			flow = v.claudeImport
 		}
-		if err := a.checkLocalLaunch(r.Agent, secret, true); err != nil {
-			return err
+		err := a.launchDesktop(r, flow)
+		if flow != nil && err != nil {
+			a.progress(flow.ticket, -1, "failed", "CLIENT_NOT_RELOADED")
 		}
-		if a.env.LaunchGUI == nil {
-			return errors.New("这个版本暂不支持桌面版启动")
-		}
-		var watch *claudePickerWatch
-		if r.Agent == "claude" {
-			a.mu.Lock()
-			a.cancelPickerLocked()
-			read := a.reserveDesktopReadLocked(r.Agent, false)
-			read.gui.failedSeal = a.failedSeal
-			if v := a.view; r.Confirm && v.Screen == "confirm" && v.Agent == r.Agent && v.Action == r.Action {
-				read.gui.approved = v.guiSwitch
-			}
-			a.mu.Unlock()
-			// A verified, unchanged managed menu needs neither a catalog GET nor a rewrite.
-			prefs := loadConnectionModelPrefs(r.Agent, a.origin, secret)
-			local := read.gui.failedSeal == "" && !prefs.ClaudeGUIPending && !prefs.ClaudeTierUnconfirmed &&
-				prefs.ClaudeSyncedTier != "" && offlineClaudeDesktopModel(a.origin, secret) != ""
-			var err error
-			if !local {
-				err = a.loadReservedDesktopCatalog(read, secret, true)
-			}
-			a.connectionMu.Lock()
-			defer a.connectionMu.Unlock()
-			if a.configuredDesktopSecret(r.Agent) != secret {
-				return errors.New("接入账号已变更，请重新确认桌面模型")
-			}
-			var conflict *guiSwitchRequest
-			if errors.As(err, &conflict) {
-				a.setView(View{
-					Screen: "confirm", Agent: r.Agent, Action: r.Action, guiSwitch: conflict,
-					Line:   "Claude 桌面版正在使用其他配置，要切换到接上AI 吗？",
-					Extra:  "会先备份原配置。切换后，新会话将使用接上AI 的模型和额度。可在「设置」中使用「全部恢复设置」还原。",
-					Button: "备份并切换", Second: "先不", Second2: "home",
-				})
-				return nil
-			}
-			// Opening an existing, synchronized setup still works offline.
-			prefs = loadConnectionModelPrefs(r.Agent, a.origin, secret)
-			if err != nil && !(errors.Is(err, errNetwork) && !prefs.ClaudeGUIPending && !prefs.ClaudeTierUnconfirmed) {
-				return fmt.Errorf("桌面模型同步失败：%w", err)
-			}
-			a.mu.Lock()
-			catalog := a.publishedCatalogLocked("claude")
-			currentTier := a.desktopTierLocked(r.Agent)
-			a.mu.Unlock()
-			if local || err != nil {
-				entry := readCatalogCache(a.origin, r.Agent, secret)
-				confirmedTier := entry.Tier
-				if confirmedTier == "" && currentTier != "" {
-					confirmedTier = currentTier
-				} else if confirmedTier == "" && prefs.scopeChanged {
-					// Older profiles recorded the tier with the synchronized menu.
-					confirmedTier = prefs.ClaudeSyncedTier
-				}
-				cached := offlineClaudeDesktopModel(a.origin, secret)
-				if cached == "" || confirmedTier == "" || prefs.ClaudeSyncedTier != confirmedTier || entry.Withdrawn {
-					return errors.New("无法确认桌面模型，请联网刷新后再打开")
-				}
-				if entry.Catalog != nil && entry.Tier == confirmedTier {
-					catalog = entry.Catalog
-					a.decorateCatalog(r.Agent, secret, catalog)
-				}
-				if catalog != nil {
-					gui := claudeDesktopCatalog(catalog, prefs.ClaudeDesktopByTier[catalog.Tier])
-					if catalog.Tier != prefs.ClaudeSyncedTier || !desktopMenuSynced(a.origin, secret, &gui) {
-						return errors.New("当前线路的桌面清单待同步，请联网刷新后再打开")
-					}
-				} else if strings.Contains(strings.ToLower(cached), "opus") && !prefs.desktopOpusApproved(prefs.ClaudeSyncedTier, cached) {
-					return errors.New("无法确认桌面模型价格，请联网刷新后再打开")
-				}
-			} else if catalog == nil {
-				return errors.New("当前线路的桌面清单待同步，请联网刷新后再打开")
-			}
-			if catalog != nil {
-				model := catalog.DesktopModel
-				if model == "" {
-					if gui := claudeDesktopCatalog(catalog, ""); catalog.Enabled && len(gui.Models) > 0 {
-						return errors.New("请先为当前线路选择桌面默认模型")
-					}
-					return errors.New("当前线路没有可用的 Claude 桌面模型，请使用命令行或切换线路")
-				}
-				if strings.Contains(strings.ToLower(model), "opus") && !prefs.desktopOpusApproved(catalog.Tier, model) {
-					if !r.Confirm || a.desktopOpusConfirmation(catalog.Tier, prefs.ClaudeScope) != model {
-						price := ""
-						for _, m := range catalog.Models {
-							if m.ID == model && m.InputCNY != nil && m.OutputCNY != nil {
-								price = fmt.Sprintf("，每百万 token 输入 ¥%.2f、输出 ¥%.2f，缓存另计", *m.InputCNY, *m.OutputCNY)
-							}
-						}
-						a.setView(View{Screen: "confirm", Agent: "claude", Line: "桌面版将使用 " + model + price, Note: model, Data: map[string]string{"tier": catalog.Tier, "scope": prefs.ClaudeScope}, Button: "使用此模型打开", Action: "launch-gui", Second: "取消", Second2: "home"})
-						return nil
-					}
-					prefs.approveDesktopOpus(catalog.Tier, model)
-					if err := saveModelPrefs(prefs); err != nil {
-						return err
-					}
-				}
-			}
-			if a.env.SyncGUIModels == nil && catalog != nil {
-				gui := claudeDesktopCatalog(catalog, catalog.DesktopModel)
-				if !desktopMenuSynced(a.origin, secret, &gui) {
-					return errGUIChanged
-				}
-			}
-			if a.env.watchClaudePicker {
-				watch = prepareClaudePicker(a.origin, secret, catalog)
-			}
-		}
-		if err := a.env.LaunchGUI(r.Agent, secret, a.origin); err != nil {
-			if errors.Is(err, errCodexUserKey) {
-				a.setView(View{Screen: "error", Agent: "codex", Line: err.Error(), Button: "前往网页核对账户", Action: "switch-account"})
-				return nil
-			}
-			if a.env.GOOS == "windows" && errors.Is(err, errGUIStartItemMissing) {
-				a.setView(View{Screen: "notice", Agent: r.Agent, Line: err.Error(), Button: "打开 Windows 应用设置", Action: "open-app-repair"})
-				return nil
-			}
-			return err
-		}
-		if watch != nil {
-			a.beginClaudePickerWatch(watch)
-		} else {
-			a.setLaunchNotice(View{Screen: "home", Agent: r.Agent, NoticeTone: "info", Notice: "已请求打开官方桌面版，请在新窗口中继续。"})
-		}
+		return err
 	case "check":
 		a.setView(working(r.Agent, "正在检查连接……"))
 		err := a.checkConnection(r.Agent, a.secretFor(r.Agent))
@@ -893,6 +1015,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		a.setView(View{Screen: "home", Agent: r.Agent, SwitchStatus: status, Notice: notice})
 	case "select-model":
+		a.refreshRuntimeEvidence()
 		read := a.beginDesktopRead(a.reserveDesktopRead(r.Agent, false), "")
 		secret := read.secret
 		if secret == "" {
@@ -929,7 +1052,10 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 					return errors.New("该模型无法用于 Claude 桌面版")
 				}
 				prefs.setDesktopModel(cat.Tier, chosenModel)
-				if strings.Contains(strings.ToLower(chosenModel), "opus") {
+				// Choosing a model is not approving its price: an Opus choice is
+				// confirmed with the price on the next launch unless the caller
+				// explicitly confirmed it here.
+				if r.Confirm && strings.Contains(strings.ToLower(chosenModel), "opus") {
 					prefs.approveDesktopOpus(cat.Tier, chosenModel)
 				}
 				summary = "桌面版 " + chosenModel
@@ -1027,7 +1153,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		} else {
 			a.setView(errorView("reauth", r.Agent))
 		}
-		a.finishDesktopConnection(r.Agent)
+		a.finishDesktopConnection(r.Agent, false)
 	case "restore", "sign-out":
 		return a.confirmRestore(r)
 	case "restore-confirm", "sign-out-confirm":
@@ -1161,9 +1287,20 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 		var launches sync.WaitGroup
 		slots := map[string]chan struct{}{"claude": make(chan struct{}, 1), "codex": make(chan struct{}, 1)}
 		for {
+			flow := a.getView().claudeImport
+			var installed <-chan struct{}
+			if flow != nil {
+				installed = flow.installed
+			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-installed:
+				launches.Wait()
+				if ctx.Err() != nil {
+					return
+				}
+				a.resumeClaudeInstall(flow)
 			case r := <-jobs:
 				if (r.Action == "launch" || r.Action == "launch-gui") && validAgent(r.Agent) {
 					slot := slots[r.Agent]

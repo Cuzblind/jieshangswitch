@@ -1,7 +1,9 @@
 import { formatCompactTokens } from "@/lib/format-tokens";
-import { Fragment, memo, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Activity, ArrowDown, ArrowDownUp, ArrowUp, ChevronDown, Coins, Download, Hash, RefreshCw } from "lucide-react";
+import { Fragment, memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowDown, ArrowDownUp, ArrowUp, ChevronDown, Download, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { DropdownContent, DropdownMenu, DropdownTrigger } from "@/components/ui/dropdown";
+import { MenuItem } from "@/components/ui/menu-item";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -294,7 +296,13 @@ export function UsagePage({
   onRangeChange,
   onRefresh,
   onGoHome,
+  walletLabel,
+  modelNames,
 }: {
+  /** Whose money this is, e.g. "个人账户". */
+  walletLabel?: string;
+  /** Readable names for model ids, e.g. claude-opus-5-5 → Opus 5.5. */
+  modelNames?: Record<string, string>;
   usage?: UsageSnapshot;
   range: UsageRange;
   loading: boolean;
@@ -304,6 +312,24 @@ export function UsagePage({
   onGoHome: () => void;
 }) {
   const rangeLabel = RANGES.find((r) => r.value === range)?.label ?? "24小时";
+  // Analysis is for the curious; it stays folded until someone opens it once.
+  const [showInsights, setShowInsights] = useState(() => {
+    try {
+      return localStorage.getItem("jieshangai:usage-analysis") === "1";
+    } catch {
+      return false;
+    }
+  });
+  function toggleInsights() {
+    setShowInsights((open) => {
+      try {
+        localStorage.setItem("jieshangai:usage-analysis", open ? "0" : "1");
+      } catch {
+        /* The choice then lasts for this session only. */
+      }
+      return !open;
+    });
+  }
   const currentUsage = usage?.range === range ? usage : undefined;
   const matched = !!currentUsage;
 
@@ -312,10 +338,10 @@ export function UsagePage({
       <Elevated offset={2} shadowLevel={1} className="rounded-xl">
         <Card className="flex flex-col items-start gap-3 rounded-xl p-6">
           <h2 className={cn(typeClass("subtitle"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-            接上助手后即可查看用量与日志
+            接上助手后就能看到花费
           </h2>
           <p className={cn(typeClass("body"), "m-0 text-muted-foreground")}>
-            这里会汇总你在当前工作区的真实消费金额、Token 用量、365 天活跃度热力图，以及最近请求日志。
+            这里会汇总当前账户实际扣了多少钱，以及每次请求的明细。
           </p>
           <Button variant="primary" size="compact" onClick={onGoHome}>
             前往首页接上
@@ -348,87 +374,50 @@ export function UsagePage({
         </Button>
       </div>
 
-      {/* KPI cards */}
-      <section className="grid grid-cols-1 gap-3 sm:grid-cols-3" aria-label="用量统计">
-        <Elevated offset={2} shadowLevel={1} className="rounded-xl">
-          <Card className="flex flex-col gap-2 rounded-xl p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className={cn(typeClass("caption"), "inline-flex items-center gap-1.5 text-muted-foreground")}>
-                <Coins size={13} aria-hidden="true" />
-                花费
-              </span>
-              <span className={cn(typeClass("micro"), "text-muted-foreground")}>{rangeLabel}</span>
-            </div>
-            <p className={cn(typeClass("display"), "m-0 tabular-nums text-foreground")} style={{ fontVariationSettings: fontWeights.bold }}>
+      {/* Money first; volume figures are secondary. */}
+      <Elevated offset={2} shadowLevel={1} className="rounded-xl">
+        <Card role="region" aria-label="用量统计" className="flex flex-row flex-wrap items-end justify-between gap-4 rounded-xl px-5 py-4">
+          <div className="min-w-0">
+            <span className={cn(typeClass("body"), "text-muted-foreground")}>{rangeLabel}花费</span>
+            <p className="m-0 text-[32px] leading-[40px] tabular-nums text-foreground" style={{ fontVariationSettings: fontWeights.semibold }}>
               {matched ? `¥${costCny}` : "—"}
             </p>
-            <span className={cn(typeClass("micro"), "text-muted-foreground")}>
-              {matched ? "按当前工作区实际计费汇总" : loading ? "正在读取该周期数据……" : "该周期暂无可用数据"}
+            <span className={cn(typeClass("caption"), "text-muted-foreground")}>
+              {matched ? `${walletLabel || "当前账户"} 实际扣费` : loading ? "正在读取该周期数据……" : "该周期暂无可用数据"}
             </span>
-          </Card>
-        </Elevated>
-
-        <Elevated offset={2} shadowLevel={1} className="rounded-xl">
-          <Card className="flex flex-col gap-2 rounded-xl p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className={cn(typeClass("caption"), "inline-flex items-center gap-1.5 text-muted-foreground")}>
-                <Hash size={13} aria-hidden="true" />
-                Tokens
-              </span>
-              <span className={cn(typeClass("micro"), "text-muted-foreground")}>{rangeLabel}</span>
-            </div>
-            <p className={cn(typeClass("display"), "m-0 tabular-nums text-foreground")} style={{ fontVariationSettings: fontWeights.bold }}>
-              {matched ? formatCompactTokens(totalTokens) : "—"}
-            </p>
-            <span className={cn(typeClass("micro"), "tabular-nums text-muted-foreground")}>
-              {matched
-                ? `输入 ${formatCompactTokens(promptTokens)} · 输出 ${formatCompactTokens(completionTokens)}`
-                : loading
-                  ? "正在读取……"
-                  : "暂无数据"}
-            </span>
-          </Card>
-        </Elevated>
-
-        <Elevated offset={2} shadowLevel={1} className="rounded-xl">
-          <Card className="flex flex-col gap-2 rounded-xl p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className={cn(typeClass("caption"), "inline-flex items-center gap-1.5 text-muted-foreground")}>
-                <Activity size={13} aria-hidden="true" />
-                请求数
-              </span>
-              <span className={cn(typeClass("micro"), "text-muted-foreground")}>{rangeLabel}</span>
-            </div>
-            <p className={cn(typeClass("display"), "m-0 tabular-nums text-foreground")} style={{ fontVariationSettings: fontWeights.bold }}>
-              {matched ? totalRequests.toLocaleString("zh-CN") : "—"}
-            </p>
-            <span className={cn(typeClass("micro"), "tabular-nums text-muted-foreground")}>
-              {!matched
-                ? loading
-                  ? "正在读取……"
-                  : "暂无数据"
-                : totalRequests > 0
-                  ? `平均每次 ${formatCompactTokens(Math.round(totalTokens / totalRequests))} tokens`
-                  : "尚无调用记录"}
-            </span>
-          </Card>
-        </Elevated>
-      </section>
-
-      <ActivityHeatmap days={usage?.heatmap} />
+          </div>
+          <dl className={cn(typeClass("body"), "m-0 grid grid-cols-[auto_auto] gap-x-4 gap-y-1 text-right tabular-nums")}>
+            <dt className="text-muted-foreground">请求</dt>
+            <dd className="m-0 text-foreground">{matched ? `${totalRequests.toLocaleString("zh-CN")} 次` : "—"}</dd>
+            <dt className="text-muted-foreground">用量</dt>
+            <dd className="m-0 text-foreground" title={matched ? `输入 ${formatCompactTokens(promptTokens)} · 输出 ${formatCompactTokens(completionTokens)}` : undefined}>
+              {matched ? `${formatCompactTokens(totalTokens)} Token` : "—"}
+            </dd>
+          </dl>
+        </Card>
+      </Elevated>
 
       {currentUsage ? (
-        <UsageSample key={range} usage={currentUsage} />
+        <UsageSample key={range} usage={currentUsage} showInsights={showInsights} heatmap={<ActivityHeatmap days={usage?.heatmap} />} modelNames={modelNames} />
       ) : (
-        <Elevated offset={2} shadowLevel={1} className="rounded-xl">
-          <Card className="flex flex-col gap-2 rounded-xl p-4" role="region" aria-label="最近请求日志">
-            <h2 className={cn(typeClass("caption"), "m-0 font-semibold text-foreground")}>最近请求日志</h2>
+        <Elevated offset={2} shadowLevel={1} className="order-1 rounded-xl">
+          <Card className="flex flex-col gap-2 rounded-xl p-4" role="region" aria-label="花费明细">
+            <h2 className={cn(typeClass("caption"), "m-0 font-semibold text-foreground")}>花费明细</h2>
             <p className={cn(typeClass("body"), "m-0 text-muted-foreground")} role="status">
               {loading ? "正在读取请求日志……" : "当前周期的日志数据不可用，请刷新重试。"}
             </p>
           </Card>
         </Elevated>
       )}
+
+      {/* Flex order keeps: summary, request log, this toggle, then the analysis. */}
+      <div className="order-2 flex justify-center">
+        <Button variant="ghost" size="compact" trailingIcon={ChevronDown} aria-expanded={showInsights}
+          className={showInsights ? "[&_svg]:rotate-180" : undefined} onClick={toggleInsights}>
+          {showInsights ? "收起更多分析" : "查看更多分析（活跃度、模型占比、耗时）"}
+        </Button>
+      </div>
+      {showInsights && !currentUsage && <div className="order-3"><ActivityHeatmap days={usage?.heatmap} /></div>}
     </div>
   );
 }
@@ -612,7 +601,14 @@ function RequestDetails({ row, id }: { row: UsageLogRow; id: string }) {
   );
 }
 
-function UsageSample({ usage }: { usage: UsageSnapshot }) {
+function UsageSample({ usage, showInsights, heatmap, modelNames }: {
+  usage: UsageSnapshot;
+  showInsights: boolean;
+  heatmap: ReactNode;
+  modelNames?: Record<string, string>;
+}) {
+  const [advanced, setAdvanced] = useState(false);
+  const readable = (id: string) => modelNames?.[id] || modelLabel(id);
   const analytics = useMemo(() => analyzeUsage(usage), [usage]);
   const { coverage, modelBreakdown } = analytics;
   const coverageLabel = `基于最近 ${numberFormat.format(coverage.recentRows)} 条 / 周期共 ${numberFormat.format(coverage.periodRequests)} 条`;
@@ -653,32 +649,35 @@ function UsageSample({ usage }: { usage: UsageSnapshot }) {
 
   return (
     <>
-      <SampleInsights
-        analytics={analytics}
-        coverageLabel={coverageLabel}
-        modelFilter={activeModel}
-        onModelChange={setModelFilter}
-      />
-      <Elevated offset={2} shadowLevel={1} className="rounded-xl">
-        <Card className="flex flex-col gap-3 rounded-xl p-4" aria-label="最近请求日志" role="region">
+      <Elevated offset={2} shadowLevel={1} className="rounded-xl order-1">
+        <Card className="flex flex-col gap-3 rounded-xl p-4" aria-label="花费明细" role="region">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className={cn(typeClass("subtitle"), "m-0 font-semibold text-foreground")}>最近请求日志</h2>
-              <Badge variant="solid" color="gray" size="compact">{coverageLabel}</Badge>
+              <h2 className={cn(typeClass("subtitle"), "m-0 font-semibold text-foreground")}>花费明细</h2>
+              <Badge variant="solid" color="gray" size="compact">
+                {coverage.periodRequests > coverage.recentRows
+                  ? `共 ${numberFormat.format(coverage.periodRequests)} 次，以下显示最近 ${numberFormat.format(coverage.recentRows)} 次`
+                  : `共 ${numberFormat.format(coverage.recentRows)} 次`}
+              </Badge>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button variant="secondary" size="compact" leadingIcon={Download} disabled={!hasLogs || exportStatus?.result === "pending"} onClick={() => void handleExport("csv")}>
-                导出 CSV
-              </Button>
-              <Button variant="secondary" size="compact" leadingIcon={Download} disabled={exportStatus?.result === "pending"} onClick={() => void handleExport("json")}>
-                导出 JSON
-              </Button>
-            </div>
+            <DropdownMenu size="compact" disabled={exportStatus?.result === "pending"}>
+              <DropdownTrigger
+                render={
+                  <Button variant="secondary" size="compact" leadingIcon={Download} trailingIcon={ChevronDown}>
+                    导出
+                  </Button>
+                }
+              />
+              <DropdownContent align="end" sideOffset={6} className="w-56">
+                <MenuItem index={0} label="导出 CSV（表格）" disabled={!hasLogs} onSelect={() => void handleExport("csv")} />
+                <MenuItem index={1} label="导出 JSON（含分析）" onSelect={() => void handleExport("json")} />
+              </DropdownContent>
+            </DropdownMenu>
           </div>
           <div className="flex flex-wrap items-end gap-2" role="group" aria-label="筛选请求日志">
             <label className={cn(typeClass("micro"), "flex min-w-40 flex-1 flex-col gap-1 text-muted-foreground")}>
               搜索请求
-              <Input type="search" size="compact" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="模型 ID 或请求 ID" disabled={!hasLogs} />
+              <Input type="search" size="compact" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="模型或请求编号" disabled={!hasLogs} />
             </label>
             <label className={cn(typeClass("micro"), "flex min-w-36 max-w-full flex-col gap-1 text-muted-foreground")}>
               模型筛选
@@ -690,19 +689,26 @@ function UsageSample({ usage }: { usage: UsageSnapshot }) {
               >
                 <option value="">所有模型</option>
                 {modelBreakdown.map(({ model, requests }) => (
-                  <option key={model} value={`model:${model}`}>{modelLabel(model)}（{numberFormat.format(requests)} 次）</option>
+                  <option key={model} value={`model:${model}`}>{readable(model)}（{numberFormat.format(requests)} 次）</option>
                 ))}
               </select>
             </label>
             <div className={cn(typeClass("caption"), "flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 text-foreground")}>
               <label className="inline-flex items-center gap-1.5 has-disabled:opacity-50">
-                <input type="checkbox" checked={cacheHitOnly} onChange={(event) => setCacheHitOnly(event.target.checked)} disabled={!hasLogs} className="accent-primary" />
-                仅缓存命中
-              </label>
-              <label className="inline-flex items-center gap-1.5 has-disabled:opacity-50">
                 <input type="checkbox" checked={nonZeroCostOnly} onChange={(event) => setNonZeroCostOnly(event.target.checked)} disabled={!hasLogs} className="accent-primary" />
-                仅非零费用
+                只看有花费的记录
               </label>
+              {/* Cache filtering is for checking a bill line by line. */}
+              {advanced || cacheHitOnly ? (
+                <label className="inline-flex items-center gap-1.5 has-disabled:opacity-50">
+                  <input type="checkbox" checked={cacheHitOnly} onChange={(event) => setCacheHitOnly(event.target.checked)} disabled={!hasLogs} className="accent-primary" />
+                  仅缓存命中
+                </label>
+              ) : (
+                <button type="button" className="action-link text-muted-foreground hover:text-foreground disabled:opacity-50" disabled={!hasLogs} onClick={() => setAdvanced(true)}>
+                  高级筛选
+                </button>
+              )}
             </div>
           </div>
           {filtersActive && (
@@ -760,13 +766,13 @@ function UsageSample({ usage }: { usage: UsageSnapshot }) {
                     <Fragment key={row.id}>
                       <TableRow index={index}>
                         <TableCell className="whitespace-nowrap tabular-nums">{formatLogTime(row.createdAt)}</TableCell>
-                        <TableCell className="max-w-[240px] truncate font-mono text-foreground" title={modelLabel(usageModelId(row))}>
-                          {modelLabel(usageModelId(row))}
+                        <TableCell className="max-w-[240px] truncate text-foreground" title={modelLabel(usageModelId(row))}>
+                          {readable(usageModelId(row))}
                         </TableCell>
-                        <TableCell className="text-right whitespace-nowrap tabular-nums">
+                        <TableCell className="text-right whitespace-nowrap tabular-nums text-muted-foreground">
                           {formatCompactTokens(row.promptTokens)} / {formatCompactTokens(row.completionTokens)}
                         </TableCell>
-                        <TableCell className="text-right whitespace-nowrap tabular-nums">{formatLatency(row.useTimeMs)}</TableCell>
+                        <TableCell className="text-right whitespace-nowrap tabular-nums text-muted-foreground">{formatLatency(row.useTimeMs)}</TableCell>
                         <TableCell className="text-right whitespace-nowrap tabular-nums text-foreground">
                           <div className="inline-flex flex-col items-end gap-0.5">
                             <span>¥{row.costCny}</span>
@@ -795,6 +801,17 @@ function UsageSample({ usage }: { usage: UsageSnapshot }) {
           </Table>
         </Card>
       </Elevated>
+      {showInsights && (
+        <div className="order-3 flex flex-col gap-5">
+          {heatmap}
+          <SampleInsights
+            analytics={analytics}
+            coverageLabel={coverageLabel}
+            modelFilter={activeModel}
+            onModelChange={setModelFilter}
+          />
+        </div>
+      )}
     </>
   );
 }

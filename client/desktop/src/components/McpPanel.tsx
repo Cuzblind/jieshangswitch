@@ -374,7 +374,8 @@ export function McpPanel({
   const [draft, setDraft] = useState<Draft | null>(null);
   const [jsonImportOpen, setJsonImportOpen] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [presetsOpen, setPresetsOpen] = useState(false);
+  // With nothing set up yet, the templates are the easiest way in: open them.
+  const [presetsOpen, setPresetsOpen] = useState(servers.length === 0);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<(typeof filters)[number]>(filters[0]);
   const [exportFeedback, setExportFeedback] = useState<{ message: string; snippet?: string }>();
@@ -442,9 +443,13 @@ export function McpPanel({
 
   return (
     <section aria-label="MCP 服务" className="flex flex-col gap-4">
-      <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
-        启用后写入 {target}；第一次改动前会自动备份原文件。你自己加的服务不会被覆盖。
-      </p>
+      <div className={cn(typeClass("caption"), "m-0 text-muted-foreground")} title={`写入 ${target}`}>
+        让 {agent === "claude" ? "Claude" : "Codex"} 连接浏览器、文件、数据库等外部工具，新对话生效。第一次改动前会自动备份，你自己加的服务不会被覆盖。
+        <details className="ml-1 inline-block align-top">
+          <summary className="cursor-pointer text-muted-foreground hover:text-foreground">保存在哪里？</summary>
+          <code className="mt-1 block break-all">{target}</code>
+        </details>
+      </div>
 
       {claudeRunning && (
         <Banner status="warning" contrast="low" size="compact" icon={AlertTriangle}>
@@ -517,7 +522,7 @@ export function McpPanel({
               还没有 MCP 服务
             </p>
             <small className={cn(typeClass("caption"), "text-muted-foreground")}>
-              MCP 让助手连接文件、数据库、浏览器等外部工具。
+              在下方「精选模板」里选一个，按提示填写后保存并启用，比如浏览器、文件、数据库。
             </small>
           </Card>
         </Elevated>
@@ -668,15 +673,15 @@ export function McpPanel({
 
           <Card className="rounded-xl p-2">
             <Button
-              className="w-full justify-start"
+              className={cn("w-full justify-start", presetsOpen && "[&_svg:last-of-type]:rotate-180")}
               variant="ghost"
               leadingIcon={Sparkles}
+              trailingIcon={ChevronDown}
               aria-expanded={presetsOpen}
               aria-controls={presetsOpen ? "mcp-presets" : undefined}
               onClick={() => setPresetsOpen((value) => !value)}
             >
               精选模板
-              <ChevronDown size={15} aria-hidden="true" className={cn("ml-auto", presetsOpen && "rotate-180")} />
             </Button>
             {presetsOpen && (
               <div id="mcp-presets" className="grid grid-cols-1 gap-2 p-2 sm:grid-cols-2">

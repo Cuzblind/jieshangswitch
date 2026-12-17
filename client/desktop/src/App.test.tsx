@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { goTo, openDetail, pickMenu } from "./test-ui";
 import type { DesktopState } from "./lib/desktop";
 
 const api = vi.hoisted(() => ({
@@ -38,7 +39,7 @@ vi.mock("./lib/desktop", async (original) => ({
 const fixture = (): DesktopState => ({
   view: { screen: "home" },
   statuses: [
-    { agent: "claude", name: "Claude Code", state: "ok", badge: "能用了" },
+    { agent: "claude", name: "Claude Code", state: "ok", badge: "能用了", workspaceLabel: "个人工作区", accountLabel: "a***@example.com" },
     { agent: "codex", name: "Codex", state: "none", badge: "还没接" },
   ],
   version: "0.2.0-beta.1",
@@ -81,7 +82,7 @@ describe("desktop assistant flow", () => {
     expect(api.appCancel).toHaveBeenCalledOnce();
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await userEvent.click(screen.getByRole("button", { name: "首页" }));
-    expect(screen.getByRole("button", { name: "打开命令行 · Claude Code" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "用命令行打开 · Claude Code" })).toBeEnabled();
   });
   it("installs CLI and desktop together without a component chooser", async () => {
     api.state.mockResolvedValue({
@@ -110,7 +111,7 @@ describe("desktop assistant flow", () => {
     });
     render(<App />);
     expect(
-      await screen.findByRole("button", { name: "打开命令行 · Claude Code" }),
+      await screen.findByRole("button", { name: "用命令行打开 · Claude Code" }),
     ).toBeEnabled();
     await userEvent.click(screen.getByRole("button", { name: "取消安装" }));
     expect(api.action).toHaveBeenCalledWith("cancel-install", "codex");
@@ -125,7 +126,7 @@ describe("desktop assistant flow", () => {
     }));
     render(<App />);
     await userEvent.click(await screen.findByRole("button", { name: "检查更新" }));
-    const launch = screen.getByRole("button", { name: "打开命令行 · Claude Code" });
+    const launch = screen.getByRole("button", { name: "用命令行打开 · Claude Code" });
     await userEvent.click(launch);
     expect(launch).toBeDisabled();
     await act(async () => { checked(fixture()); });
@@ -181,7 +182,7 @@ describe("desktop assistant flow", () => {
     render(<App />);
     expect(await screen.findByText("余额 ¥12.30")).toBeInTheDocument();
     await userEvent.click(
-      screen.getByRole("button", { name: "打开命令行 · Claude Code" }),
+      screen.getByRole("button", { name: "用命令行打开 · Claude Code" }),
     );
     expect(api.action).toHaveBeenCalledWith("launch", "claude", false);
     expect(screen.queryByText("供应商")).not.toBeInTheDocument();
@@ -205,7 +206,7 @@ describe("desktop assistant flow", () => {
     render(<App />);
     await screen.findByText("余额 ¥12.30");
     await userEvent.click(await screen.findByRole("button", { name: "设置" }));
-    await userEvent.click(screen.getByRole("button", { name: "全部恢复设置" }));
+    await userEvent.click(screen.getByRole("button", { name: "还原两个助手" }));
     const dialog = await screen.findByRole("dialog");
     expect(
       within(dialog).getByText(/Claude Code 和 Codex/),
@@ -225,7 +226,7 @@ describe("desktop assistant flow", () => {
     api.action.mockRejectedValue("没能打开助手，请再试一次或联系客服");
     render(<App />);
     await userEvent.click(
-      await screen.findByRole("button", { name: "打开命令行 · Claude Code" }),
+      await screen.findByRole("button", { name: "用命令行打开 · Claude Code" }),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent("没能打开助手");
     expect(screen.queryByText("准备好了")).not.toBeInTheDocument();
@@ -242,10 +243,10 @@ describe("desktop assistant flow", () => {
       "客户端服务已停止",
     );
     expect(
-      screen.getByRole("button", { name: "打开命令行 · Claude Code" }),
+      screen.getByRole("button", { name: "用命令行打开 · Claude Code" }),
     ).toBeDisabled();
     await userEvent.click(await screen.findByRole("button", { name: "设置" }));
-    expect(screen.getByRole("button", { name: "全部恢复设置" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "还原两个助手" })).toBeDisabled();
   });
 
   it("keeps navigation usable during a pending wallet-only refresh", async () => {
@@ -256,7 +257,7 @@ describe("desktop assistant flow", () => {
     await userEvent.click(button);
     expect(button).toBeDisabled();
     await userEvent.click(screen.getByRole("button",{name:"设置"}));
-    expect(screen.getByRole("button",{name:"全部恢复设置"})).toBeEnabled();
+    expect(screen.getByRole("button",{name:"还原两个助手"})).toBeEnabled();
     expect(screen.queryByText("正在处理，请稍等……")).not.toBeInTheDocument();
     await act(async()=>finish(fixture()));
     expect(api.action.mock.calls.filter(call=>call[0]==="balance-refresh")).toHaveLength(1);
@@ -267,7 +268,7 @@ describe("desktop assistant flow", () => {
     render(<App />);
     expect(await screen.findByText("余额暂不可用")).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "接上助手 · Codex" }),
+      screen.getByRole("button", { name: "接上 Codex · Codex" }),
     ).toBeEnabled();
   });
 
@@ -311,9 +312,8 @@ describe("desktop assistant flow", () => {
         : fixture(),
     );
     render(<App />);
-    await userEvent.click(
-      await screen.findByRole("button", { name: "联系客服" }),
-    );
+    await userEvent.click(await screen.findByRole("button", { name: /账户菜单/ }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "联系客服" }));
     const dialog = await screen.findByRole("dialog");
     await userEvent.click(
       within(dialog).getByRole("button", { name: "复制 QQ 号" }),
@@ -350,13 +350,13 @@ describe("desktop assistant flow", () => {
     expect(screen.queryByText("正在处理，请稍等……")).toBeNull();
     expect(within(group).getByRole("button", { name: "均衡" })).toHaveAttribute("aria-pressed", "true");
     expect(within(group).getByRole("button", { name: "省钱" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "接上助手 · Codex" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "接上 Codex · Codex" })).toBeEnabled();
     await act(async () => finish({
       ...withTiers("economy"),
       view: { screen: "home", agent: "claude", switchStatus: "done", notice: "已将 Claude Code 切到「省钱」线路，下一个任务生效。" },
     }));
     expect(within(group).getByRole("button", { name: "省钱" })).toHaveAttribute("aria-pressed", "true");
-    expect(within(group.closest("article")!).getByText("已将 Claude Code 切到「省钱」线路，下一个任务生效。")).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "账户余额" })).getByText("已将 Claude Code 切到「省钱」线路，下一个任务生效。")).toBeVisible();
     expect(screen.queryByRole("button", { name: "关闭提示" })).toBeNull();
   });
 
@@ -415,15 +415,16 @@ describe("desktop assistant flow", () => {
     }));
     api.catalog.mockResolvedValue(confirmed);
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "更多 · Claude Code" }));
     const group = await screen.findByRole("group", { name: "Claude Code 线路档位" });
     await userEvent.click(within(group).getByRole("button", { name: "省钱" }));
     expect(within(group).queryByRole("button", { pressed: true })).toBeNull();
-    expect(screen.getByRole("button", { name: "打开桌面版 · Claude Code" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "打开 Claude · Claude Code" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "重新检查" }));
     expect(api.action).toHaveBeenCalledWith("check-tier", "claude");
     expect(within(group).getByRole("button", { name: "省钱" })).toHaveAttribute("aria-pressed", "true");
-    await userEvent.click(screen.getByRole("button", { name: "可用模型" }));
+    await openDetail("Claude Code");
+    // The detail shell can mount before the lazy model list and its retry action.
+    await screen.findByRole("heading", { name: "本档全部模型" }, { timeout: 4000 });
     await userEvent.click(await screen.findByRole("button", { name: "重试同步" }));
     expect(await screen.findByText("模型清单已同步。")).toBeVisible();
     expect(api.action).toHaveBeenCalledWith("sync-catalog", "claude");
@@ -450,19 +451,22 @@ describe("desktop assistant flow", () => {
     api.state.mockResolvedValue(initial);
     api.switchTier.mockResolvedValue(pending);
     api.selectModel.mockResolvedValue(pending);
-    api.action.mockResolvedValue({
+    const synced = {
       ...pending, catalogs: { claude: { ...selected, gui_model_synced: true } },
       view: { screen: "home", agent: "claude", noticeTone: "info", notice: "正在检查模型清单。" },
-    });
+    };
+    api.action.mockResolvedValue(synced);
+    // Opening the detail page refreshes the catalog; it returns the same synced menu.
+    api.catalog.mockResolvedValue({ ...synced, view: { screen: "home" } });
     render(<App />);
     const card = within(await screen.findByRole("article", { name: "Claude Code" }));
-    await userEvent.click(await card.findByRole("button", { name: change === "tier" ? "省钱" : /使用推荐模型/ }));
+    await userEvent.click(await screen.findByRole("button", { name: change === "tier" ? "省钱" : /使用推荐模型/ }));
     expect(await card.findByText("请在打开桌面版时确认配置。")).toBeVisible();
-    await userEvent.click(card.getByRole("button", { name: "打开桌面版 · Claude Code" }));
+    await userEvent.click(card.getByRole("button", { name: "打开 Claude · Claude Code" }));
     expect(api.action).toHaveBeenCalledWith("launch-gui", "claude", false);
-    await userEvent.click(await card.findByRole("button", { name: "更多 · Claude Code" }));
-    expect(await card.findByText("已写入 1 款")).toBeVisible();
     expect(card.queryByText("请在打开桌面版时确认配置。")).toBeNull();
+    const detail = within(await openDetail("Claude Code"));
+    expect(await detail.findByText("已同步 · 本档 1 款可选")).toBeVisible();
     expect(api.switchTier).toHaveBeenCalledTimes(change === "tier" ? 1 : 0);
   });
 
@@ -483,7 +487,7 @@ describe("desktop assistant flow", () => {
     await user.click(screen.getByRole("button", { name: "设置" }));
     await user.click(screen.getByRole("button", { name: "快捷命令" }));
     await user.type(screen.getByRole("combobox", { name: "搜索命令" }), "claude economy");
-    await user.click(screen.getByRole("option", { name: "切换线路 · Claude Code · 省钱" }));
+    await user.click(screen.getByRole("option", { name: "切换档位 · Claude Code · 省钱" }));
 
     expect(screen.getByRole("button", { name: "首页" })).toHaveAttribute("aria-current", "page");
     expect(api.switchTier).toHaveBeenCalledWith("claude", "economy");
@@ -496,7 +500,7 @@ describe("desktop assistant flow", () => {
     let publish!: (state: DesktopState) => void;
     api.subscribe.mockImplementationOnce(async callback => { publish = callback; return api.unlisten; });
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: /测试对话.*Claude Code/ }));
+    await pickMenu("Claude Code", /测试模型回复/);
     const send = await screen.findByRole("button", { name: "确认发送并计费" });
     expect(send).toBeEnabled();
     act(() => publish({ ...fixture(), walletEpoch: 77, workspace: { kind: "team", teamId: 7, label: "研究组" } }));
@@ -510,7 +514,8 @@ describe("desktop assistant flow", () => {
       view: { screen: "home", agent: "claude", notice: "对话已通（claude-sonnet-4-5 · 1.1s），打开 Claude Code 就能直接发话。" },
     });
     render(<App />);
-    const btn = await screen.findByRole("button", { name: "测试对话 · 按量计费 · Claude Code" });
+    const detail = within(await openDetail("Claude Code", "连接与排障"));
+    const btn = detail.getByRole("button", { name: "发送测试消息… · Claude Code" });
     await userEvent.click(btn);
     expect(api.action).not.toHaveBeenCalledWith("test-chat", "claude", false);
     const dialog = await screen.findByRole("dialog", { name: "发送一条测试消息？" });
@@ -544,11 +549,11 @@ describe("desktop assistant flow", () => {
       workspace: { kind: "team", label: "团队 · 研究组", teamId: 7 },
     });
     render(<App />);
-    const trigger = await screen.findByRole("button", { name: "工作区菜单：团队 · 研究组" });
+    const trigger = await screen.findByRole("button", { name: "账户菜单：团队 · 研究组" });
     expect(trigger).toHaveTextContent("团队 · 研究组");
-    expect(trigger).toHaveTextContent("zh***@example.com");
     await userEvent.click(trigger);
-    const switchItem = await screen.findByRole("menuitem", { name: "切换工作区 / 账号" });
+    await waitFor(async () => expect(await screen.findByText("zh***@example.com")).toBeVisible());
+    const switchItem = await screen.findByRole("menuitem", { name: "切换账号" });
     await userEvent.click(switchItem);
     expect(api.action).toHaveBeenCalledWith("switch-account", undefined, false);
   });
@@ -558,7 +563,7 @@ describe("desktop assistant flow", () => {
       billing: {usage_semantic:"anthropic", cache_tokens:0, cache_write_tokens:77779, cache_creation_tokens_1h:77779, cache_creation_tokens_5m:0, display_cny_cache_write:1.9444874} };
     api.usage.mockResolvedValue({...fixture(),usage:{range:"24h",costCny:"2.02",requests:1,tokens:83197,promptTokens:5211,completionTokens:207,heatmap:[],logs:[log]}});
     render(<App />);
-    await userEvent.click(await screen.findByRole("button",{name:"用量与日志"}));
+    await goTo("用量");
     await userEvent.click(await screen.findByText("缓存写入 ¥1.94", {}, { timeout: 3000 }));
     expect(screen.getByText(/1 小时 77779/)).toBeVisible();
     expect(screen.getAllByText(/¥2.02/).length).toBeGreaterThan(0);
@@ -593,9 +598,9 @@ describe("desktop assistant flow", () => {
     api.usage.mockImplementation(async (r: "24h" | "7d") => withUsage(r));
 
     render(<App />);
-    const strip = await screen.findByRole("region", { name: "今日用量概览" });
-    expect(strip).toHaveTextContent("¥2.40");
-    await userEvent.click(within(strip).getByRole("button", { name: "查看全部日志" }));
+    const wallet = await screen.findByRole("region", { name: "账户余额" });
+    expect(within(wallet).getByLabelText("今日用量概览")).toHaveTextContent("¥2.40");
+    await userEvent.click(within(wallet).getByRole("button", { name: "花费明细" }));
 
     expect(api.usage).toHaveBeenCalledWith("24h");
     expect(api.usage).toHaveBeenCalledTimes(1);
@@ -616,14 +621,15 @@ describe("desktop assistant flow", () => {
   });
 
   it.each([
-    ["用量与日志", "usage", "刷新数据"],
-    ["可用模型", "catalog", "刷新清单"],
+    ["用量", "usage", "刷新数据"],
+    ["模型与价格", "catalog", "刷新清单"],
   ] as const)("keeps a failed first %s load stable until the user retries", async (page, method, retry) => {
     // A second unexpected automatic request stays pending so a regression fails
     // on its call count instead of spinning an unlimited rejected-promise loop.
     api[method].mockRejectedValueOnce("首次读取失败").mockReturnValue(new Promise(() => {}));
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: page }));
+    if (page === "用量") await goTo("用量");
+    else await openDetail("Claude Code");
     expect(await screen.findByRole("alert")).toHaveTextContent("首次读取失败");
     expect(api[method]).toHaveBeenCalledTimes(1);
     api[method].mockResolvedValueOnce(fixture());
@@ -646,7 +652,8 @@ describe("desktop assistant flow", () => {
     api[method].mockReturnValueOnce(new Promise<DesktopState>((resolve) => { finishOld = resolve; }))
       .mockResolvedValueOnce(loaded(wallet(8, 2), "9.50"));
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: method === "usage" ? "用量与日志" : "可用模型" }));
+    if (method === "usage") await goTo("用量");
+    else await openDetail("Claude Code");
     expect(api[method]).toHaveBeenCalledTimes(1);
     act(() => publish(wallet(8, 2)));
     await waitFor(() => expect(api[method]).toHaveBeenCalledTimes(2));
@@ -675,13 +682,14 @@ describe("desktop assistant flow", () => {
     });
 
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "可用模型" }));
+    await openDetail("Claude Code");
     expect(api.catalog).toHaveBeenCalledWith("claude");
-    expect(await screen.findByText("Claude Sonnet 4.5")).toBeInTheDocument();
-    expect(screen.getByText("DeepSeek R1")).toBeInTheDocument();
-    expect(screen.getByText("默认")).toBeInTheDocument();
+    const list = within(await screen.findByRole("region", { name: "本档全部模型" }));
+    expect(await list.findByText("Claude Sonnet 4.5")).toBeInTheDocument();
+    expect(list.getByText("DeepSeek R1")).toBeInTheDocument();
+    expect(list.getByText("命令行默认")).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "比较线路价格" }));
+    await userEvent.click(screen.getByRole("button", { name: "比较各档价格" }));
     expect(api.action).toHaveBeenCalledWith("open-pricing", undefined, false);
     expect(api.switchTier).not.toHaveBeenCalled();
   });
@@ -700,18 +708,18 @@ describe("desktop assistant flow", () => {
     }));
 
     render(<App />);
-    expect(await screen.findByText(/当前账户余额偏低/)).toBeInTheDocument();
+    expect(await screen.findByText(/还剩 ¥1\.20/)).toBeInTheDocument();
 
-    const workDirCard = screen.getByRole("region", { name: "命令行工作目录" });
+    // The first-message tip lives in Settings once the first connection is behind us.
+    await goTo("设置");
+    await userEvent.click(screen.getByRole("button", { name: "复制一个例子" }));
+    expect(api.action).toHaveBeenCalledWith("copy-first-prompt");
+
+    const workDirCard = screen.getByRole("region", { name: "高级设置" });
     expect(workDirCard).toHaveTextContent("接上AI工作区");
     await userEvent.click(within(workDirCard).getByRole("button", { name: "选择文件夹" }));
     expect(api.action).toHaveBeenCalledWith("pick-work-dir", undefined, false);
-
-    await userEvent.click(screen.getByRole("button", { name: /复制首句提示词/ }));
-    expect(api.action).toHaveBeenCalledWith("copy-first-prompt");
-
-    await userEvent.click(screen.getByRole("button", { name: "设置" }));
-    await userEvent.click(await screen.findByRole("button", { name: "复制诊断信息" }));
+    await userEvent.click(await screen.findByRole("button", { name: "复制问题报告" }));
     expect(api.action).toHaveBeenCalledWith("copy-report");
   });
 
@@ -750,12 +758,14 @@ describe("desktop assistant flow", () => {
     render(<App />);
     await screen.findByText("余额 ¥12.30");
     await user.click(screen.getByRole("button", { name: "设置" }));
+    expect(screen.getByText(/未发现异常|项需要处理/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "查看详细诊断" }));
     const health = screen.getByRole("region", { name: "系统健康" });
     for (const value of ["0.2.0-beta.1", "Windows", "已连接", "已安装 · 2.1.234", "已安装 · 1.2.3", "已配置",
       "未配置", "等待系统重启", "使用自定义目录", "团队工作区", "检查失败"]) {
       expect(within(health).getByText(value)).toBeVisible();
     }
-    expect(screen.getByText("⌘K / Ctrl+K")).toBeVisible();
+    expect(screen.getByText(/按 ⌘K \/ Ctrl\+K 打开命令面板/)).toBeVisible();
     await user.click(screen.getByText("预览脱敏诊断数据"));
     const preview = screen.getByText(/"schemaVersion": 1/);
     expect(preview).toBeVisible();
@@ -775,11 +785,11 @@ describe("desktop assistant flow", () => {
     });
     for (const secret of ["secret-user", "private-research", "private-account", "private-team", "123456",
       "private-session-value", "bare-api-key-value", "workspace-password", "update-token", "query-token"]) {
-      expect(screen.getByRole("region", { name: "设置" })).not.toHaveTextContent(secret);
+      expect(screen.getByRole("region", { name: "诊断与排障" })).not.toHaveTextContent(secret);
       expect(json).not.toContain(secret);
     }
     expect(api.action).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "复制诊断信息" }));
+    await user.click(screen.getByRole("button", { name: "复制问题报告" }));
     expect(api.action).toHaveBeenCalledWith("copy-report");
     writeText.mockRestore();
   });
@@ -797,6 +807,7 @@ describe("desktop assistant flow", () => {
       render(<App />);
       await screen.findByText("余额 ¥12.30");
       await user.click(screen.getByRole("button", { name: "设置" }));
+      await user.click(screen.getByRole("button", { name: "查看详细诊断" }));
       await user.click(screen.getByRole("button", { name: "导出 JSON 诊断包" }));
 
       expect(await screen.findByText("已开始下载 JSON 诊断包")).toBeVisible();
@@ -855,7 +866,7 @@ describe("desktop assistant flow", () => {
     });
     render(<App />);
     const claude = await screen.findByRole("article", { name: "Claude Code" });
-    const launchBtn = within(claude).getByRole("button", { name: "打开命令行 · Claude Code" });
+    const launchBtn = within(claude).getByRole("button", { name: "用命令行打开 · Claude Code" });
     expect(launchBtn).toBeEnabled();
     await userEvent.click(launchBtn);
     expect(api.action).toHaveBeenCalledWith("launch", "claude", false);
@@ -913,8 +924,9 @@ describe("desktop assistant flow", () => {
     api.usage.mockResolvedValueOnce(personalUsageState).mockResolvedValueOnce(teamUsageState);
 
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "用量与日志" }));
+    await goTo("用量");
     expect(await screen.findByText("¥1.20")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /查看更多分析/ }));
 
     // Verify heatmap uses roving tabIndex: exactly 1 tabIndex=0 cell across the entire grid
     const grid = screen.getByRole("grid", { name: "近 365 天活跃度日历，使用方向键浏览日期" });
@@ -949,7 +961,8 @@ describe("desktop assistant flow", () => {
       view: { screen: "home", notice: "已恢复默认工作区" },
     });
     render(<App />);
-    const workDirCard = await screen.findByRole("region", { name: "命令行工作目录" });
+    await goTo("设置");
+    const workDirCard = await screen.findByRole("region", { name: "高级设置" });
     const resetBtn = within(workDirCard).getByRole("button", { name: "恢复默认" });
     await userEvent.click(resetBtn);
     expect(api.setWorkDir).toHaveBeenCalledWith("");
@@ -968,17 +981,11 @@ describe("desktop assistant flow", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
-    expect(screen.getByText("接上AI 有新版本 0.2.0-beta.12 可用")).toBeInTheDocument();
-    expect(screen.getByText("有更新")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "接上AI 有更新" })).toBeNull();
-
-    // Banner remains visible on other tabs until dismissed, and sidebar version opens dialog again.
-    await userEvent.click(screen.getByRole("button", { name: "设置" }));
-    expect(screen.getByText("接上AI 有新版本 0.2.0-beta.12 可用")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "暂不提醒此版本" }));
-    expect(screen.queryByText("接上AI 有新版本 0.2.0-beta.12 可用")).toBeNull();
-
-    await userEvent.click(screen.getByTitle("点击更新至 0.2.0-beta.12"));
+    // No banner on Home: the settings gear carries a dot, and Settings opens the dialog again.
+    expect(screen.queryByText(/接上AI 有新版本/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "设置（有更新）" }));
+    expect(screen.getByText(/可更新到 0.2.0-beta.12。新增官方 Skill 广场一键安装/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "接上AI有更新 0.2.0-beta.12" }));
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
 
@@ -1035,28 +1042,28 @@ describe("desktop assistant flow", () => {
       catalogs: { claude: { ...initialCatalog, active_model: "deepseek-v3.2", claude_mode: "cn", gui_model_pending: true } },
     };
     api.state.mockResolvedValue(withCatalog);
-    api.catalog.mockResolvedValue(afterCn);
+    api.catalog.mockResolvedValue(withCatalog);
     api.selectModel.mockRejectedValueOnce("暂时读不到当前线路的模型列表").mockResolvedValue(afterCn);
 
     render(<App />);
-    const claudeCard = await screen.findByRole("article", { name: "Claude Code" });
-    await userEvent.click(within(claudeCard).getByRole("button", { name: "国产省钱" }));
-    expect(await screen.findByText("暂时读不到当前线路的模型列表")).toBeVisible();
-    expect(within(claudeCard).getByRole("button", { name: "原版 Claude" })).toHaveAttribute("aria-pressed", "true");
-    await userEvent.click(within(claudeCard).getByRole("button", { name: "重试" }));
+    const claudeCard = within(await openDetail("Claude Code"));
+    const mode = within(claudeCard.getByRole("group", { name: "Claude Code 模型模式" }));
+    await userEvent.click(mode.getByRole("button", { name: "国产省钱" }));
+    expect((await screen.findAllByText("暂时读不到当前线路的模型列表"))[0]).toBeVisible();
+    expect(mode.getByRole("button", { name: "原版 Claude" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(claudeCard.getAllByRole("button", { name: "重试" })[0]);
     expect(api.selectModel).toHaveBeenCalledWith("claude", { mode: "cn", model: "deepseek-v3.2" });
 
-    expect(await within(claudeCard).findByRole("button", { name: "已退出，重新同步并打开" })).toBeEnabled();
+    expect(await claudeCard.findByRole("button", { name: "已退出，同步并打开" })).toBeEnabled();
 
-    // Inline multi-CN switcher lets user pick glm-5.3 directly from the home card
-    await userEvent.click(within(claudeCard).getByRole("button", { name: "glm-5.3" }));
+    // The CN switcher in the detail page lets the user pick glm-5.3 directly
+    await userEvent.click(claudeCard.getByRole("button", { name: "GLM 5.3" }));
     expect(api.selectModel).toHaveBeenLastCalledWith("claude", { mode: "cn", model: "glm-5.3" });
 
-    // Navigate to Models page: verify 当前线路 · 优选 (not 稳定线路) and 设为默认 button works
-    await userEvent.click(screen.getByRole("button", { name: "可用模型" }));
-    expect(await screen.findByText("当前线路 · 优选")).toBeInTheDocument();
+    // The full model list sits on the same page: 当前线路 · 优选 (not 稳定线路) and 设为默认 works
+    expect(await screen.findByText("当前档位 · 优选")).toBeInTheDocument();
     expect(screen.queryByText("稳定线路")).toBeNull();
-    const setDefaultBtns = screen.getAllByRole("button", { name: "设为默认" });
+    const setDefaultBtns = screen.getAllByRole("button", { name: "设为命令行默认" });
     await userEvent.click(setDefaultBtns[0]);
     expect(api.selectModel).toHaveBeenLastCalledWith("claude", { model: "claude-sonnet-5-5", mode: undefined });
 
@@ -1125,38 +1132,39 @@ describe("desktop assistant flow", () => {
     api.catalog.mockResolvedValue(bothConnected);
 
     render(<App />);
-    // Home card shows explicit billing disclosure next to tier selector
-    expect((await screen.findAllByText(/切换后，此助手的后续请求按新线路计费/)).length).toBeGreaterThanOrEqual(1);
+    // Home shows an explicit per-assistant billing disclosure next to the tier selectors
+    expect(await screen.findByText(/每个助手单独设置，只影响这个助手之后的花费/)).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole("button", { name: "可用模型" }));
-    expect(await screen.findByText("当前线路 · 均衡")).toBeInTheDocument();
+    await openDetail("Claude Code");
+    expect(await screen.findByText("当前档位 · 均衡")).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "切换线路查看模型" })).toBeNull();
     expect(screen.getByRole("group", { name: "Claude Code 切换计费线路" })).toBeInTheDocument();
-    expect(screen.getByText(/后续请求直接按新线路计费/)).toBeInTheDocument();
+    expect(screen.getByText(/后续请求直接按新档位计费/)).toBeInTheDocument();
 
     const modelTierGroup = screen.getByRole("group", { name: "Claude Code 切换计费线路" });
     expect(within(modelTierGroup).getByRole("button", { name: "均衡" })).toHaveAttribute("aria-pressed", "true");
+    const models = () => within(screen.getByRole("region", { name: "本档全部模型" }));
 
     // 1. Select CN filter on Claude -> switch to Codex -> GPT 5.4 immediately visible
     await userEvent.click(screen.getByRole("button", { name: "国产省钱平替" }));
-    expect(screen.queryByText("Claude Sonnet 4.5")).toBeNull();
-    expect(screen.getByText("DeepSeek V3.2")).toBeInTheDocument();
+    expect(models().queryByText("Claude Sonnet 4.5")).toBeNull();
+    expect(models().getByText("DeepSeek V3.2")).toBeInTheDocument();
 
     const agentSwitcher = screen.getByRole("group", { name: "选择助手" });
     await userEvent.click(within(agentSwitcher).getByRole("button", { name: "Codex" }));
-    expect(await screen.findByText("GPT 5.4")).toBeInTheDocument();
+    expect(await models().findByText("GPT 5.4")).toBeInTheDocument();
 
     // 2. Search with no match -> shows 没有匹配的模型 + 清除筛选
     const search = screen.getByRole("searchbox", { name: "搜索可用模型" });
     await userEvent.type(search, "no-such-model-xyz");
     expect(screen.getByText("没有匹配的模型")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "清除筛选" }));
-    expect(screen.getByText("GPT 5.4")).toBeInTheDocument();
+    expect(models().getByText("GPT 5.4")).toBeInTheDocument();
 
     // 3. Switch back to Claude, select CN filter, then catalog updates to a tier with NO CN models -> auto-falls back to all models
-    await userEvent.click(within(agentSwitcher).getByRole("button", { name: "Claude Code" }));
+    await userEvent.click(within(agentSwitcher).getByRole("button", { name: "Claude" }));
     await userEvent.click(await screen.findByRole("button", { name: "国产省钱平替" }));
-    expect(screen.queryByText("Claude Sonnet 4.5")).toBeNull();
+    expect(models().queryByText("Claude Sonnet 4.5")).toBeNull();
 
     act(() => {
       publish({
@@ -1175,7 +1183,7 @@ describe("desktop assistant flow", () => {
         },
       });
     });
-    expect(await screen.findByText("Claude Sonnet 4.5")).toBeInTheDocument();
+    expect(await models().findByText("Claude Sonnet 4.5")).toBeInTheDocument();
     expect(api.switchTier).not.toHaveBeenCalled();
   });
 
@@ -1216,15 +1224,17 @@ describe("desktop assistant flow", () => {
     });
 
     render(<App />);
-    const claudeCard = await screen.findByRole("article", { name: "Claude Code" });
-    expect(within(claudeCard).getByText("当前线路 · 均衡")).toBeInTheDocument();
-    expect(within(claudeCard).getByText("团队已锁定")).toBeInTheDocument();
-    expect(within(claudeCard).getByText("团队已锁定默认线路，如需调整请联系管理员。")).toBeInTheDocument();
-    expect(within(claudeCard).queryByRole("group", { name: "Claude Code 线路档位" })).toBeNull();
+    const wallet = await screen.findByRole("region", { name: "账户余额" });
+    expect(within(wallet).getByText("当前档位 · 均衡")).toBeInTheDocument();
+    expect(within(wallet).getByText("团队已锁定")).toBeInTheDocument();
+    expect(within(wallet).getByText("团队已锁定默认线路，如需调整请联系管理员。")).toBeInTheDocument();
+    expect(within(wallet).queryByRole("group", { name: "Claude Code 线路档位" })).toBeNull();
+    // A locked tier is not an outage: Claude stays launchable.
+    expect(within(screen.getByRole("article", { name: "Claude Code" })).getByText(/^可以使用/)).toBeInTheDocument();
 
     const codexCard = screen.getByRole("article", { name: "Codex" });
     expect(within(codexCard).getByText("来源：官方安装包")).toBeInTheDocument();
     expect(within(codexCard).getByText("国内镜像暂不可用，正在从 Node.js 官方源继续下载")).toBeInTheDocument();
-    expect(within(codexCard).getByText(/10\.0 \/ 30\.0 MB/)).toBeInTheDocument();
+    expect(within(codexCard).getAllByText(/10\.0 \/ 30\.0 MB/).length).toBeGreaterThan(0);
   });
 });

@@ -12,6 +12,7 @@ type claudePickerWatch struct {
 	stop              chan struct{}
 	epoch             uint64
 	tier, model, seal string
+	imported          *claudeImport
 	expected          int
 }
 
@@ -49,12 +50,20 @@ func (a *App) cancelPickerLocked() {
 	}
 }
 
+// Manual launch notices belong to their view. An import also owes the web
+// page a terminal result, even if another action has replaced that view.
+func (a *App) cancelManualPickerLocked() {
+	if a.pickerWatch != nil && a.pickerWatch.imported == nil {
+		a.cancelPickerLocked()
+	}
+}
+
 func (a *App) beginClaudePickerWatch(w *claudePickerWatch) {
 	a.mu.Lock()
 	a.cancelPickerLocked()
 	w.epoch = a.catalogEpoch["claude"]
 	a.pickerWatch = w
-	a.view = View{Screen: "home", Agent: "claude", NoticeTone: "info", Notice: "已请求打开 Claude 桌面版，正在核对模型列表…"}
+	a.view = View{Screen: "home", Agent: "claude", ClaudeLaunch: "checking", NoticeTone: "info", Notice: "已请求打开 Claude 桌面版，正在核对模型列表…"}
 	a.mu.Unlock()
 	go func() {
 		ticker := time.NewTicker(500 * time.Millisecond)
@@ -64,6 +73,9 @@ func (a *App) beginClaudePickerWatch(w *claudePickerWatch) {
 		for tick := 1; ; tick++ {
 			select {
 			case <-w.stop:
+				if w.imported != nil {
+					a.progress(w.imported.ticket, -1, "failed", "CLIENT_NOT_RELOADED")
+				}
 				return
 			case <-ticker.C:
 			}
@@ -75,40 +87,68 @@ func (a *App) beginClaudePickerWatch(w *claudePickerWatch) {
 			}
 			// Allow a subsequent auth failure or retry to supersede a
 			// provisional picker event. No log is a normal warm activation.
-			if tick >= 30 || w.cursor.path == "" || got.Kind != "" && stable >= 2 {
-				a.finishClaudePickerWatch(w, got)
+			if tick >= 30 || w.cursor.path == "" && w.imported == nil || got.Kind != "" && stable >= 2 {
+				// Shell activation can succeed without starting an app. A running
+				// process alone is not evidence that it accepted the model list.
+				if w.imported != nil && got.Kind == "" && !a.env.guiBusy("claude") {
+					got.Kind = "not-running"
+				}
+				verified := a.finishClaudePickerWatch(w, got)
+				if w.imported != nil {
+					if verified {
+						a.progress(w.imported.ticket, 5, "done", "")
+					} else {
+						a.progress(w.imported.ticket, -1, "failed", "CLIENT_NOT_RELOADED")
+					}
+				}
 				return
 			}
 		}
 	}()
 }
 
-func (a *App) finishClaudePickerWatch(w *claudePickerWatch, got claudePickerResult) {
+func (a *App) finishClaudePickerWatch(w *claudePickerWatch, got claudePickerResult) bool {
+	changed := w.imported != nil && w.imported.scope != desktopCredentialScope(a.origin, a.configuredDesktopSecret("claude"))
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.pickerWatch != w {
-		return
+		return false
 	}
 	a.cancelPickerLocked()
-	if a.view.Screen != "home" || a.view.Agent != "claude" {
-		return
-	}
+	visible := a.view.Screen == "home" && a.view.Agent == "claude" && a.view.ClaudeLaunch == "checking"
 	cat := a.publishedCatalogLocked("claude")
-	if w.epoch != a.catalogEpoch["claude"] ||
+	if changed || w.epoch != a.catalogEpoch["claude"] ||
 		w.model != "" && (cat == nil || cat.Tier != w.tier || cat.DesktopModel != w.model || cat.GUIModelPending) {
-		a.view = View{Screen: "home"}
-		return
+		if visible {
+			a.view = View{Screen: "home"}
+		}
+		return false
 	}
 	if got.Kind == "credentials" || got.Kind == "rejected" {
 		a.failedSeal = w.seal
 	} else if got.Kind == "loaded" {
 		a.failedSeal = ""
 	}
-	a.view.NoticeTone, a.view.Notice = claudePickerNotice(got, w.expected)
+	tone, notice := claudePickerNotice(got, w.expected)
+	if !visible {
+		return tone == "success"
+	}
+	a.view.NoticeTone, a.view.Notice = tone, notice
+	switch a.view.NoticeTone {
+	case "success":
+		a.view.ClaudeLaunch = "loaded"
+	case "warning":
+		a.view.ClaudeLaunch = "failed"
+	default:
+		a.view.ClaudeLaunch = "unknown"
+	}
+	return a.view.ClaudeLaunch == "loaded"
 }
 
 func claudePickerNotice(got claudePickerResult, expected int) (string, string) {
 	switch got.Kind {
+	case "not-running":
+		return "warning", "Windows 没有检测到 Claude 桌面版进程。请点「重新打开 Claude」，无需再次导入。"
 	case "loaded":
 		if expected > 0 && expected != got.Count {
 			return "warning", fmt.Sprintf("Claude 加载了 %d 款模型，与写入的 %d 款不一致。请保存任务并从托盘退出 Claude，再从接上AI 打开。", got.Count, expected)

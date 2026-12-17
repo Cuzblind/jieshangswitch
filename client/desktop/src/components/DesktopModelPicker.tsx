@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { versionGap, type Tool } from "@/lib/tool-versions";
 import { AlertCircle, Check, Search } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,6 +19,7 @@ import { cn } from "@/lib/utils";
 
 export function DesktopModelPicker({
   catalog,
+  tool,
   tierLabel,
   disabled,
   open: controlledOpen,
@@ -27,13 +29,17 @@ export function DesktopModelPicker({
   onRetry,
   recoveryDisabled,
   onSelect,
+  bare = false,
 }: {
+  /** Inside a titled section: no own box or label. */
+  bare?: boolean;
   catalog: CatalogSnapshot;
+  tool?: Tool;
   tierLabel?: string;
   disabled: boolean;
   open?: boolean;
   onOpenChange?: (next: boolean) => void;
-  pendingSyncAction?: { label: string; disabled: boolean; onClick: () => void };
+  pendingSyncAction?: { label: string; disabled: boolean; onClick: () => void; showButton?: boolean };
   feedback?: SwitchFeedback;
   onRetry?: () => void;
   recoveryDisabled?: boolean;
@@ -94,11 +100,17 @@ export function DesktopModelPicker({
   return (
     <section
       aria-label="桌面默认模型"
-      className="flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70"
+      className={bare ? "flex flex-col gap-1.5" : "flex flex-col gap-1.5 rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-border/70"}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <span className={cn(typeClass("caption"), "text-muted-foreground")}>桌面默认模型</span>
+          {!bare && <span className={cn(typeClass("caption"), "text-muted-foreground")}>桌面默认模型</span>}
+          {bare && !recommended && (
+            <span className={cn(typeClass("body"), selected ? "text-foreground" : "text-muted-foreground")}
+              style={{ fontVariationSettings: selected ? fontWeights.semibold : fontWeights.normal }} title={selected?.id}>
+              {selected?.display_name || selected?.id || (models.length ? "尚未选择默认模型" : "本档暂无兼容模型")}
+            </span>
+          )}
           {models.length > 0 && (
             <span
               role="status"
@@ -110,7 +122,7 @@ export function DesktopModelPicker({
               )}
             >
               {written
-                ? `已写入 ${models.length} 款`
+                ? bare ? `已同步 · 本档 ${models.length} 款可选` : `已写入 ${models.length} 款`
                 : pendingSyncAction
                   ? `本档可用 ${models.length} 款`
                   : `本档可用 ${models.length} 款 · 待同步`}
@@ -140,7 +152,7 @@ export function DesktopModelPicker({
             使用推荐模型
           </Button>
         </div>
-      ) : (
+      ) : bare ? null : (
         <div className="flex min-w-0 items-baseline justify-between gap-2">
           <div
             className={cn(
@@ -152,7 +164,7 @@ export function DesktopModelPicker({
           >
             {selected?.display_name || selected?.id || (models.length ? "尚未选择默认模型" : "本档暂无兼容模型")}
           </div>
-          {selected?.display_name && selected.display_name !== selected.id && (
+          {!bare && selected?.display_name && selected.display_name !== selected.id && (
             <span className={cn(typeClass("micro"), "shrink-0 truncate font-mono text-muted-foreground")}>
               {selected.id}
             </span>
@@ -173,18 +185,20 @@ export function DesktopModelPicker({
           className="mt-0.5 flex flex-wrap items-center justify-between gap-2 rounded-md bg-background/80 px-2.5 py-1.5 ring-1 ring-border/70"
         >
           <span className={cn(typeClass("micro"), "inline-flex items-center gap-1.5 text-foreground")}>
-            <AlertCircle size={12} className="shrink-0 text-warning" aria-hidden="true" />
+            <AlertCircle size={12} className="shrink-0 text-warning-ink" aria-hidden="true" />
             命令行已更新 · 桌面版待同步
           </span>
-          <Button
-            type="button"
-            size="compact"
-            variant="tertiary"
-            disabled={pendingSyncAction.disabled}
-            onClick={pendingSyncAction.onClick}
-          >
-            {pendingSyncAction.label}
-          </Button>
+          {pendingSyncAction.showButton !== false && (
+            <Button
+              type="button"
+              size="compact"
+              variant="tertiary"
+              disabled={pendingSyncAction.disabled}
+              onClick={pendingSyncAction.onClick}
+            >
+              {pendingSyncAction.label}
+            </Button>
+          )}
         </div>
       )}
 
@@ -241,6 +255,7 @@ export function DesktopModelPicker({
                 <ul className="m-0 list-none divide-y divide-border/70 p-0">
                   {group.models.map((m) => {
                     const current = m.id === selected?.id;
+                    const warning = versionGap(tool, m, "gui");
                     const rate = formatModelPrice(m);
                     const ctx = formatContextWindow(m.context_window);
                     return (
@@ -253,6 +268,7 @@ export function DesktopModelPicker({
                             >
                               {m.display_name || m.id}
                             </span>
+                            {warning && <span className={typeClass("caption")}>{warning}</span>}
                             {m.is_latest && (
                               <Badge variant="solid" color="accent" size="compact">
                                 最新

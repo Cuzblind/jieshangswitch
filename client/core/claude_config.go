@@ -25,6 +25,32 @@ func claudeEnv(data *jsonObject) *jsonObject {
 	return env
 }
 
+// CheckClaudeSettings validates the local inputs before a desktop import can
+// replace the previous key. The writer must still reread them at write time.
+func (p Paths) CheckClaudeSettings() error {
+	configMu.Lock()
+	defer configMu.Unlock()
+	if _, err := p.loadManifest(); err != nil {
+		return err
+	}
+	path, err := resolveManagedPath(p.Root, claudeKey)
+	if err != nil {
+		return err
+	}
+	text, err := readText(path)
+	if err != nil {
+		return err
+	}
+	doc, err := readClaudeObject([]byte(text))
+	if err != nil {
+		return err
+	}
+	if env, ok := doc.get("env"); ok && env != nil && claudeEnv(doc) == nil {
+		return ErrConfigUnreadable
+	}
+	return nil
+}
+
 func relayClaudeOrigin(base, origin string) bool {
 	if strings.TrimSpace(base) == "" {
 		return false

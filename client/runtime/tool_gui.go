@@ -17,12 +17,14 @@ import (
 )
 
 var errGUIStartItemMissing = errors.New("Windows 找不到桌面启动项（code 2）")
+var errGUIProbe = errors.New("暂时无法确认桌面版的安装和运行状态。请稍后重新检查，无需重复安装。")
 
 type guiInfo struct {
-	Path    string `json:"path"`
-	Version string `json:"version"`
-	Family  string `json:"family"`
-	AppID   string `json:"appId"` // manifest Application Id; with Family it forms the shell-activation target
+	External bool   `json:"-"`
+	Path     string `json:"path"`
+	Version  string `json:"version"`
+	Family   string `json:"family"`
+	AppID    string `json:"appId"` // manifest Application Id; with Family it forms the shell-activation target
 }
 type guiRelease struct{ URL, FallbackURL, SHA256, SHA1, Version, Format string }
 type caskRelease struct {
@@ -463,8 +465,11 @@ func (m *toolManager) recordGUILocked(agent string, info guiInfo) {
 	}
 	m.guiProbed[agent] = time.Now()
 	s := m.states[agent]
+	if info.Path == "" || info.Version != s.GUIVersion {
+		s.RuntimeVersion, s.RuntimeAt = "", ""
+	}
 	s.GUIInstalled = info.Path != ""
-	s.GUIExternal = s.GUIInstalled && !isManagedGUIPath(m.goos, info.Path)
+	s.GUIExternal = s.GUIInstalled && (info.External || !isManagedGUIPath(m.goos, info.Path))
 	s.GUIVersion = info.Version
 	s.GUIInspected = true
 	if s.GUIInstalled {
@@ -490,14 +495,28 @@ func (m *toolManager) inspectContext(ctx context.Context) {
 		})
 	}
 	wg.Wait()
+	m.inspectRuntime(ctx)
+}
+
+func isToolUpdate(component string) bool {
+	return component == "update" || component == "update-cli" || component == "update-gui"
+}
+
+func (s ToolStatus) updatable(kind string) bool {
+	if kind == "cli" {
+		return s.CLIInstalled && !s.CLIExternal && s.CLIVersion != "" && newerVersion(s.LatestCLI, s.CLIVersion)
+	}
+	return kind == "gui" && s.GUIInstalled && !s.GUIExternal && s.GUIVersion != "" && newerVersion(s.LatestGUI, s.GUIVersion)
 }
 
 func (m *toolManager) install(ctx context.Context, agent, component string, progress func(string)) error {
 	if !validAgent(agent) {
 		return errors.New("unsupported application")
 	}
-	m.invalidateProbes(agent)
-	update := component == "update"
+	update := isToolUpdate(component)
+	if !update {
+		m.invalidateProbes(agent)
+	}
 	if component == "cli" {
 		return m.installCLI(ctx, agent, false, progress)
 	}
@@ -513,6 +532,9 @@ func (m *toolManager) install(ctx context.Context, agent, component string, prog
 	var failures []string
 	var causes []error
 	for _, kind := range []string{"cli", "gui"} {
+		if update && component != "update" && component != "update-"+kind {
+			continue
+		}
 		kind := kind
 		wg.Add(1)
 		go func() {
@@ -522,8 +544,7 @@ func (m *toolManager) install(ctx context.Context, agent, component string, prog
 				label = "桌面版"
 			}
 			s := m.state(agent)
-			if update && (kind == "gui" && (s.GUIExternal || !newerVersion(s.LatestGUI, s.GUIVersion)) ||
-				kind == "cli" && (s.CLIExternal || !newerVersion(s.LatestCLI, s.CLIVersion))) {
+			if update && !s.updatable(kind) {
 				return
 			}
 			m.component(agent, kind, "running", "正在准备安装", nil)
@@ -553,29 +574,43 @@ func (m *toolManager) install(ctx context.Context, agent, component string, prog
 	return nil
 }
 func (m *toolManager) checkUpdates(ctx context.Context) error {
-	var failures []error
-	for _, a := range []string{"claude", "codex"} {
-		m.refreshGUI(ctx, a)
-		s := m.state(a)
-		var latestCLI, latestGUI string
-		if s.CLIInstalled {
-			if r, e := m.latest(ctx, a); e == nil {
-				latestCLI = r.Version
-			} else {
-				failures = append(failures, e)
+	// Each installed component gets its own budget. A slow Store or npm
+	// mirror must not prevent the other three results from appearing.
+	var wg sync.WaitGroup
+	var failures [4]error
+	for i, agent := range []string{"claude", "codex"} {
+		wg.Go(func() {
+			if !m.inspectCLI(ctx, agent, true) {
+				return
 			}
-		}
-		if s.GUIInstalled {
-			if version, e := m.latestGUIVersion(ctx, a); e == nil {
-				latestGUI = version
-			} else {
-				failures = append(failures, e)
+			r, err := m.latest(ctx, agent)
+			failures[2*i] = err
+			if err == nil {
+				m.recordLatest(agent, r.Version, "")
 			}
-		}
-		m.recordLatest(a, latestCLI, latestGUI)
+		})
+		wg.Go(func() {
+			m.mu.Lock()
+			delete(m.guiProbed, agent)
+			m.mu.Unlock()
+			local, cancel := context.WithTimeout(ctx, guiProbeTimeout)
+			m.refreshGUI(local, agent)
+			cancel()
+			if !m.state(agent).GUIInstalled {
+				return
+			}
+			version, err := m.latestGUIVersion(ctx, agent)
+			failures[2*i+1] = err
+			if err == nil {
+				m.recordLatest(agent, "", version)
+			}
+		})
 	}
-	return errors.Join(failures...)
+	wg.Wait()
+	m.inspectRuntime(ctx)
+	return errors.Join(failures[:]...)
 }
+
 func (m *toolManager) launchCLI(agent, secret string) error {
 	m.mu.Lock()
 	e, ok := m.entries[agent]
@@ -591,10 +626,17 @@ func (m *toolManager) launchCLI(agent, secret string) error {
 	return launchToolTerminal(agent, e, secret, m.environment())
 }
 func (m *toolManager) launchGUI(agent, secret, origin string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guiLookupTimeout(m.goos, agent, 10*time.Second))
 	defer cancel()
-	info, e := inspectGUI(ctx, agent)
-	if e != nil || info.Path == "" {
+	probe := m.probeGUI
+	if probe == nil {
+		probe = inspectGUI
+	}
+	info, e := probe(ctx, agent)
+	if e != nil || ctx.Err() != nil {
+		return errGUIProbe
+	}
+	if info.Path == "" {
 		return errors.New("请先安装桌面版")
 	}
 	// DesktopAction has already applied and checked the selected menu. A
@@ -751,7 +793,17 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 	m.guiMu.Lock()
 	defer m.guiMu.Unlock() // Windows deployments and application replacement are serialized.
 	m.forgetGUIProbe(agent)
-	if info, e := inspectGUI(ctx, agent); e == nil && info.Path != "" && !update {
+	info, e := inspectGUI(ctx, agent)
+	if update {
+		if e != nil || info.Path == "" || info.Version == "" || info.External || !isManagedGUIPath(m.goos, info.Path) {
+			return errors.New("无法确认桌面版的安装来源，已保留当前安装")
+		}
+		if !newerVersion(m.state(agent).LatestGUI, info.Version) {
+			m.recordGUI(agent, info)
+			return nil
+		}
+	}
+	if e == nil && info.Path != "" && !update {
 		m.recordGUI(agent, info)
 		m.workspaceHintAfterInstall(agent, progress)
 		return nil
@@ -782,10 +834,34 @@ func (m *toolManager) installGUI(ctx context.Context, agent string, update bool,
 	}
 	return nil
 }
-func desktopGUIRunning(agent string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func guiLookupTimeout(goos, agent string, fallback time.Duration) time.Duration {
+	// Windows Appx discovery can take longer than five seconds on cold start.
+	if goos == "windows" && agent == "claude" {
+		return guiProbeTimeout
+	}
+	return fallback
+}
+
+func (e *Env) guiProcessState(agent string) (bool, error) {
+	if e.guiRunning != nil {
+		return e.guiRunning(agent), nil
+	}
+	return inspectGUIProcess(e.GOOS, agent)
+}
+
+func inspectGUIProcess(goos, agent string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), guiLookupTimeout(goos, agent, 5*time.Second))
 	defer cancel()
 	info, err := inspectGUI(ctx, agent)
-	return err != nil || info.Path != "" && guiIsRunning(info)
+	if err != nil || ctx.Err() != nil {
+		return false, errGUIProbe
+	}
+	return info.Path != "" && guiIsRunning(info), nil
+}
+
+// Keep writes and updates conservative when process inspection failed.
+func (e *Env) guiBusy(agent string) bool {
+	running, err := e.guiProcessState(agent)
+	return running || err != nil
 }
 func (m *toolManager) managedCLIPath(agent string) string { return filepath.Join(m.root, "bin", agent) }

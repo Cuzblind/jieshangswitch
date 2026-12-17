@@ -31,12 +31,12 @@ const localStatuses = [
   { value: "enabled", label: "已启用" },
   { value: "disabled", label: "未启用" },
   { value: "conflict", label: "冲突" },
-  { value: "external", label: "外部未托管" },
+  { value: "external", label: "未由接上AI 管理" },
 ] as const;
 const batchLabels = { "skill-enable": "启用", "skill-disable": "停用" };
 const batchResultLabels = { success: "成功", failed: "失败", skipped: "未执行" };
 
-const other = (agent: Agent) => (agent === "claude" ? "Codex" : "Claude Code");
+const other = (agent: Agent) => (agent === "claude" ? "Codex" : "Claude");
 
 function getLocalStatus(skill: Skill) {
   if (!skill.managed) return "external";
@@ -45,12 +45,12 @@ function getLocalStatus(skill: Skill) {
 }
 
 function getSkillProvenance(skill: Skill) {
-  if (!skill.managed) return "外部未托管";
+  if (!skill.managed) return "你自己放进来的，未由接上AI 管理";
   const source = "source" in skill ? skill.source : undefined;
-  if (source === "remote") return "官方广场 · 接上AI 托管";
-  if (source === "zip") return "ZIP 导入 · 接上AI 托管";
-  if (skill.origin) return `从 ${formatSupportedAgents([skill.origin])} 导入 · 接上AI 托管`;
-  return "接上AI 托管（来源未记录）";
+  if (source === "remote") return "官方广场 · 由接上AI 管理";
+  if (source === "zip") return "ZIP 导入 · 由接上AI 管理";
+  if (skill.origin) return `从 ${formatSupportedAgents([skill.origin])} 导入 · 由接上AI 管理`;
+  return "由接上AI 管理（来源未记录）";
 }
 
 function SkillDetails({ skill, target }: { skill: Skill; target: string }) {
@@ -60,11 +60,11 @@ function SkillDetails({ skill, target }: { skill: Skill; target: string }) {
       <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
         <dt className="text-muted-foreground">来源</dt>
         <dd className="m-0">{getSkillProvenance(skill)}</dd>
-        <dt className="text-muted-foreground">助手目录</dt>
+        <dt className="text-muted-foreground">存放位置</dt>
         <dd className="m-0 break-all"><code>{livePath}</code></dd>
         {skill.managed && (
           <>
-            <dt className="text-muted-foreground">托管目录</dt>
+            <dt className="text-muted-foreground">备份位置</dt>
             <dd className="m-0 break-all"><code>~/.jieshangai/skills/files/{skill.dir}</code></dd>
           </>
         )}
@@ -171,6 +171,8 @@ export function SkillsPanel({
   const batchSuccesses = batch?.results.filter(({ status }) => status === "success").length ?? 0;
   const batchFailures = batch?.results.filter(({ status }) => status === "failed").length ?? 0;
 
+  // Nothing installed and nothing in the store: one card says so, not two.
+  const storeEmpty = !!catalog && catalog.items.length === 0 && !searchQuery.trim();
   const showCatalogSection =
     catalog !== undefined ||
     catalogLoading ||
@@ -326,12 +328,12 @@ export function SkillsPanel({
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <details className={cn(typeClass("caption"), "rounded-lg border border-border bg-surface-1")}>
             <summary className="cursor-pointer rounded-lg px-2.5 py-1.5 font-medium text-foreground focus-visible:outline-2 focus-visible:outline-primary">
-              ZIP 导入检查清单
+              导入要求
             </summary>
             <ul className="mb-2 mt-1 max-w-sm list-disc space-y-1 pl-7 pr-3 text-muted-foreground">
-              <li>将普通文件 <code>SKILL.md</code> 放在 ZIP 根目录，或唯一顶层文件夹的根目录。</li>
-              <li>每个 ZIP 只打包一个 Skill，相关脚本和资料放在同一个 Skill 文件夹内。</li>
-              <li>检查助手目录中是否已有同名路径，再选择 ZIP 文件。</li>
+              <li>ZIP 里要有 <code>SKILL.md</code>，放在最外层，或放在唯一的那个文件夹里。</li>
+              <li>一个 ZIP 只放一个 Skill，它用到的脚本和资料放在同一个文件夹里。</li>
+              <li>如果已经装过同名 Skill，先停用或删除旧的再导入。</li>
             </ul>
           </details>
           <Button
@@ -341,7 +343,7 @@ export function SkillsPanel({
             disabled={locked}
             onClick={() => void run("skill-import-zip", "")}
           >
-            从 zip 导入
+            从 ZIP 导入
           </Button>
         </div>
       </div>
@@ -377,9 +379,13 @@ export function SkillsPanel({
 
       {showLocal && (
       <div className="flex flex-col gap-3">
-        <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
-          启用后复制到 {target}，新开的会话会自动加载。纳入管理后，可以在 {other(agent)} 里一键启用同一个 Skill。
-        </p>
+        <div className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
+          给助手装上专门的本领，比如写论文、做表格。启用后新对话自动用上；交给接上AI 管理后，{other(agent)} 也能一键启用。
+          <details className="ml-1 inline-block align-top">
+            <summary className="cursor-pointer text-muted-foreground hover:text-foreground">保存在哪里？</summary>
+            <code className="mt-1 block break-all">{target}</code>
+          </details>
+        </div>
         {skills.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="本地 Skill 状态筛选">
@@ -409,11 +415,19 @@ export function SkillsPanel({
           <Elevated offset={2} shadowLevel={1} className="rounded-xl">
             <Card className="flex flex-col items-center gap-1 rounded-xl px-6 py-7 text-center">
               <p className={cn(typeClass("subtitle"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-                还没有本地 Skills
+                {storeEmpty ? "还没有可用的 Skill" : "还没有装 Skill"}
               </p>
               <small className={cn(typeClass("caption"), "text-muted-foreground")}>
-                可从下方官方 Skill 广场一键安装，或点“从 zip 导入” / 把带 SKILL.md 的文件夹放进 {target}。
+                {storeEmpty
+                  ? "官方广场暂时没有内容。如果你有 Skill 压缩包，可以直接导入。"
+                  : "可以在下方官方广场一键安装，也可以从 ZIP 文件导入。"}
               </small>
+              {storeEmpty && (
+                <div className="mt-2 flex flex-wrap justify-center gap-2">
+                  <Button variant="tertiary" size="compact" leadingIcon={FileArchive} disabled={locked} onClick={() => void run("skill-import-zip", "")}>从 ZIP 导入</Button>
+                  {onRefreshCatalog && <Button variant="ghost" size="compact" disabled={catalogLoading} onClick={onRefreshCatalog}>刷新广场</Button>}
+                </div>
+              )}
             </Card>
           </Elevated>
         )}
@@ -679,13 +693,13 @@ export function SkillsPanel({
                 </p>
               )}
 
-              {filteredItems.length === 0 ? (
+              {filteredItems.length === 0 && storeEmpty && skills.length === 0 ? null : filteredItems.length === 0 ? (
                 <Elevated offset={2} shadowLevel={1} className="rounded-xl">
                   <Card className="rounded-xl px-5 py-6 text-center">
                     <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
                       {searchQuery.trim()
                         ? "没有匹配的官方 Skill，试试换个关键词。"
-                        : "当前分类暂未上架官方 Skill，在后台配置发布后点「刷新广场」即可一键安装。"}
+                        : "官方广场暂时还没有 Skill，过段时间点「刷新广场」再看看。"}
                     </p>
                   </Card>
                 </Elevated>

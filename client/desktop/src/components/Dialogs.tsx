@@ -161,7 +161,7 @@ export function OperationDialog({
           )}
           {support && (
             <Button variant="primary" onClick={onDismiss}>
-              返回首页
+              关闭
             </Button>
           )}
         </DialogFooter>

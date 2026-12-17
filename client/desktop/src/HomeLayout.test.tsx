@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { goTo, openDetail, openMenu, pickMenu } from "./test-ui";
 import type { DesktopState } from "./lib/desktop";
 
 const api = vi.hoisted(() => ({
@@ -70,18 +71,21 @@ describe("home layout", () => {
     }) : saved);
     render(<App />);
     const codex = within(await screen.findByRole("article", { name: "Codex" }));
-    expect(await codex.findByText("连接待确认")).toBeVisible();
-    expect(screen.queryByText("恢复助手连接")).toBeNull();
+    expect(await codex.findByText("本机配置已保存，可以打开 · 发消息需要联网")).toBeVisible();
+    expect(screen.queryByText("有助手需要处理")).toBeNull();
     expect(screen.queryByRole("button", { name: /一键修复|测试对话/ })).toBeNull();
-    expect(screen.getByRole("button", { name: "打开桌面版 · Claude Code" })).toBeEnabled();
-    await userEvent.click(codex.getByRole("button", { name: "打开桌面版 · Codex" }));
+    expect(screen.getByRole("button", { name: "打开 Claude · Claude Code" })).toBeEnabled();
+    await userEvent.click(codex.getByRole("button", { name: "打开 Codex · Codex" }));
     expect(api.action).toHaveBeenLastCalledWith("launch-gui", "codex", false);
-    await userEvent.click(codex.getByRole("button", { name: "打开命令行 · Codex" }));
+    // Offline: free checks stay, the paid test message waits for a confirmed connection.
+    const offlineMenu = await openMenu("Codex");
+    expect(within(offlineMenu).queryByRole("menuitem", { name: /发一句话/ })).toBeNull();
+    await userEvent.click(within(offlineMenu).getByRole("menuitem", { name: "在命令行中打开" }));
     expect(api.action).toHaveBeenLastCalledWith("launch", "codex", false);
     await userEvent.click(screen.getByRole("button", { name: "刷新余额" }));
     expect(await screen.findByText("余额 ¥33.00")).toBeVisible();
-    await userEvent.click(codex.getByRole("button", { name: "更多 · Codex" }));
-    expect(codex.getByRole("button", { name: /免费检查连接/ })).toBeEnabled();
+    const menu = await openMenu("Codex");
+    expect(within(menu).getByRole("menuitem", { name: /检查连接（免费）/ })).not.toHaveAttribute("aria-disabled", "true");
   });
 
   it("does not let an unrelated CLI update block the installed Codex desktop", async () => {
@@ -92,7 +96,7 @@ describe("home layout", () => {
     });
     api.state.mockResolvedValue(saved);
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "打开桌面版 · Codex" }));
+    await userEvent.click(await screen.findByRole("button", { name: "打开 Codex · Codex" }));
     expect(api.action).toHaveBeenLastCalledWith("launch-gui", "codex", false);
   });
 
@@ -103,26 +107,29 @@ describe("home layout", () => {
       installTasks: [{ agent: "codex", busy: true, line: "桌面版 · 正在安装" }],
     }));
     render(<App />);
-    expect(await screen.findByRole("button", { name: "打开桌面版 · Codex" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "打开 Codex · Codex" })).toBeDisabled();
   });
 
   it("distinguishes a connected account and a written menu from Claude loading it", async () => {
-    api.state.mockResolvedValue(fixture({ catalogs: { claude: {
+    api.state.mockResolvedValue(fixture({
+      statuses: [{ ...fixture().statuses[0], workspaceLabel: "个人工作区", accountLabel: "a***@example.com" }, fixture().statuses[1]],
+      tools: [tool({ cliVersion: "2.1.347" }), tool({ agent: "codex" })], catalogs: { claude: {
       enabled: true, agent: "claude", version: 1, tier: "balanced", gui_model_synced: true,
       desktop_model: "gpt-6.3-astra", default_model: "claude-opus-5-5", active_model: "claude-opus-5-5",
       models: [{ id: "gpt-6.3-astra", desktop_id: "claude-jieshang-test" }, { id: "claude-opus-5-5" }],
     } } }));
     render(<App />);
     const card = within(await screen.findByRole("article", { name: "Claude Code" }));
-    expect(await card.findByText("账户已连接")).toBeVisible();
+    expect(await card.findByText("可以使用 · 桌面版用 gpt-6.3-astra")).toBeVisible();
     expect(card.queryByText("能用了")).toBeNull();
-    await userEvent.click(card.getByRole("button", { name: "更多 · Claude Code" }));
-    expect(card.getByText("已写入 2 款")).toHaveAttribute("title", expect.stringContaining("本机配置"));
-    await userEvent.click(card.getByRole("button", { name: /测试对话/ }));
+    await pickMenu("Claude Code", /测试模型回复/);
     const dialog = await screen.findByRole("dialog", { name: "发送一条测试消息？" });
     expect(dialog).toHaveTextContent("命令行模型 · claude-opus-5-5");
     expect(dialog).toHaveTextContent("无法确认 Claude 桌面版是否已加载模型");
     expect(api.action).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    const detail = within(await openDetail("Claude Code"));
+    expect(detail.getByText("已同步 · 本档 2 款可选")).toHaveAttribute("title", expect.stringContaining("本机配置"));
   });
 
   it("asks again after cancelling or failing to confirm a Claude desktop configuration change", async () => {
@@ -135,7 +142,7 @@ describe("home layout", () => {
       } });
     });
     render(<App />);
-    const open = await screen.findByRole("button", { name: "打开桌面版 · Claude Code" });
+    const open = await screen.findByRole("button", { name: "打开 Claude · Claude Code" });
     await userEvent.click(open);
     await userEvent.click(await screen.findByRole("button", { name: "先不" }));
     expect(api.action).not.toHaveBeenCalledWith("launch-gui", "claude", true);
@@ -163,6 +170,7 @@ describe("home layout", () => {
     api.state.mockResolvedValue(state);
     api.action.mockResolvedValue(state);
     render(<App />);
+    await openDetail("Claude Code");
     const panel = within(await screen.findByRole("region", { name: "桌面默认模型" }));
     expect(panel.getByText("本档可用 2 款 · 待同步")).toBeVisible();
     expect(panel.getAllByRole("button")).toHaveLength(1);
@@ -199,7 +207,8 @@ describe("home layout", () => {
     expect(cta).toBeEnabled();
     await userEvent.click(cta);
     const dialog = await screen.findByRole("dialog", { name: "均衡线路 · 桌面模型" });
-    expect(dialog).toBeVisible();
+    // The dialog fades in; under a loaded runner it can still be at opacity 0.
+    await waitFor(() => expect(dialog).toBeVisible());
     await userEvent.type(within(dialog).getByRole("textbox"), "Deep");
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -257,8 +266,10 @@ describe("home layout", () => {
     api.state.mockResolvedValue(state);
     render(<App />);
     const codex = await screen.findByRole("article", { name: "Codex" });
-    expect(within(codex).getByText("当前线路的 GLM 暂不支持 Codex")).toBeVisible();
-    expect(within(codex).getByRole("button", { name: "选择替代模型" })).toBeEnabled();
+    expect(within(codex).getByText("当前档位不支持所选模型，需要换个模型")).toBeVisible();
+    // One action that works replaces the open button that would not.
+    expect(within(codex).queryByRole("button", { name: "打开 Codex · Codex" })).toBeNull();
+    expect(within(codex).getByRole("button", { name: "选择其他模型 · Codex" })).toBeEnabled();
   });
 
   it("offers workspace repair on installed Windows Claude and keeps the CLI available", async () => {
@@ -271,23 +282,28 @@ describe("home layout", () => {
     expect(api.action).toHaveBeenLastCalledWith("enable-workspace", "claude", false);
     await userEvent.click(card.getByRole("button", { name: "检查工作区" }));
     expect(api.action).toHaveBeenLastCalledWith("check-workspace", "claude", false);
-    expect(card.getByRole("button", { name: "打开命令行 · Claude Code" })).toBeEnabled();
+    const menu = await openMenu("Claude Code");
+    expect(within(menu).getByRole("menuitem", { name: "在命令行中打开" })).not.toHaveAttribute("aria-disabled", "true");
     expect(within(screen.getByRole("article", { name: "Codex" })).queryByText("检查工作区")).toBeNull();
   });
 
   it("promotes desktop install as the primary action while keeping CLI usable", async () => {
-    const missingGUI = fixture({ tools: [tool({ guiInstalled: false, guiVersion: undefined })] });
+    // Codex is fine here; a Codex that needs the user would take the one solid button.
+    const missingGUI = fixture({
+      statuses: fixture().statuses.map(s => ({ ...s, state: "ok", badge: "能用了" })),
+      tools: [tool({ guiInstalled: false, guiVersion: undefined })],
+    });
     api.state.mockResolvedValue(missingGUI);
     api.action.mockResolvedValue(missingGUI);
     render(<App />);
     const claude = await screen.findByRole("article", { name: "Claude Code" });
     const installBtn = await within(claude).findByRole("button", { name: "安装桌面版 · Claude Code" });
     expect(installBtn).toHaveClass("primary");
-    await userEvent.click(within(claude).getByRole("button", { name: "打开命令行 · Claude Code" }));
+    await userEvent.click(within(claude).getByRole("button", { name: "用命令行打开 · Claude Code" }));
     expect(api.action).toHaveBeenCalledWith("launch", "claude", false);
     await userEvent.click(installBtn);
     expect(api.action).toHaveBeenCalledWith("install-suite", "claude", false);
-    expect(within(claude).getByRole("button", { name: "打开命令行 · Claude Code" })).toBeEnabled();
+    expect(within(claude).getByRole("button", { name: "用命令行打开 · Claude Code" })).toBeEnabled();
     expect(screen.queryByText(/补装桌面版/)).not.toBeInTheDocument();
   });
 
@@ -299,7 +315,7 @@ describe("home layout", () => {
     render(<App />);
     await userEvent.click(await screen.findByRole("button", { name: "查看账户 · Claude Code" }));
     expect(api.action).toHaveBeenLastCalledWith("open-web", "claude", false);
-    await userEvent.click(screen.getByRole("button", { name: "重新授权 · Codex" }));
+    await userEvent.click(screen.getByRole("button", { name: "重新登录 · Codex" }));
     expect(api.action).toHaveBeenLastCalledWith("switch-account", "codex", false);
   });
 
@@ -315,22 +331,18 @@ describe("home layout", () => {
     expect(names(codex).filter((n) => n.includes("一键修复"))).toHaveLength(1);
   });
 
-  it("keeps the desktop primary with the CLI one click away under More", async () => {
-    api.state.mockResolvedValue(fixture());
+  it("keeps the desktop primary with the CLI one click away under the row menu", async () => {
+    api.state.mockResolvedValue(fixture({ statuses: fixture().statuses.map(s => ({ ...s, state: "ok", badge: "能用了" })) }));
     render(<App />);
-    await screen.findByRole("button", { name: "打开桌面版 · Claude Code" });
+    await screen.findByRole("button", { name: "打开 Claude · Claude Code" });
     const claude = await screen.findByRole("article", { name: "Claude Code" });
-    expect(within(claude).queryByRole("button", { name: "打开命令行 · Claude Code" })).toBeNull();
-    await userEvent.click(within(claude).getByRole("button", { name: "更多 · Claude Code" }));
     const list = names(claude);
-    expect(list.indexOf("打开桌面版 · Claude Code")).toBeGreaterThanOrEqual(0);
-    expect(list.indexOf("打开桌面版 · Claude Code")).toBeLessThan(list.indexOf("打开命令行 · Claude Code"));
-    expect(within(claude).getByRole("button", { name: "打开桌面版 · Claude Code" })).toHaveClass("primary");
-    expect(within(claude).getByRole("button", { name: "打开命令行 · Claude Code" })).not.toHaveClass("primary");
-    expect(list.some((n) => n.includes("打开终端") || n.includes("检查更新"))).toBe(false);
-    await userEvent.click(within(claude).getByRole("button", { name: "打开桌面版 · Claude Code" }));
+    expect(list).toEqual(["打开 Claude · Claude Code", ""]);
+    expect(within(claude).getByRole("button", { name: "打开 Claude · Claude Code" })).toHaveClass("primary");
+    expect(screen.getAllByRole("button").filter((b) => b.classList.contains("primary"))).toHaveLength(1);
+    await userEvent.click(within(claude).getByRole("button", { name: "打开 Claude · Claude Code" }));
     expect(api.action).toHaveBeenLastCalledWith("launch-gui", "claude", false);
-    await userEvent.click(within(claude).getByRole("button", { name: "打开命令行 · Claude Code" }));
+    await pickMenu("Claude Code", "在命令行中打开");
     expect(api.action).toHaveBeenLastCalledWith("launch", "claude", false);
   });
 
@@ -380,11 +392,11 @@ describe("home layout", () => {
       }),
     );
     render(<App />);
-    const claude = await screen.findByRole("article", { name: "Claude Code" });
-    const codex = screen.getByRole("article", { name: "Codex" });
+    const claude = await openDetail("Claude Code", "版本与组件");
     expect(within(claude).getByText("可升级 桌面 2.1.0")).toBeInTheDocument();
     expect(within(claude).queryByText("可升级 1.0.0")).not.toBeInTheDocument();
-    expect(within(codex).getByText("可升级 CLI 0.9.0 · 桌面 2.2.0")).toBeInTheDocument();
+    await userEvent.click(within(claude).getByRole("button", { name: "Codex" }));
+    expect(await within(claude).findByText("可升级 CLI 0.9.0 · 桌面 2.2.0")).toBeInTheDocument();
   });
 
   it.each([true, false])("retries the whole authorized setup after an interrupted install (cancelled=%s)", async (cancelled) => {
@@ -414,10 +426,15 @@ describe("home layout", () => {
     api.state.mockResolvedValue(fresh);
     api.action.mockResolvedValue({ ...fresh, authorized: true });
     render(<App />);
-    const card = within(await screen.findByRole("article", { name }));
-    await userEvent.click(await card.findByRole("button", { name: /登录并安装/ }));
+    const wizard = within(await screen.findByRole("region", { name: "首次使用" }));
+    if (agent === "codex") {
+      await userEvent.click(wizard.getByRole("checkbox", { name: /Codex/ }));
+      await userEvent.click(wizard.getByRole("checkbox", { name: /Claude/ }));
+    }
+    await userEvent.click(wizard.getByRole("button", { name: "下一步：登录账号" }));
     expect(api.action).toHaveBeenCalledWith("switch-account", agent, false);
-    await userEvent.click(await card.findByRole("button", { name: /安装并接上/ }));
+    const authorized = within(await screen.findByRole("region", { name: "首次使用" }));
+    await userEvent.click(await authorized.findByRole("button", { name: "安装并接上" }));
     expect(api.action).toHaveBeenCalledWith("connect", agent, false);
     expect(api.action.mock.calls.map(([a]) => a)).toEqual(["switch-account", "connect"]);
   });
@@ -437,15 +454,14 @@ describe("home layout", () => {
       }),
     );
     render(<App />);
-    await screen.findByRole("button", { name: "登录并安装 · Claude Code" });
-    const claude = await screen.findByRole("article", { name: "Claude Code" });
-    const codex = screen.getByRole("article", { name: "Codex" });
-    expect(within(claude).getByText("推荐先装")).toBeInTheDocument();
-    expect(within(codex).queryByText("推荐先装")).not.toBeInTheDocument();
-    expect(within(claude).queryByRole("button", { name: /打开桌面版/ })).not.toBeInTheDocument();
-    expect(within(claude).queryByRole("button", { name: /检查连接/ })).not.toBeInTheDocument();
-    expect(within(claude).getByRole("button", { name: "登录并安装 · Claude Code" })).toHaveClass("primary");
-    expect(within(codex).getByRole("button", { name: "登录并安装 · Codex" })).not.toHaveClass("primary");
+    const wizard = within(await screen.findByRole("region", { name: "首次使用" }));
+    expect(wizard.getByRole("checkbox", { name: /Claude.*推荐/ })).toHaveAttribute("aria-checked", "true");
+    expect(wizard.getByRole("checkbox", { name: /Codex/ })).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByRole("button", { name: /打开 Claude|打开 Codex/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /检查连接/ })).not.toBeInTheDocument();
+    expect(wizard.getByRole("button", { name: "下一步：登录账号" })).toHaveClass("primary");
+    await userEvent.click(wizard.getByRole("button", { name: "只安装应用，稍后再接" }));
+    expect(api.action).toHaveBeenLastCalledWith("install-suite", "claude", false);
   });
 
   it("keeps downloading CTA text visible and deduplicates install failure alerts", async () => {
@@ -497,7 +513,7 @@ describe("home layout", () => {
     const claude = await screen.findByRole("article", { name: "Claude Code" });
     const busyBtn = within(claude).getByRole("button", { name: "正在安装… · Claude Code" });
     expect(busyBtn).toHaveAttribute("aria-busy", "true");
-    expect(within(claude).getByText("安装中…")).toBeInTheDocument();
+    expect(within(claude).getAllByText(/正在下载：120.0/).length).toBeGreaterThan(0);
     expect(within(claude).getByText("来源：官方加速镜像")).toBeInTheDocument();
 
     const codex = screen.getByRole("article", { name: "Codex" });
@@ -505,7 +521,7 @@ describe("home layout", () => {
     expect(alerts).toHaveLength(1);
     expect(alerts[0].textContent?.match(/0X80073D28/g)).toHaveLength(1);
     expect(within(codex).getByRole("button", { name: "重试安装" })).toBeEnabled();
-    expect(within(codex).getByRole("button", { name: "查看诊断" })).toBeEnabled();
+    expect(within(codex).getByRole("button", { name: "联系客服" })).toBeEnabled();
   });
 });
 
@@ -522,7 +538,7 @@ describe("daily use with saved settings", () => {
     state.statuses[1] = { ...state.statuses[1], installed: false, state: "checking" };
     api.state.mockResolvedValue(state);
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "打开桌面版 · Codex" }));
+    await userEvent.click(await screen.findByRole("button", { name: "打开 Codex · Codex" }));
     expect(api.action).toHaveBeenLastCalledWith("launch-gui", "codex", false);
   });
 
@@ -547,8 +563,11 @@ describe("daily use with saved settings", () => {
   it("shows separate spending identities and explicitly scopes the browser handoff", async () => {
     api.state.mockResolvedValue(saved());
     render(<App />);
-    expect(await screen.findByText(/费用归属 · 团队 B · B/)).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "管理账号" }));
+    const codex = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(await codex.findByText("团队 B 付费")).toBeVisible();
+    expect(within(screen.getByRole("article", { name: "Claude Code" })).getByText("个人工作区 付费")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: /账户菜单/ }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "切换账号" }));
     await userEvent.click(await screen.findByRole("button", { name: /切换 Codex · 团队 B/ }));
     expect(api.action).toHaveBeenLastCalledWith("switch-account", "codex", false);
   });
@@ -557,10 +576,91 @@ describe("daily use with saved settings", () => {
     api.state.mockResolvedValue(saved());
     api.action.mockResolvedValue(saved());
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "设置" }));
+    await goTo("设置");
     await userEvent.click(await screen.findByRole("button", { name: "仅还原 Codex" }));
     expect(api.action).toHaveBeenLastCalledWith("restore", "codex", false);
-    await userEvent.click(screen.getByRole("button", { name: "退出本机并还原" }));
+    await userEvent.click(screen.getByRole("button", { name: "退出登录并还原" }));
     expect(api.action).toHaveBeenLastCalledWith("sign-out", undefined, false);
+  });
+});
+
+describe("component versions", () => {
+  it("warns about an old running Claude for Opus without calling the Sonnet default broken", async () => {
+    const state = fixture({
+      tools: [tool({ cliVersion: "2.1.347", guiVersion: "19.9903.1.0", runtimeVersion: "2.1.121",
+        updateAvailable: true, latestGui: "20.0.0.0", latestCli: "2.1.348" })],
+      catalogs: { claude: { enabled: true, version: 1, agent: "claude", tier: "balanced",
+        default_model: "claude-opus-5-5", desktop_model: "sonnet", gui_model_synced: true,
+        models: [{ id: "sonnet" }, { id: "claude-opus-5-5" }] } },
+    });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Claude Code" }));
+    // A conversation can still switch to Opus, which this desktop version cannot run.
+    expect(card.getByText("使用 Opus 5.5 前，请先更新 Claude 桌面版")).toBeVisible();
+    // The Sonnet default keeps working: no failure box, the row stays usable.
+    expect(card.queryByText(/桌面版需要更新$/, { selector: "span" })).toBeNull();
+    expect(card.getByText(/^可以使用/)).toBeVisible();
+    // Only the expired Codex in this fixture needs the user; Claude is not flagged.
+    expect(screen.getByRole("heading", { name: "Claude 可以使用，Codex 需要处理" })).toBeVisible();
+    expect(card.getByRole("button", { name: "打开 Claude · Claude Code" })).toBeEnabled();
+    await userEvent.click(card.getByRole("button", { name: "更新桌面版至 20.0.0.0" }));
+    expect(api.action).toHaveBeenCalledWith("update-tool", "claude", false, "gui");
+    await userEvent.click(card.getByRole("button", { name: "暂时忽略" }));
+    expect(card.queryByText("使用 Opus 5.5 前，请先更新 Claude 桌面版")).toBeNull();
+  });
+
+  it("calls an old running Claude a blocker when the default is Opus itself", async () => {
+    api.state.mockResolvedValue(fixture({
+      tools: [tool({ cliVersion: "2.1.347", guiVersion: "19.9903.1.0", runtimeVersion: "2.1.121", latestGui: "20.0.0.0", updateAvailable: true })],
+      catalogs: { claude: { enabled: true, version: 1, agent: "claude", tier: "balanced", default_model: "claude-opus-5-5",
+        desktop_model: "claude-opus-5-5", gui_model_synced: true, models: [{ id: "claude-opus-5-5", display_name: "Opus 5.5" }] } },
+    }));
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Claude Code" }));
+    expect(card.getByText(/桌面版需要更新$/, { selector: "span" })).toHaveTextContent("Claude 桌面版需要更新");
+    expect(card.getByText("更新后，完全退出 Claude 再打开，新建一个对话就好。")).toBeVisible();
+    expect(card.getByRole("button", { name: "用命令行打开 · Claude Code" })).toBeEnabled();
+    // Version numbers and /status sit behind 「查看原因」.
+    await userEvent.click(card.getByText("查看原因"));
+    expect(card.getByText(/桌面运行版本 2.1.121 低于 Opus 5.5 要求的 2.1.280/)).toBeVisible();
+  });
+
+  it("offers independent Codex updates and labels runtime evidence as historical", async () => {
+    const state = fixture({
+      tools: [tool({ agent: "codex", cliVersion: "0.177.3", latestCli: "0.177.4", guiVersion: "26.1209.1.0",
+        runtimeVersion: "0.176.1", runtimeAt: "2026-12-16T05:00:00Z", latestGui: "26.1210.1.0", updateAvailable: true })],
+      catalogs: { codex: { enabled: true, version: 1, agent: "codex", tier: "balanced", default_model: "test-gpt",
+        models: [{ id: "test-gpt", min_runtime_version: "0.177.0" }] } },
+    });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Codex" }));
+    await userEvent.click(card.getByText("查看原因"));
+    expect(card.getByText(/近期桌面会话 0.176.1 低于/)).toBeVisible();
+    const detail = within(await openDetail("Codex", "版本与组件"));
+    expect(detail.getByText(/近期桌面会话版本 · 0.176.1/)).toBeVisible();
+    await userEvent.click(detail.getByRole("button", { name: "更新命令行至 0.177.4" }));
+    expect(api.action).toHaveBeenCalledWith("update-tool", "codex", false, "cli");
+  });
+
+  it("never equates a desktop package with an engine or replaces an external install", async () => {
+    api.state.mockResolvedValue(fixture({ tools: [tool({ agent: "codex", guiVersion: "1.0.0", guiExternal: true, latestGui: "3.0.0" })] }));
+    render(<App />);
+    expect(within(await screen.findByRole("article", { name: "Codex" })).queryByText(/需要更新$/, { selector: "span" })).toBeNull();
+    const card = within(await openDetail("Codex", "版本与组件"));
+    expect(card.getByText(/近期桌面会话版本 · 暂未确认/)).toBeVisible();
+    expect(card.getByText(/桌面版可升级至 3.0.0/)).toBeVisible();
+    expect(card.queryByRole("button", { name: /更新桌面版至/ })).toBeNull();
+    expect(card.queryByText(/需要更新$/, { selector: "span" })).toBeNull();
+  });
+
+  it.each(["cli", "gui"])("retries only the failed %s component", async kind => {
+    api.state.mockResolvedValue(fixture({ installTasks: [{ agent: "codex", component: "update-" + kind, busy: false, line: "", error: "已保留当前安装" }] }));
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "重试更新" }));
+    expect(api.action).toHaveBeenCalledWith("update-tool", "codex", false, kind);
   });
 });

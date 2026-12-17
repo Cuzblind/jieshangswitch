@@ -238,12 +238,12 @@ describe("ModelsPage clipboard actions", () => {
     expect(writeText).toHaveBeenLastCalledWith("deepseek/alpha");
     await user.click(screen.getByRole("button", { name: `复制 CLI 命令 ${alpha.id}` }));
     expect(writeText).toHaveBeenLastCalledWith("claude --model deepseek/alpha");
-    expect(screen.getByText("已复制 CLI 命令")).toBeVisible();
+    expect(screen.getByText("已复制启动命令")).toBeVisible();
     rerender(<ModelsPage {...baseProps} agent="codex" catalog={codexCatalog} />);
-    expect(screen.queryByText("已复制 CLI 命令")).not.toBeInTheDocument();
+    expect(screen.queryByText("已复制启动命令")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "复制 CLI 命令 gpt-5.4" }));
     expect(writeText).toHaveBeenLastCalledWith("codex -m gpt-5.4");
-    expect(screen.getByText("已复制 CLI 命令")).toBeVisible();
+    expect(screen.getByText("已复制启动命令")).toBeVisible();
   });
 
   it("quotes uncommon model IDs for POSIX and PowerShell", () => {

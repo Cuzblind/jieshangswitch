@@ -129,12 +129,12 @@ describe("global command palette", () => {
     await user.click(screen.getByRole("button", { name: "快捷命令" }));
     await palette();
     await user.type(search(), "用量");
-    expect(option("用量与日志")).toBeVisible();
+    expect(option("用量与花费")).toBeVisible();
     expect(screen.getAllByRole("option")).toHaveLength(1);
 
     await user.clear(search());
     await user.type(search(), "CLAUDE terminal");
-    expect(option("打开终端 CLI · Claude Code")).toBeVisible();
+    expect(option("在命令行中打开 · Claude Code")).toBeVisible();
     expect(screen.getAllByRole("option")).toHaveLength(1);
     await user.clear(search());
     await user.type(search(), "no such command");
@@ -154,7 +154,7 @@ describe("global command palette", () => {
     await palette();
     expect(option("首页")).toHaveAttribute("aria-selected", "true");
     await user.keyboard("{ArrowDown}");
-    expect(option("用量与日志")).toHaveAttribute("aria-selected", "true");
+    expect(option("用量与花费")).toHaveAttribute("aria-selected", "true");
     await user.keyboard("{End}");
     expect(option("打开接上AI网页")).toHaveAttribute("aria-selected", "true");
     await user.keyboard("{ArrowUp}");
@@ -166,7 +166,7 @@ describe("global command palette", () => {
 
     expect(await screen.findByRole("region", { name: "设置" })).toBeVisible();
     expect(screen.queryByRole("dialog", { name: "命令面板" })).not.toBeInTheDocument();
-    expect(native.invoke.mock.calls.map(([command]) => command)).toEqual(["desktop_state"]);
+    expect(native.invoke.mock.calls.map(([command]) => command).filter((command) => !String(command).startsWith("tray_"))).toEqual(["desktop_state"]);
   });
 
   it("routes clicked assistant and directory commands through the existing native actions", async () => {
@@ -175,7 +175,7 @@ describe("global command palette", () => {
     await user.keyboard("{Control>}k{/Control}");
     await palette();
     await user.type(search(), "claude economy");
-    await user.click(option("切换线路 · Claude Code · 省钱"));
+    await user.click(option("切换档位 · Claude Code · 省钱"));
     expect(native.invoke).toHaveBeenCalledWith("desktop_action", { action: "switch-tier", agent: "claude", confirm: false, tier: "economy" });
 
     await user.keyboard("{Control>}k{/Control}");

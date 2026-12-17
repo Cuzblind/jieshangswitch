@@ -1,7 +1,7 @@
 import type { ComponentProps } from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UsagePage } from "@/components/UsagePage";
 import type { UsageLogRow, UsageSnapshot } from "@/lib/desktop";
 import { analyzeUsage, selectUsageLogs } from "@/lib/usage-analytics";
@@ -49,12 +49,38 @@ function showUsage(overrides: Partial<ComponentProps<typeof UsagePage>> = {}) {
   );
 }
 
-const recentLogs = () => within(screen.getByRole("region", { name: "最近请求日志" }));
+const recentLogs = () => within(screen.getByRole("region", { name: "花费明细" }));
+// Export sits in one menu: open it, then pick the format.
+async function exportAs(user: ReturnType<typeof userEvent.setup>, format: "CSV" | "JSON") {
+  await user.click(recentLogs().getByRole("button", { name: "导出" }));
+  await user.click(await screen.findByRole("menuitem", { name: new RegExp(`导出 ${format}`) }));
+}
 const insights = () => within(screen.getByRole("region", { name: "模型成本分布与性能洞察" }));
+
+beforeEach(() => {
+  // These tests read the analysis; the folded default has its own test below.
+  localStorage.setItem("jieshangai:usage-analysis", "1");
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  localStorage.clear();
+});
+
+describe("usage page layout", () => {
+  it("leads with money and keeps the analysis folded until asked for", async () => {
+    localStorage.removeItem("jieshangai:usage-analysis");
+    showUsage({ usage: snapshot([log(1), log(2)], { costCny: "12.34" }) });
+    expect(within(screen.getByRole("region", { name: "用量统计" })).getByText("¥12.34")).toBeVisible();
+    expect(screen.getByRole("region", { name: "花费明细" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "模型成本分布与性能洞察" })).toBeNull();
+    const toggle = screen.getByRole("button", { name: /查看更多分析/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(toggle);
+    expect(screen.getByRole("region", { name: "模型成本分布与性能洞察" })).toBeVisible();
+    expect(localStorage.getItem("jieshangai:usage-analysis")).toBe("1");
+  });
 });
 
 describe("usage analytics", () => {
@@ -221,7 +247,7 @@ describe("UsagePage", () => {
 
     expect(within(screen.getByRole("region", { name: "用量统计" })).getByText("¥67.20")).toBeVisible();
     expect(insights().getByText("基于最近 30 条 / 周期共 245 条")).toBeVisible();
-    expect(recentLogs().getByText("基于最近 30 条 / 周期共 245 条")).toBeVisible();
+    expect(recentLogs().getByText("共 245 次，以下显示最近 30 次")).toBeVisible();
     expect(insights().getByText("样本合计 ¥3.00")).toBeVisible();
     expect(insights().getByText("50%")).toBeVisible();
     expect(insights().getByText(/覆盖 2 \/ 30 条/)).toBeVisible();
@@ -257,7 +283,8 @@ describe("UsagePage", () => {
     expect(model).toHaveValue("model:alpha");
     expect(visibleModels()).toEqual(["alpha", "alpha"]);
 
-    await user.click(logs.getByRole("checkbox", { name: "仅非零费用" }));
+    await user.click(logs.getByRole("checkbox", { name: "只看有花费的记录" }));
+    await user.click(logs.getByRole("button", { name: "高级筛选" }));
     await user.click(logs.getByRole("checkbox", { name: "仅缓存命中" }));
     expect(visibleModels()).toEqual(["alpha"]);
     const search = logs.getByRole("searchbox", { name: "搜索请求" });
@@ -314,10 +341,10 @@ describe("UsagePage", () => {
     showUsage({ usage });
     const logs = recentLogs();
     await user.selectOptions(logs.getByRole("combobox", { name: "模型筛选" }), "model:beta");
-    await user.click(logs.getByRole("button", { name: "导出 CSV" }));
+    await exportAs(user, "CSV");
     expect(copy).toHaveBeenLastCalledWith(buildUsageCsv(usage));
     expect(logs.getByRole("status")).toHaveTextContent("已复制 CSV 到剪贴板");
-    await user.click(logs.getByRole("button", { name: "导出 JSON" }));
+    await exportAs(user, "JSON");
     expect(copy).toHaveBeenLastCalledWith(buildUsageJson(usage));
     expect(logs.getByRole("status")).toHaveTextContent("已复制 JSON 到剪贴板");
   });
@@ -333,16 +360,16 @@ describe("UsagePage", () => {
     });
     showUsage({ usage: snapshot([log(1)]) });
     const logs = recentLogs();
-    await user.click(logs.getByRole("button", { name: "导出 CSV" }));
+    await exportAs(user, "CSV");
     expect(downloadNames).toEqual(["jieshangai-usage-24h.csv"]);
     expect(objectUrl.mock.calls[0][0]).toBeInstanceOf(Blob);
     expect(objectUrl.mock.calls[0][0].type).toBe("text/csv;charset=utf-8");
     expect(logs.getByRole("status")).toHaveTextContent("已开始下载 CSV");
 
     objectUrl.mockImplementationOnce(() => { throw new Error("Blob unavailable"); });
-    await user.click(logs.getByRole("button", { name: "导出 JSON" }));
+    await exportAs(user, "JSON");
     expect(logs.getByRole("alert")).toHaveTextContent("JSON 导出失败，请重试。");
-    expect(logs.getByRole("button", { name: "导出 JSON" })).toBeEnabled();
+    expect(logs.getByRole("button", { name: "导出" })).toBeEnabled();
   });
 
   it("distinguishes an empty snapshot from loading or unavailable usage", async () => {
@@ -351,7 +378,9 @@ describe("UsagePage", () => {
     expect(insights().getByText("基于最近 0 条 / 周期共 0 条")).toBeVisible();
     expect(insights().getByText("暂无可分析的请求样本。")).toBeVisible();
     expect(recentLogs().getByText("该时间段暂无请求记录")).toBeVisible();
-    expect(recentLogs().getByRole("button", { name: "导出 CSV" })).toBeDisabled();
+    await userEvent.click(recentLogs().getByRole("button", { name: "导出" }));
+    expect(await screen.findByRole("menuitem", { name: /导出 CSV/ })).toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard("{Escape}");
 
     const props = { range: "7d", anyConnected: true, onRangeChange: vi.fn(), onRefresh: refresh, onGoHome: vi.fn() } as const;
     const previousUsage = snapshot([log(1)]);

@@ -22,10 +22,13 @@ export function CommandPalette({
   blocked,
   os,
   onExecute,
+  compact = false,
 }: {
   commands: Command[];
   blocked: boolean;
   os?: string;
+  /** A small top-bar trigger: icon and shortcut only, the name stays for screen readers. */
+  compact?: boolean;
   onExecute: (intent: CommandIntent) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -118,10 +121,13 @@ export function CommandPalette({
         aria-keyshortcuts="Meta+K Control+K"
         disabled={blocked}
         onClick={() => changeOpen(true)}
-        className={cn(typeClass("caption"), "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-muted-foreground transition-colors hover:bg-hover hover:text-foreground disabled:opacity-50")}
+        title={compact ? `快捷命令（${shortcut}）` : undefined}
+        className={cn(typeClass("caption"), compact
+          ? "flex h-8 items-center gap-1.5 rounded-lg px-2 text-muted-foreground transition-colors hover:bg-hover hover:text-foreground disabled:opacity-50"
+          : "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-muted-foreground transition-colors hover:bg-hover hover:text-foreground disabled:opacity-50")}
       >
         <CommandIcon size={14} aria-hidden="true" />
-        快捷命令
+        <span className={compact ? "sr-only" : undefined}>快捷命令</span>
         <kbd aria-hidden="true" className="ml-auto rounded border border-border px-1.5 py-0.5 font-sans text-[11px] leading-none">{shortcut}</kbd>
       </button>
       {open && !blocked && (

@@ -131,6 +131,7 @@ export interface RemoteSkillsCatalog {
 }
 export type McpInput = Pick<McpServer, "id" | "name" | "type" | "command" | "args" | "env" | "cwd" | "url" | "headers">;
 export interface View {
+  claudeLaunch?: "checking" | "loaded" | "unknown" | "failed";
   screen: string;
   agent?: Agent;
   line?: string;
@@ -225,6 +226,8 @@ export interface UsageSnapshot {
   logs: UsageLogRow[];
 }
 export interface CatalogModel {
+  min_cli_version?: string;
+  min_runtime_version?: string;
   desktop_id?: string;
   id: string;
   display_name?: string;
@@ -247,6 +250,7 @@ export interface ClaudeSlots {
 }
 export interface CatalogSnapshot {
   gui_model_pending?: boolean;
+  gui_model_issue?: string;
   gui_model_synced?: boolean;
   enabled: boolean;
   source?: string;
@@ -294,6 +298,8 @@ export interface DesktopState {
     guiExternal?: boolean;
     cliVersion?: string;
     guiVersion?: string;
+    runtimeVersion?: string;
+    runtimeAt?: string;
     latestCli?: string;
     latestGui?: string;
     guiAvailable: boolean;
@@ -334,8 +340,9 @@ export function desktopWalletIdentity(state?: DesktopState): string {
   ]);
 }
 export const desktopState = () => invoke<DesktopState>("desktop_state");
-export const desktopAction = (action: Action, agent?: Agent, confirm = false) =>
-  invoke<DesktopState>("desktop_action", { action, agent, confirm });
+export type UpdateMode = "cli" | "gui" | "guide-cli" | "guide-gui";
+export const desktopAction = (action: Action, agent?: Agent, confirm = false, mode?: UpdateMode | "runtime") =>
+  invoke<DesktopState>("desktop_action", { action, agent, confirm, ...(mode ? { mode } : {}) });
 export const onDesktopState = (callback: (state: DesktopState) => void) =>
   listen<DesktopState>("desktop_progress", ({ payload }) => callback(payload));
 export interface AppUpdate {

@@ -260,14 +260,28 @@ edit_codex() {
           root = 0
           if (depth || quote != "" || statement !~ /\][ \t]*$/) bad = 1
           if (skip) {
-            if (block_provider || statement !~ /^[ \t]*\[[ \t]*(model_providers|"model_providers"|\047model_providers\047)[ \t]*\.[ \t]*(jieshangai|"jieshangai"|\047jieshangai\047)[ \t]*\][ \t]*$/) bad = 1
-            block_provider = 1
+            is_provider = statement ~ /^[ \t]*\[[ \t]*(model_providers|"model_providers"|\047model_providers\047)[ \t]*\.[ \t]*(jieshangai|"jieshangai"|\047jieshangai\047)[ \t]*\][ \t]*$/
+            if (!block_provider) {
+              if (!is_provider) bad = 1
+              block_provider = 1
+            } else {
+              # Codex can insert user tables before the trailing end marker.
+              if (is_provider || !relay_env || !relay_wire) bad = 1
+              preserve_tail = 1
+            }
           }
         } else if (statement !~ /^[ \t]*$/ && ((skip && !block_provider) || statement !~ /=[ \t]*[^ \t]/)) {
           bad = 1
         }
       }
-      if (skip) next
+      if (skip && !preserve_tail) {
+        if (top && block_provider) {
+          if (relay_env && relay_wire && statement ~ /^[ \t]*$/) { lines[NR] = $0; crs[NR] = eol }
+          if (statement ~ /^[ \t]*env_key[ \t]*=[ \t]*"JIESHANGAI_CODEX_KEY"[ \t]*$/) relay_env = 1
+          if (statement ~ /^[ \t]*wire_api[ \t]*=[ \t]*"responses"[ \t]*$/) relay_wire = 1
+        }
+        next
+      }
       lines[NR] = $0
       crs[NR] = eol
       if (!top || !root || !match(raw,/^[ \t]*([A-Za-z_]+|"[A-Za-z_]+"|\047[A-Za-z_]+\047)[ \t]*=[ \t]*/)) next

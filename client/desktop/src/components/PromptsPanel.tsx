@@ -10,6 +10,13 @@ import type { Agent, Prompt, PromptArgs } from "@/lib/desktop";
 import { Elevated } from "@/lib/elevated";
 import { fontWeights } from "@/lib/font-weight";
 import { PROMPT_TEMPLATES } from "@/lib/prompt-templates";
+
+// Everyday writing first; the developer templates follow.
+const EVERYDAY = ["直白中文高效沟通", "学术论文润色", "数据分析洞察", "技术文档撰写"];
+const ORDERED_TEMPLATES = [
+  ...EVERYDAY.flatMap((name) => PROMPT_TEMPLATES.filter((template) => template.name === name)),
+  ...PROMPT_TEMPLATES.filter((template) => !EVERYDAY.includes(template.name)),
+];
 import {
   PROMPT_MAX_BYTES, PROMPT_MAX_NAME_LENGTH, diffPromptLines, exportPromptLibrary,
   measurePrompt, parsePromptLibrary, validatePromptName, type PromptDiffLine, type PromptImportEntry,
@@ -264,9 +271,13 @@ export function PromptsPanel({
 
   return (
     <section aria-label="提示词" className="flex flex-col gap-4">
-      <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
-        启用后会写入 {target}；你原来手写的内容会先自动备份，不会丢。同一时间只启用一条。
-      </p>
+      <div className={cn(typeClass("caption"), "m-0 text-muted-foreground")} title={`写入 ${target}`}>
+        给 {agent === "claude" ? "Claude" : "Codex"} 设置常用的回答规则，新对话生效，每次只能启用一条。原来手写的规则会先自动备份。
+        <details className="ml-1 inline-block align-top">
+          <summary className="cursor-pointer text-muted-foreground hover:text-foreground">保存在哪里？</summary>
+          <code className="mt-1 block break-all">{target}</code>
+        </details>
+      </div>
 
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="primary" leadingIcon={Plus} disabled={locked || editing !== null} onClick={() => begin()}>
@@ -472,7 +483,7 @@ export function PromptsPanel({
             提示词模板
           </h2>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
-            {PROMPT_TEMPLATES.map((template) => (
+            {ORDERED_TEMPLATES.map((template) => (
               <button key={template.name} type="button" disabled={locked} onClick={() => begin(template)}
                 className="flex flex-col items-start gap-1 rounded-lg border border-border bg-surface-1 px-3 py-2.5 text-left transition-colors hover:border-foreground/40 hover:bg-hover focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50">
                 <Badge variant="solid" color="gray" size="compact">{template.category}</Badge>

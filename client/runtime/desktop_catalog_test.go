@@ -843,6 +843,12 @@ func TestDesktopTierDefaultsSurviveRestartAndWithdrawal(t *testing.T) {
 	check(sonnet, false)
 	action(DesktopRequest{Action: "select-model", Mode: "desktop", Tier: tier, Model: opus})
 	check(opus, true)
+	// Choosing Opus is not approving its price: the first launch still asks.
+	action(DesktopRequest{Action: "launch-gui"})
+	if launched || app.getView().Screen != "confirm" {
+		t.Fatal("an Opus selection skipped the price confirmation")
+	}
+	action(DesktopRequest{Action: "home"})
 	for _, next := range []string{"economy", "stable", "balanced"} {
 		action(DesktopRequest{Action: "switch-tier", Tier: next})
 		want := sonnet

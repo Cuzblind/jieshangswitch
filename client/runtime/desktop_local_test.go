@@ -314,6 +314,42 @@ func TestUserLaunchRejectsExternallyChangedProvider(t *testing.T) {
 	}
 }
 
+func TestCodexNativeProjectEditKeepsBothLaunchesLocal(t *testing.T) {
+	var calls atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "offline", 503)
+	}))
+	defer gw.Close()
+	a, _ := testDesktopApp(t, gw)
+	a.env.codexLaunchModel = paths().CodexLaunchModel
+	if err := a.env.Write("codex", gw.URL, fakeKey); err != nil {
+		t.Fatal(err)
+	}
+	path := paths().CodexConfig()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const end = "# jieshangai-provider-end"
+	edited := strings.Replace(string(raw), end, "[projects.'C:\\Work']\ntrust_level = \"trusted\"\n"+end, 1)
+	if edited == string(raw) || os.WriteFile(path, []byte(edited), 0600) != nil {
+		t.Fatal("could not simulate the native project edit")
+	}
+	var cli, gui int
+	a.env.FindCLI = func(string) bool { return true }
+	a.env.Launch = func(string, string) error { cli++; return nil }
+	a.env.LaunchGUI = func(string, string, string) error { gui++; return nil }
+	for _, action := range []string{"launch", "launch-gui"} {
+		if err := a.DesktopAction(DesktopRequest{Agent: "codex", Action: action}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != edited || cli != 1 || gui != 1 || calls.Load() != 0 {
+		t.Fatal("launch changed the project, contacted the gateway or did not open both components")
+	}
+}
+
 func TestScopedRestoreRollsBackOnPreferenceFailure(t *testing.T) {
 	gw := httptest.NewServer(http.NotFoundHandler())
 	defer gw.Close()

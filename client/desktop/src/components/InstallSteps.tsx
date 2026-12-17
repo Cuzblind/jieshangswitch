@@ -62,7 +62,7 @@ export function InstallSteps({
                 )}
               >
                 {done ? (
-                  <CheckCircle2 size={13} className="text-success shrink-0" aria-hidden="true" />
+                  <CheckCircle2 size={13} className="text-success-ink shrink-0" aria-hidden="true" />
                 ) : running ? (
                   <Loader2 size={13} className="animate-spin text-fluid-accent shrink-0" aria-hidden="true" />
                 ) : (

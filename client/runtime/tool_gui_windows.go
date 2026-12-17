@@ -223,6 +223,8 @@ func inspectGUI(ctx context.Context, agent string) (guiInfo, error) {
 		for _, p := range []string{filepath.Join(os.Getenv("LOCALAPPDATA"), "AnthropicClaude", "claude.exe"), filepath.Join(os.Getenv("LOCALAPPDATA"), "Claude", "claude.exe")} {
 			if st, e := os.Stat(p); e == nil && !st.IsDir() {
 				info.Path = p
+				info.External = true
+				info.Version = windowsExecutableVersion(p)
 				break
 			}
 		}
@@ -253,6 +255,8 @@ func (m *toolManager) latestGUI(ctx context.Context, agent string) (guiRelease, 
 // nor the vendor URLs carry one, and an empty result silently disabled updates.
 func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (string, error) {
 	var failures []error
+	current := m.state(agent).GUIVersion
+	var mirror string
 	overrideDL := m.overrideDownloader()
 	for _, fn := range []func(context.Context, string) (guiRelease, bool){
 		m.overrideGUIRelease,
@@ -260,7 +264,12 @@ func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (strin
 	} {
 		if r, ok := fn(ctx, agent); ok {
 			if version, err := overrideDL.remoteMSIXVersion(ctx, r.URL, agent, m.arch); err == nil {
-				return version, nil
+				// A valid but stale mirror is not proof that the app is current.
+				if newerVersion(version, current) {
+					return version, nil
+				}
+				mirror = version
+				break
 			} else {
 				failures = append(failures, err)
 			}
@@ -277,6 +286,9 @@ func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (strin
 		}
 	} else {
 		failures = append(failures, err)
+	}
+	if mirror != "" {
+		return mirror, nil
 	}
 	return "", errors.Join(failures...)
 }
@@ -433,8 +445,12 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 			return nil
 		}
 	}
-	if update && desktopGUIRunning(agent) {
-		return errors.New("桌面版正在运行，请保存任务并关闭后重试更新")
+	if update {
+		if running, lookupErr := inspectGUIProcess(m.goos, agent); lookupErr != nil {
+			return lookupErr
+		} else if running {
+			return errors.New("桌面版正在运行，请保存任务并关闭后重试更新")
+		}
 	}
 	progress("正在为当前用户安装桌面版……")
 	out, e := m.installAppxCurrentUser(ctx, p)

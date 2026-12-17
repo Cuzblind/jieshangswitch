@@ -16,6 +16,7 @@ type InstallTask struct {
 	Cancelled bool   `json:"cancelled,omitempty"`
 }
 type desktopInstallation struct {
+	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
 	state  InstallTask
@@ -98,7 +99,7 @@ func (a *App) beginInstall(agent string) (context.Context, *desktopInstallation,
 	// A large active transfer can take more than a few minutes. Network stalls
 	// are bounded separately by the downloader; the user can cancel at any time.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
-	op := &desktopInstallation{cancel: cancel, done: make(chan struct{}), state: InstallTask{Agent: agent, Line: "正在准备安装……", Busy: true}}
+	op := &desktopInstallation{ctx: ctx, cancel: cancel, done: make(chan struct{}), state: InstallTask{Agent: agent, Line: "正在准备安装……", Busy: true}}
 	a.installations[agent] = op
 	return ctx, op, nil
 }
@@ -107,11 +108,14 @@ func (a *App) taskProgress(op *desktopInstallation, line string) {
 	op.state.Line = line
 	a.installMu.Unlock()
 }
-func (a *App) finishInstall(op *desktopInstallation, component string, err error) {
-	op.cancel()
+func (a *App) finishInstall(op *desktopInstallation, component string, err error) error {
 	_, configured := a.env.Configured(op.state.Agent, a.origin)
 	a.installMu.Lock()
 	defer a.installMu.Unlock()
+	if op.ctx.Err() != nil {
+		err = op.ctx.Err()
+	}
+	op.cancel()
 	op.state.Component = component
 	op.state.Busy = false
 	switch {
@@ -121,20 +125,25 @@ func (a *App) finishInstall(op *desktopInstallation, component string, err error
 	case err != nil:
 		op.state.Error = installErrorMessage(err)
 		op.state.Line = "部分组件未完成，已经装好的组件会保留。"
+	case component == "connection-changed":
+		op.state.Line = "应用已安装。连接已变更，请确认当前账户和模型。"
 	case component == "sync-pending":
-		op.state.Line = "应用已安装，模型清单尚未同步。请联网后在可用模型中确认。"
-	case component == "update":
+		op.state.Line = "应用已安装，模型清单尚未同步。请联网后在「模型与价格」中确认。"
+	case component == "update-gui" || component == "update":
+		op.state.Line = "更新完成，配置已保留。请重新打开桌面版并新建会话，旧会话可能仍使用旧版本。"
+	case component == "update-cli":
 		op.state.Line = "更新完成，原来的接入配置已保留。"
 	case component == "cli":
 		op.state.Line = "命令行已安装。"
 	case !configured:
-		op.state.Line = "命令行与桌面版已安装完成，点「接上助手」即可开始使用。"
+		op.state.Line = "命令行与桌面版已安装完成，点「接上」即可开始使用。"
 	case component == "gui":
-		op.state.Line = "官方桌面版已安装并接好，点「打开桌面版」即可直接使用。"
+		op.state.Line = "官方桌面版已安装并接好，点「打开 " + displayAgentName(op.state.Agent) + "」即可直接使用。"
 	default:
-		op.state.Line = "官方桌面版与命令行均已安装；点「打开桌面版」即可直接使用。"
+		op.state.Line = "官方桌面版与命令行均已安装；点「打开 " + displayAgentName(op.state.Agent) + "」即可直接使用。"
 	}
 	close(op.done)
+	return err
 }
 func (a *App) shouldAutoInstallGUI(agent string) bool {
 	if a.env.InstallDesktop == nil || a.env.ToolSnapshot == nil {
@@ -168,24 +177,50 @@ func (a *App) shouldAutoInstallGUI(agent string) bool {
 	return st.GUIAvailable && st.GUIInspected && !st.GUIInstalled
 }
 func (a *App) startDesktopInstall(agent, component string) error {
+	return a.startDesktopInstallForConnection(agent, component, nil)
+}
+
+func (a *App) startDesktopInstallForConnection(agent, component string, synced *claudeImport) error {
 	ctx, op, err := a.beginInstall(agent)
 	if err != nil {
 		return err
 	}
+	// Capture the original connection before dispatch. An installer can outlive
+	// a logout, a reconnect with the same key, or a new account's first import.
+	syncMenu := !isToolUpdate(component) && component != "cli"
+	var epoch uint64
+	var secret string
+	if syncMenu {
+		a.mu.Lock()
+		epoch = a.catalogEpoch[agent]
+		a.mu.Unlock()
+		secret = a.configuredDesktopSecret(agent)
+	}
 	go func() {
 		err := a.callDesktopInstaller(ctx, agent, component, func(s string) { a.taskProgress(op, s) })
 		a.desktopLocalRefresh()
-		// Updating binaries never changes the active model or account.
-		if err == nil && component != "update" && component != "cli" {
-			if secret, ok := a.env.Configured(agent, a.origin); ok {
-				_, syncErr := a.loadReservedDesktopCatalogWithNotice(a.reserveDesktopRead(agent, false), secret, true)
+		if err == nil && ctx.Err() == nil && syncMenu {
+			current := a.configuredDesktopSecret(agent)
+			a.mu.Lock()
+			changed := epoch != a.catalogEpoch[agent] || current != secret
+			var read desktopRead
+			// An explicit import has already written this menu. Its normal
+			// launch path revalidates it, including any changes during install.
+			needsRead := !changed && secret != "" && synced == nil
+			if needsRead {
+				read = a.reserveDesktopReadLocked(agent, false)
+			}
+			a.mu.Unlock()
+			if changed {
+				component = "connection-changed"
+			} else if needsRead {
+				_, syncErr := a.loadDesktopCatalogContext(ctx, read, secret, true, gatewayReadAttempts)
 				a.mu.Lock()
 				cat := a.publishedCatalogLocked(agent)
 				complete := cat != nil && cat.Enabled && len(cat.Models) > 0 && !cat.NeedsReplacement && (agent != "claude" || cat.GUIModelSynced)
 				a.mu.Unlock()
 				if syncErr != nil || !complete {
-					a.finishInstall(op, "sync-pending", nil)
-					return
+					component = "sync-pending"
 				}
 			}
 		}
@@ -215,8 +250,7 @@ func (a *App) installDesktopComponent(agent, component string) error {
 	} else if component == "cli" && err == nil && !a.env.FindCLI(agent) {
 		err = errors.New("命令行安装后仍无法启动")
 	}
-	a.finishInstall(op, component, err)
-	return err
+	return a.finishInstall(op, component, err)
 }
 func (a *App) waitForCLIInstall(agent string) error {
 	a.installMu.Lock()
@@ -306,4 +340,12 @@ func (a *App) desktopLocalRefresh() {
 			}
 		}
 	}
+}
+
+// displayAgentName is the short product name shown on the desktop launch button.
+func displayAgentName(agent string) string {
+	if agent == "codex" {
+		return "Codex"
+	}
+	return "Claude"
 }

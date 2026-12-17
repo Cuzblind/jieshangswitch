@@ -1,6 +1,12 @@
 {
   "identifier": "main-desktop",
-  "description": "Only local desktop state events; no shell, filesystem, HTTP, updater or provider permissions.",
+  "description": "Local events and main window restoration after a tray launch. The notification plugin checks permission on page load. Only Rust sends notifications.",
   "windows": ["main"],
-  "permissions": ["core:event:default"]
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-show",
+    "core:window:allow-unminimize",
+    "core:window:allow-set-focus",
+    "notification:allow-is-permission-granted"
+  ]
 }

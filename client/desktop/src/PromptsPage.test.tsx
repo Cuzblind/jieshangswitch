@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { goTo } from "./test-ui";
 import type { DesktopState } from "./lib/desktop";
 
 const api = vi.hoisted(() => ({
@@ -53,7 +54,7 @@ beforeEach(() => {
 describe("prompts page", () => {
   it("loads the list when opened and sends the selected assistant with each action", async () => {
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "提示词" }));
+    await goTo("提示词");
     expect(api.prompt).toHaveBeenCalledWith("prompts-list", "claude");
     const page = await screen.findByRole("region", { name: "提示词" });
     expect(await within(page).findByText("论文写作")).toBeInTheDocument();
@@ -68,7 +69,7 @@ describe("prompts page", () => {
   it("shows an engine error when the list cannot load", async () => {
     api.prompt.mockRejectedValue("没能写入助手的提示词文件");
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "提示词" }));
+    await goTo("提示词");
     expect(await screen.findByRole("alert")).toHaveTextContent("没能写入助手的提示词文件");
   });
 
@@ -76,15 +77,16 @@ describe("prompts page", () => {
     let reject!: (reason: string) => void;
     api.prompt.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "提示词" }));
-    await userEvent.click(screen.getByRole("button", { name: change === "page" ? "设置" : "Codex" }));
+    await goTo("提示词");
+    if (change === "page") await goTo("设置");
+    else await userEvent.click(screen.getByRole("button", { name: "Codex" }));
     await act(async () => { reject("旧助手读取失败"); });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("keeps a failed prompt draft for retry and closes it only after a successful save", async () => {
     render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "提示词" }));
+    await goTo("提示词");
     await screen.findByText("论文写作");
     await userEvent.click(screen.getByRole("button", { name: "新建提示词" }));
     expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();

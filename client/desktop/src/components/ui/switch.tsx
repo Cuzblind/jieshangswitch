@@ -37,6 +37,8 @@ interface SwitchProps extends HTMLAttributes<HTMLDivElement> {
   /** Pins the switch to one step of the size ladder.
    *  Omitted, it follows the surrounding SizeProvider. */
   size?: SizeVariant;
+  /** Keep the label for screen readers only, e.g. when a row title already says it. */
+  hideLabel?: boolean;
 }
 
 // Track/thumb geometry per ladder step. The hover pill-extend is the same 2px
@@ -69,7 +71,7 @@ const THUMB_OFFSET = 2;
 const DRAG_DEAD_ZONE = 2;
 
 const Switch = forwardRef<HTMLDivElement, SwitchProps>(
-  ({ label, checked, onToggle, disabled = false, thumbTransition, size, className, ...props }, ref) => {
+  ({ label, checked, onToggle, disabled = false, thumbTransition, size, className, hideLabel = false, ...props }, ref) => {
     const labelId = useId();
     const hasMounted = useRef(false);
     const [hovered, setHovered] = useState(false);
@@ -343,7 +345,8 @@ const Switch = forwardRef<HTMLDivElement, SwitchProps>(
             sizeClasses.text,
             // Brightens when on (muted → foreground over 80ms), so
             // on/off reads in the label as well as the track color.
-            checked ? "text-foreground" : "text-muted-foreground"
+            checked ? "text-foreground" : "text-muted-foreground",
+            hideLabel && "sr-only"
           )}
         >
           {label}

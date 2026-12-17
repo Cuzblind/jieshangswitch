@@ -228,9 +228,8 @@ describe("McpPanel", () => {
     const run = vi.fn().mockResolvedValue(true);
     render(<McpPanel agent="codex" servers={[]} busy={false} run={run} />);
 
+    // With no servers yet, the templates start open.
     const presets = screen.getByRole("button", { name: "精选模板" });
-    expect(presets).toHaveAttribute("aria-expanded", "false");
-    await user.click(presets);
     expect(presets).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("模板使用受限模式。请使用仅能读取所需表的数据库账号。")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /^PostgreSQL/ }));

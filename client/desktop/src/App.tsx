@@ -1,6 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import firstPrompt from "@/first-prompt.txt?raw";
-import { formatCompactTokens } from "@/lib/format-tokens";
 import { TestMessageDialog, testMessageIdentity } from "@/components/TestMessageDialog";
 import "@/i18n";
 import {
@@ -9,19 +8,21 @@ import {
   BarChart3,
   BookOpen,
   Building2,
+  CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   ChevronsUpDown,
   Copy,
   Cpu,
   ExternalLink,
   FileText,
-  FolderOpen,
   House,
+  Info,
   LifeBuoy,
   Loader2,
+  LogOut,
   Plug,
   RefreshCw,
-  RotateCcw,
   Settings,
   User,
   Wallet,
@@ -42,11 +43,14 @@ import { MenuItem } from "@/components/ui/menu-item";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { FluidHoverHighlight } from "@/components/fluid-hover-highlight";
-import { AssistantCard } from "@/components/AssistantCard";
+import { AssistantCard, AssistantDetail, PayerPill, TierSelector, deriveAssistant, shortName, tierHint, tierLabel, type DetailTab, type StatusKind } from "@/components/AssistantCard";
+import { SetupWizard } from "@/components/SetupWizard";
+import { versionWarnings } from "@/lib/tool-versions";
+import { defaultTrayPrefs, focusMainWindow, getTrayPrefs, onTrayLaunch, setTrayPrefs, systemNotify, type TrayPrefs } from "@/lib/tray";
 import { CommandPalette } from "@/components/CommandPalette";
 import { OperationDialog, ClientUpdateDialog } from "@/components/Dialogs";
 import { BrandIcon } from "@/components/BrandIcon";
-import { useAssistantSwitches } from "@/hooks/use-assistant-switches";
+import { switchPending, useAssistantSwitches } from "@/hooks/use-assistant-switches";
 import { useFluidHover } from "@/hooks/use-fluid-hover";
 import { Elevated } from "@/lib/elevated";
 import { FluidProvider } from "@/lib/fluid-provider";
@@ -56,8 +60,7 @@ import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
 import { buildCommands, type CommandIntent, type Page } from "@/lib/command-palette";
-import { buildDiagnosticJsonBundle, workDirKind } from "@/lib/diagnostics";
-import { useTranslation } from "react-i18next";
+import { buildDiagnosticJsonBundle } from "@/lib/diagnostics";
 import {
   desktopAction,
   hasLocalConnection,
@@ -77,6 +80,7 @@ import {
   cancelAppUpdate,
   onAppUpdateProgress,
   type Action,
+  type UpdateMode,
   type Agent,
   type DesktopState,
   type McpInput,
@@ -106,13 +110,13 @@ export const agents = [
 ];
 
 const pages: { page: Page; icon: typeof House; title: string; subtitle: string }[] = [
-  { page: "home", icon: House, title: "我的助手", subtitle: "本机配置会保留。更换线路会改变后续用量的价格。" },
-  { page: "usage", icon: BarChart3, title: "用量与日志", subtitle: "查看真实消费金额、Token 用量、年度活跃度与最近请求记录。" },
-  { page: "models", icon: Cpu, title: "可用模型", subtitle: "当前线路最新可用模型清单，支持一键设为默认或复制模型 ID。" },
+  { page: "home", icon: House, title: "首页", subtitle: "本机配置会保留。更换档位会改变之后的价格。" },
+  { page: "usage", icon: BarChart3, title: "用量与花费", subtitle: "查看真实花费金额、每次请求明细，需要时再看 Token 和分析。" },
+  { page: "models", icon: Cpu, title: "助手详情", subtitle: "模型与价格、版本与组件、连接与排障。" },
   { page: "skills", icon: BookOpen, title: "Skills", subtitle: "给助手装上专门的本领，比如写论文、做表格、查文献。" },
   { page: "mcp", icon: Plug, title: "MCP 服务", subtitle: "让助手连接文件、数据库、浏览器等外部工具。" },
   { page: "prompts", icon: FileText, title: "提示词", subtitle: "为助手准备常用的规则，启用后新开的会话会按它工作。" },
-  { page: "settings", icon: Settings, title: "设置", subtitle: "外观、更新和恢复。" },
+  { page: "settings", icon: Settings, title: "设置", subtitle: "外观、更新、通知、诊断和恢复。" },
 ];
 
 function AgentTabs({ value, busy, onChange }: { value: Agent; busy: boolean; onChange: (a: Agent) => void }) {
@@ -147,7 +151,7 @@ function AgentTabs({ value, busy, onChange }: { value: Agent; busy: boolean; onC
             style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
           >
             <BrandIcon agent={item.agent} size={14} />
-            {item.name}
+            {shortName(item.agent)}
           </button>
         );
       })}
@@ -159,10 +163,6 @@ const message = (err: unknown, fallback: string) => (typeof err === "string" ? e
 
 function DesktopShell() {
   const { mode, setMode } = useTheme();
-  const { t } = useTranslation();
-  const shape = useShape();
-  const navRef = useRef<HTMLElement>(null);
-  const navHover = useFluidHover(navRef, { axis: "y" });
   const lastFocusRefreshRef = useRef(0);
   const lastUsageWalletRef = useRef("");
   const lastCatalogKeyRef = useRef("");
@@ -176,6 +176,27 @@ function DesktopShell() {
   const stateRef = useRef(state);
   stateRef.current = state;
   const [page, setPage] = useState<Page>("home");
+  const [detailTab, setDetailTab] = useState<DetailTab>("models");
+  // A reminder the user picked from the folded list, and what was on top then.
+  // A more serious reminder arriving later takes the top again.
+  const [alertFocus, setAlertFocus] = useState<{ id: string; top: string }>({ id: "", top: "" });
+  const [scrollToModels, setScrollToModels] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [starterEligible, setStarterEligible] = useState(false);
+  // The first-run wizard's picks: the assistant being set up now, and the one to offer next.
+  const [setupFirst, setSetupFirst] = useState<Agent>();
+  const [setupNext, setSetupNext] = useState<Agent>();
+  const [awaitingLogin, setAwaitingLogin] = useState(false);
+  const [trayPrefs, setTrayPrefsState] = useState<TrayPrefs>(defaultTrayPrefs);
+  const [trayAvailable, setTrayAvailable] = useState(false);
+  const [lastAgent, setLastAgent] = useState<Agent | undefined>(() => {
+    try {
+      const saved = localStorage.getItem("jieshangai:last-agent");
+      return saved === "claude" || saved === "codex" ? saved : undefined;
+    } catch {
+      return undefined;
+    }
+  });
   const pageRef = useRef(page);
   pageRef.current = page;
   const balanceRequest = useRef(false);
@@ -216,7 +237,9 @@ function DesktopShell() {
   const [pending, setPending] = useState(false);
   const [launching, setLaunching] = useState<Partial<Record<Agent, boolean>>>({});
   const [switchOpen, setSwitchOpen] = useState(false);
-  const [switchBoth, setSwitchBoth] = useState(false);
+  // Switching both assistants' accounts: Claude first, then Codex. "before" is
+  // Claude's payer when it started, so the next step waits for a real change.
+  const [switchBoth, setSwitchBoth] = useState<{ before: string; confirmed: boolean }>();
   const [testTarget, setTestTarget] = useState<{ agent: Agent; identity: string }>();
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
@@ -242,7 +265,14 @@ function DesktopShell() {
   const [clientChecking, setClientChecking] = useState(false);
   const [clientUpdating, setClientUpdating] = useState(false);
   const [updateProgress, setUpdateProgress] = useState("");
-  const [dismissedLowBalance, setDismissedLowBalance] = useState(false);
+  // "稍后提醒" for the balance: per wallet and severity, for 24 hours.
+  const [balanceSnooze, setBalanceSnooze] = useState<{ key: string; until: number }>(() => {
+    try {
+      return JSON.parse(localStorage.getItem("jieshangai:balance-snooze") || "") as { key: string; until: number };
+    } catch {
+      return { key: "", until: 0 };
+    }
+  });
   const [dismissedStarterPrompt, setDismissedStarterPrompt] = useState(() => {
     try {
       return localStorage.getItem("jieshangai:dismiss-starter-prompt") === "1";
@@ -251,27 +281,46 @@ function DesktopShell() {
     }
   });
 
-  const applyState = (next: DesktopState) =>
+  // An empty reply (never expected from the engine) must not blank the window.
+  const applyState = (next: DesktopState | undefined) =>
     setState((previous) =>
-      !previous || (next.revision ?? 0) >= (previous.revision ?? 0) ? next : previous,
+      !next ? previous : !previous || (next.revision ?? 0) >= (previous.revision ?? 0) ? next : previous,
     );
 
   useEffect(() => {
     let active = true;
     let dispose: (() => void) | undefined;
-    const autoUpdate = window.setTimeout(() => {
+    const sixHours = 6 * 60 * 60 * 1000;
+    let autoUpdate: number;
+    const checkTools = () => {
+      if (!active) return;
       try {
         const last = Number(localStorage.getItem("jieshangai:tool-update-check") || 0);
-        if (Date.now() - last < 24 * 60 * 60 * 1000) return;
+        const elapsed = Date.now() - last;
+        if (last > 0 && elapsed >= 0 && elapsed < sixHours) {
+          autoUpdate = window.setTimeout(checkTools, sixHours - elapsed);
+          return;
+        }
       } catch {
         /* Storage can be disabled; the manual check still works. */
       }
+      autoUpdate = window.setTimeout(checkTools, sixHours);
       void desktopAction("check-updates")
         .then((next) => {
           if (active) applyState(next);
         })
         .catch(() => {});
-    }, 3000);
+    };
+    autoUpdate = window.setTimeout(checkTools, 3000);
+    let lastRuntimeCheck = 0;
+    const onReturn = () => {
+      if (Date.now() - lastRuntimeCheck < 5000 || !stateRef.current?.tools?.some(t => t.guiInstalled)) return;
+      lastRuntimeCheck = Date.now();
+      void desktopAction("check-updates", undefined, false, "runtime")
+        .then(next => { if (active) applyState(next); })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", onReturn);
     // Subscribe before reading the initial snapshot so cold-start events survive.
     void onDesktopState((next) => {
       if (active) applyState(next);
@@ -287,11 +336,12 @@ function DesktopShell() {
         });
       })
       .catch(() => {
-        if (active) setError("没能连接客户端服务，请关闭接上AI后重新打开。");
+        if (active) setError("没能连接客户端服务。请在菜单栏（Windows 在右下角托盘）选择「完全退出接上AI」，再重新打开。");
       });
     return () => {
       active = false;
       window.clearTimeout(autoUpdate);
+      window.removeEventListener("focus", onReturn);
       dispose?.();
     };
   }, []);
@@ -347,6 +397,52 @@ function DesktopShell() {
   const switching = switches.switching;
   const installing = !!state?.installTasks?.some((task) => task.busy);
 
+  // Tray: read preferences once, and let the tray menu open an assistant.
+  const trayLaunchRef = useRef<(agent: Agent) => void>(() => {});
+  useEffect(() => {
+    let live = true;
+    let dispose: (() => void) | undefined;
+    void getTrayPrefs().then(({ available, ...prefs }) => {
+      if (!live) return;
+      setTrayPrefsState(prefs);
+      setTrayAvailable(available);
+    });
+    void onTrayLaunch((agent) => trayLaunchRef.current(agent))
+      .then((fn) => {
+        if (live) dispose = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      dispose?.();
+    };
+  }, []);
+  async function updateTrayPrefs(next: TrayPrefs) {
+    const previous = trayPrefs;
+    setTrayPrefsState(next);
+    try {
+      const { available, ...saved } = await setTrayPrefs(next);
+      setTrayPrefsState(saved);
+      setTrayAvailable(available);
+    } catch (err) {
+      setTrayPrefsState(previous);
+      setError(message(err, "没能保存后台运行设置，请再试一次。"));
+    }
+  }
+  // While the window is hidden in the tray, keep the wallet fresh so a low
+  // balance can still be reported. Twice an hour is enough.
+  useEffect(() => {
+    if (!trayPrefs.closeToTray || !trayPrefs.notify) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden && stateRef.current?.authorized) void refreshBalance(false);
+    }, 30 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [trayPrefs.closeToTray, trayPrefs.notify]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (state?.authorized || state?.view.screen === "connecting" || installing) setAwaitingLogin(false);
+  }, [state?.authorized, state?.view.screen, installing]);
+
   // Refresh just the selected wallet when returning from the browser (e.g. after recharge).
   useEffect(() => {
     let active = true;
@@ -398,7 +494,7 @@ function DesktopShell() {
     setClientUpdating(false);
   }
 
-  // The daily check counts only once it finished cleanly; a failed one retries next launch.
+  // The six-hour check counts only once it finished cleanly; a failed one retries next launch.
   const updates = state?.toolUpdates;
   const checkedClean = updates && !updates.checking && !updates.error ? (updates.checkedAt ?? "") : "";
   useEffect(() => {
@@ -476,6 +572,7 @@ function DesktopShell() {
     }
   }
   function go(next: Page) {
+    if (next !== "settings") setDiagnosticsOpen(false);
     setLaunchFeedback(undefined);
     ++panelRequestRef.current;
     if (next === "usage") lastUsageWalletRef.current = "";
@@ -557,30 +654,65 @@ function DesktopShell() {
       setPending(false);
     }
   }
-  async function act(action: Action, agent?: Agent, confirm = false) {
+  // A tray launch runs only when the home page would allow it. Otherwise, or
+  // when the engine needs a confirmation or reports an error, the window comes
+  // back so the user can see why.
+  trayLaunchRef.current = (agent) => {
+    const s = stateRef.current?.statuses?.find(x => x.agent === agent);
+    const tool = stateRef.current?.tools?.find(t => t.agent === agent);
+    const catalog = stateRef.current?.catalogs?.[agent];
+    const feedback = switches.forAgent(agent);
+    const launchable = !busy && !unavailable && !launching[agent] && !!s && (s.state === "ok" || hasLocalConnection(s)) &&
+      !!tool?.guiInstalled && tool.guiInstall?.status !== "running" && !switchPending(feedback) &&
+      !(feedback && feedback.phase !== "done" && (feedback.operation === "check-tier" || feedback.operation === "sync-catalog")) &&
+      !(agent === "claude" && catalog && !catalog.desktop_model) && !catalog?.needs_replacement;
+    if (!launchable) {
+      void focusMainWindow();
+      go("home");
+      return;
+    }
+    void runAction("launch-gui", agent).then((next) => {
+      if (!next || !["home", "working", "connecting"].includes(next.view.screen)) void focusMainWindow();
+    });
+  };
+  async function act(action: Action, agent?: Agent, confirm = false, mode?: UpdateMode) {
+    // Signing out or restoring both assistants ends any half-finished first run.
+    if (action === "sign-out" || (action === "restore" && !agent)) {
+      setSetupFirst(undefined);
+      setSetupNext(undefined);
+    }
     if (busy || unavailable) return;
     if (agent && launching[agent]) return;
     if (action === "test-chat") {
       if (agent) setTestTarget({ agent, identity: testMessageIdentity(stateRef.current, agent) });
       return;
     }
-    return runAction(action, agent, confirm);
+    return runAction(action, agent, confirm, mode);
   }
-  async function runAction(action: Action, agent?: Agent, confirm = false) {
+  async function runAction(action: Action, agent?: Agent, confirm = false, mode?: UpdateMode): Promise<DesktopState | undefined> {
     const launch = agent && (action === "launch" || action === "launch-gui")
       ? { action, agent } as const : undefined;
     setLaunchFeedback(launch);
     const background = ["refresh", "install-suite", "update-tool", "check-updates"].includes(action);
-    if (launch) setLaunching(prev => ({ ...prev, [launch.agent]: true }));
+    if (launch) {
+      setLaunching(prev => ({ ...prev, [launch.agent]: true }));
+      setLastAgent(launch.agent);
+      try {
+        localStorage.setItem("jieshangai:last-agent", launch.agent);
+      } catch {
+        /* ignore storage failures */
+      }
+    }
     else if (!background) setPending(true);
     setDismissedView(action === "refresh" ? viewKey : "");
     setError("");
     try {
-      const next = await desktopAction(action, agent, confirm);
+      const next = mode ? await desktopAction(action, agent, confirm, mode) : await desktopAction(action, agent, confirm);
       applyState(next);
       if (action === "launch-gui" && agent === "claude") switches.finishDesktopSync(next);
       setLaunchFeedback(prev => prev === launch ? undefined : prev);
       setNoticeSeq((n) => n + 1);
+      return next;
     } catch (err) {
       const detail = message(err, "操作没能完成，请再试一次。");
       if (launch) {
@@ -671,7 +803,7 @@ function DesktopShell() {
 
   function executeCommand(intent: CommandIntent) {
     switch (intent.kind) {
-      case "page": return go(intent.page);
+      case "page": return intent.page === "models" ? openDetail(panelAgent, "models") : go(intent.page);
       case "action": return void act(intent.action, intent.agent);
       case "tier": {
         if (page !== "home") go("home");
@@ -702,9 +834,15 @@ function DesktopShell() {
   };
   // Claude can be in front when it reports a failed model load.
   const noticeKey = `${viewKey}#${noticeSeq}`;
-  const notice = !view?.switchStatus && view?.notice && goneNotice !== noticeKey ? view.notice : "";
-  const diagnosticCopied = copied === "脱敏诊断信息";
-  const toastMessage = launchFeedback?.error || (launchFeedback && "正在打开助手…") || (diagnosticCopied ? "已复制脱敏诊断信息" : notice);
+  // A switch notice is hidden only while a component shows it as switch feedback;
+  // a direct sync retry has no such component, so its result stays visible.
+  const switchShown = !!view?.switchStatus && (view.agent === "claude" || view.agent === "codex"
+    ? !!switches.forAgent(view.agent)
+    : !!(switches.forAgent("claude") || switches.forAgent("codex")));
+  const notice = !switchShown && view?.notice && goneNotice !== noticeKey ? view.notice : "";
+  const copiedToast = copied === "脱敏诊断信息" ? "已复制脱敏诊断信息" : copied === "诊断信息" ? "已复制问题报告，可以发给客服" : "";
+  const diagnosticCopied = !!copiedToast;
+  const toastMessage = launchFeedback?.error || (launchFeedback && "正在打开助手…") || copiedToast || notice;
   useEffect(() => {
     if (!view?.notice || view.noticeTone === "warning" || view.noticeTone === "error") return;
     const key = noticeKey;
@@ -719,24 +857,23 @@ function DesktopShell() {
   const configured = state?.statuses?.filter(s => s.configured) ?? [];
   const localAvailable = !!state?.statuses?.some(hasLocalConnection);
   const firstSetup = page === "home" && !!state && !anyConnected && !configured.length && !unavailable && !state.statuses?.some(s => s.state === "checking");
-  const repairNeeded = state?.statuses?.some((s) => ["broken", "offline", "expired", "conflict"].includes(s.state));
-  const [setupTitle, setupHelp] = installing
-    ? ["正在安装助手", "请保持接上AI 打开。如果系统询问安装权限，请先核对应用名称。"]
-    : repairNeeded
-      ? ["恢复助手连接", "在要使用的助手下点「一键修复」，按提示重新连接。"]
-      : state?.authorized
-        ? ["选择要接上的助手", "接上后会自动配置推荐模型。原来的设置会备份，随时可以恢复。"]
-        : ["先选一个助手", "将打开浏览器登录，授权后回到这里。已有应用会保留，只安装需要的组件。"];
+  const wizard = firstSetup && !state?.installTasks?.length && state?.view.screen !== "connecting";
   const claudeConnected = !!state?.statuses?.some((s) => s.agent === "claude" && s.state === "ok");
   const codexConnected = !!state?.statuses?.some((s) => s.agent === "codex" && s.state === "ok");
   const preferredSwitchAgent: Agent | undefined = codexConnected && !claudeConnected ? "codex" : undefined;
   const panelAgentConnected = !!state?.statuses?.some((s) => s.agent === panelAgent && s.state === "ok");
-  const workspaceLabel = state?.workspace?.label || (state?.authorized || configured.length ? "工作区待确认" : "未登录");
+  const workspaceLabel = state?.workspace?.label || (state?.authorized || configured.length ? "账户待确认" : "未登录");
   const separateAccounts = configured.length > 1 && configured.some(s =>
     (!!s.workspaceLabel && s.workspaceLabel !== state?.workspace?.label) ||
     (!!s.accountLabel && s.accountLabel !== state?.accountLabel));
   const walletIdentity = desktopWalletIdentity(state);
   useEffect(() => setBalanceError(""), [walletIdentity]);
+  // The first-run picks end only when the user ends them (back, install only,
+  // "以后再说", sign out, restore): a slow browser login passes through states
+  // with no authorization yet, which must not look like a sign-out.
+  // Two payers with the same workspace name are told apart by the account.
+  const payerNames = configured.map(s => s.workspaceLabel || s.accountLabel || "");
+  const payerDetail = separateAccounts && new Set(payerNames).size < payerNames.length;
   const isTeamWorkspace = state?.workspace?.kind === "team";
   const WorkspaceIcon = isTeamWorkspace ? Building2 : User;
 
@@ -748,12 +885,13 @@ function DesktopShell() {
     void loadUsage(usageRange);
   }, [page, anyConnected, walletIdentity, usageRange, busy, unavailable]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // The model list loads only on the 模型与价格 tab, not for versions or connection.
   useEffect(() => {
-    if (page !== "models" || !panelAgentConnected || busy || unavailable) return;
+    if (page !== "models" || detailTab !== "models" || !panelAgentConnected || busy || unavailable) return;
     const key = `${walletIdentity}|${panelAgent}`;
     if (lastCatalogKeyRef.current === key) return;
     void loadPanel("models", panelAgent);
-  }, [page, panelAgent, panelAgentConnected, walletIdentity, busy, unavailable]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [page, detailTab, panelAgent, panelAgentConnected, walletIdentity, busy, unavailable]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (page !== "skills" || !anyConnected || busy || unavailable) return;
@@ -761,13 +899,314 @@ function DesktopShell() {
     void loadSkillCatalog(panelAgent);
   }, [page, panelAgent, anyConnected, walletIdentity, busy, unavailable]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const openDetail = (agent: Agent, tab: DetailTab, focusList = false) => {
+    setPanelAgent(agent);
+    setDetailTab(tab);
+    setScrollToModels(focusList);
+    go("models");
+  };
+  // "更换模型" for Codex lands on the model list itself.
+  useEffect(() => {
+    if (!scrollToModels || page !== "models" || detailTab !== "models") return;
+    const timer = window.setTimeout(() => {
+      document.getElementById("model-list")?.scrollIntoView?.({ block: "start" });
+      setScrollToModels(false);
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [scrollToModels, page, detailTab]);
+  function openDiagnostics() {
+    setDiagnosticsOpen(true);
+    go("settings");
+    window.setTimeout(() => document.getElementById("diagnostics")?.scrollIntoView?.({ block: "start" }), 60);
+  }
+  const assistantProps = (item: (typeof agents)[number]) => ({
+    ...item,
+    state,
+    busy: busy || !!launching[item.agent],
+    feedback: switches.forAgent(item.agent),
+    onRetry: () => switches.retry(item.agent),
+    unavailable,
+    cancelling,
+    act: (a: Action, agent?: Agent, mode?: UpdateMode) => void act(a, agent, false, mode),
+    cancelInstall: (agent?: Agent) => void cancelInstall(agent),
+    onSwitchTier: (agent: Agent, tier: string) => void switches.run(agent, { kind: "tier", tier }),
+    onSelectModel: (agent: Agent, opts: { model?: string; mode?: "native" | "cn" | "desktop"; tier?: string }) =>
+      void switches.run(agent, { kind: "model", ...opts }),
+    onOpenModels: (agent: Agent) => openDetail(agent, "models", true),
+    onOpenDetail: openDetail,
+    onCopyReport: () => void copy("copy-report", "诊断信息"),
+    onOpenDiagnostics: openDiagnostics,
+  });
+
+  // One status derivation per assistant, shared by the headline, the rows,
+  // the one solid button and the reminders, so they never disagree.
+  const rows = state ? agents.map(item => ({ agent: item.agent, d: deriveAssistant(assistantProps(item)) })) : [];
+  const kindOf = (agent: Agent) => rows.find(r => r.agent === agent)?.d.status.kind;
+  const namesOf = (kinds: StatusKind[]) => rows.filter(r => kinds.includes(r.d.status.kind)).map(r => shortName(r.agent));
+  const rowNeedsUser = rows.some(r => r.d.status.kind === "action" || r.d.status.kind === "blocked");
+  const blockedRow = rows.find(r => r.d.status.kind === "blocked")?.agent;
+
+  // Who pays with the wallet shown on Home. Two assistants can pay separately.
+  const walletLabel = state?.workspace?.label;
+  const walletPayers = configured.filter(s => !separateAccounts ||
+    (s.workspaceLabel === walletLabel && (!s.accountLabel || !state?.accountLabel || s.accountLabel === state.accountLabel)));
+  const walletName = walletLabel
+    ? separateAccounts && walletPayers.length ? `${walletPayers.map(s => shortName(s.agent)).join("、")} 的${walletLabel}` : walletLabel
+    : "当前账户";
+  const rechargeLabel = separateAccounts && walletLabel ? `去${walletLabel}充值` : "去网页充值";
+  const balanceAmount = state?.balance?.text?.match(/¥\s?[\d,]+(?:\.\d+)?/)?.[0];
+
+  // Balance severity: "out" (used up or in debt) blocks messages, "low" does not.
+  const balanceSeverity: "" | "low" | "out" = !anyConnected || !state?.balance?.low ? "" : state.balance.red ? "out" : "low";
+  const balanceKey = `${walletIdentity}|${balanceSeverity}`;
+  const balanceSnoozed = balanceSnooze.key === balanceKey && balanceSnooze.until > Date.now();
+  function snoozeBalance() {
+    const next = { key: balanceKey, until: Date.now() + 24 * 60 * 60 * 1000 };
+    setBalanceSnooze(next);
+    try {
+      localStorage.setItem("jieshangai:balance-snooze", JSON.stringify(next));
+    } catch {
+      /* The reminder then returns next launch. */
+    }
+  }
+
+  // Background reminders: when the window is away (hidden in the tray or behind
+  // other windows), report what would stop the next message: who, and what to
+  // do next. Each assistant, wallet and problem is reported when it appears or
+  // gets worse; a problem that went away and came back is reported again.
+  const brokenStates = (state?.statuses ?? [])
+    .filter(s => s.configured && ["expired", "broken", "conflict", "withdrawn", "stopped", "disabled"].includes(s.state))
+    .map(s => `${s.agent}:${s.state}`);
+  const outdated = (state?.tools ?? [])
+    .filter(t => { const w = versionWarnings(t, state?.catalogs?.[t.agent]); return !!(w.gui || w.cli); })
+    .map(t => t.agent);
+  const remindedRef = useRef<{ wallet: string; balance: "" | "low" | "out"; broken: string[]; outdated: Agent[] }>({ wallet: "", balance: "", broken: [], outdated: [] });
+  useEffect(() => {
+    const away = typeof document !== "undefined" && (document.hidden || !document.hasFocus());
+    const seen = remindedRef.current;
+    const rank = { "": 0, low: 1, out: 2 };
+    if (away && trayPrefs.notify) {
+      const before = seen.wallet === walletIdentity ? rank[seen.balance] : 0;
+      if (rank[balanceSeverity] > before) {
+        if (balanceSeverity === "out") void systemNotify("余额已用完", `${walletName}的余额已用完，充值后才能继续发消息。打开接上AI 可以去充值。`);
+        else void systemNotify("余额快用完了", `${walletName}${balanceAmount ? `还剩 ${balanceAmount}` : "余额偏低"}，建议提前充值，避免对话中断。`);
+      }
+      for (const entry of brokenStates.filter(e => !seen.broken.includes(e))) {
+        const [agent, problem] = entry.split(":") as [Agent, string];
+        const name = shortName(agent);
+        if (problem === "expired") void systemNotify(`${name} 需要重新登录`, `打开接上AI，点 ${name} 旁的「重新登录」。`);
+        else if (problem === "withdrawn") void systemNotify(`${name} 的账户权限有变化`, `打开接上AI，点 ${name} 旁的「重新检查权限」。`);
+        else if (problem === "stopped" || problem === "disabled") void systemNotify(`${name} 暂时用不了`, `这台设备的连接已停用，打开接上AI 查看账户。`);
+        else void systemNotify(`${name} 需要修复`, `打开接上AI，点 ${name} 旁的「一键修复」。`);
+      }
+      for (const agent of outdated.filter(a => !seen.outdated.includes(a))) {
+        const name = shortName(agent);
+        void systemNotify(`${name} 需要更新`, `打开接上AI，在 ${name} 下方点「更新」，然后重新打开 ${name} 并新建对话。`);
+      }
+    }
+    remindedRef.current = { wallet: walletIdentity, balance: balanceSeverity, broken: brokenStates, outdated };
+  }, [walletIdentity, balanceSeverity, brokenStates.join(), outdated.join(), trayPrefs.notify]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // First-run tip: once, right after the first successful connection.
+  const sawStateRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (!state) return;
+    const before = sawStateRef.current;
+    sawStateRef.current = anyConnected;
+    if (before === false && anyConnected) {
+      try {
+        if (localStorage.getItem("jieshangai:starter-shown") === "1") return;
+        localStorage.setItem("jieshangai:starter-shown", "1");
+      } catch {
+        /* Show it anyway this session. */
+      }
+      setStarterEligible(true);
+    }
+  }, [!!state, anyConnected]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const neitherInstalled =
+    !!state?.tools?.length && state.tools.every((t) => t.inspected !== false && !t.cliInstalled && !t.guiInstalled);
+  // One row owns the page's solid button: an assistant that needs the user
+  // first, otherwise the one opened last, otherwise the first one to set up.
+  const actionRow = rows.find(r => r.d.status.kind === "blocked")?.agent ?? rows.find(r => r.d.status.kind === "action")?.agent;
+  const launchableRows = rows.filter(r => ["ready", "advisory", "local"].includes(r.d.status.kind)).map(r => r.agent);
+  const emphasized: Agent | undefined = actionRow ??
+    (lastAgent && launchableRows.includes(lastAgent) ? lastAgent : launchableRows[0]) ??
+    rows[0]?.agent;
+
+  // Home reminders. Only the first is shown in full; the rest fold into one line.
+  type HomeAlert = { id: string; label: string; status: "info" | "warning" | "error" | "default"; node: React.ReactNode };
+  const homeAlerts: HomeAlert[] = [];
+  const claudePayer = () => {
+    const claude = state?.statuses?.find(s => s.agent === "claude");
+    return [claude?.workspaceLabel, claude?.accountLabel].filter(Boolean).join(" · ");
+  };
+  if (switchBoth) {
+    const now = claudePayer();
+    const changed = !!now && now !== switchBoth.before;
+    homeAlerts.push({ id: "switch-both", label: "切换两个助手的账号", status: "info", node: changed || switchBoth.confirmed ? (
+      <>
+        <BannerTitle>Claude 已改为由 {now || "新账户"} 付费。继续为 Codex 选择同一个账户？</BannerTitle>
+        <BannerDescription>没有完成授权的助手会保留原来的付费账户。</BannerDescription>
+        <BannerActions>
+          <BannerAction variant="primary" disabled={busy || installing} onClick={() => { setSwitchBoth(undefined); void act("switch-account", "codex"); }}>继续授权 Codex</BannerAction>
+          <BannerAction onClick={() => setSwitchBoth(undefined)}>结束切换</BannerAction>
+        </BannerActions>
+      </>
+    ) : (
+      <>
+        <BannerTitle>请在网页完成 Claude 的授权，确认由谁付费</BannerTitle>
+        <BannerDescription>完成后这里会提示继续授权 Codex。如果两个账户名字相同、这里看不出变化，可以点「我已完成」。</BannerDescription>
+        <BannerActions>
+          <BannerAction variant="secondary" disabled={busy || installing} onClick={() => void act("switch-account", "claude")}>重新打开网页</BannerAction>
+          <BannerAction onClick={() => setSwitchBoth({ ...switchBoth, confirmed: true })}>我已完成</BannerAction>
+          <BannerAction onClick={() => setSwitchBoth(undefined)}>结束切换</BannerAction>
+        </BannerActions>
+      </>
+    ) });
+  }
+  if (balanceSeverity === "out" && !balanceSnoozed) {
+    homeAlerts.push({ id: "balance-out", label: "余额已用完", status: "error", node: (
+      <>
+        <BannerTitle>{state?.balance?.text?.startsWith("欠") ? `${walletName}${state.balance.text}` : `${walletName}的余额已用完`}，充值后才能继续发消息</BannerTitle>
+        <BannerActions>
+          <BannerAction variant={blockedRow ? "secondary" : "primary"} disabled={busy || unavailable || !state?.workspace} onClick={() => void act("recharge")}>{rechargeLabel}</BannerAction>
+          <BannerAction onClick={snoozeBalance}>稍后提醒</BannerAction>
+        </BannerActions>
+      </>
+    ) });
+  }
+  // First run: the picked assistants' progress stays on top until done.
+  const picked = [setupFirst, setupNext].filter((a): a is Agent => !!a);
+  const firstReady = !!setupFirst && ["ready", "advisory"].includes(kindOf(setupFirst) ?? "");
+  const nextPending = !!setupNext && !configured.some(s => s.agent === setupNext);
+  if (picked.length && !(firstReady && !nextPending)) {
+    const endSetup = () => { setSetupFirst(undefined); setSetupNext(undefined); };
+    homeAlerts.push({ id: "setup-progress", label: "正在装好助手", status: "info", node: (
+      <>
+        <BannerTitle>{firstReady && setupNext ? `${shortName(setupFirst!)} 已接好，可以先打开` : "正在帮你装好助手"}</BannerTitle>
+        <BannerDescription>
+          <span className="flex flex-col gap-0.5">
+            {picked.map(agent => (
+              <span key={agent}><strong>{shortName(agent)}</strong>　{rows.find(r => r.agent === agent)?.d.status.text ?? "等待接入"}</span>
+            ))}
+          </span>
+        </BannerDescription>
+        <BannerActions>
+          {firstReady && setupNext && nextPending && state?.authorized && (
+            <BannerAction variant="primary" disabled={busy || installing} onClick={() => { endSetup(); void act("connect", setupNext); }}>继续接上 {shortName(setupNext)}</BannerAction>
+          )}
+          <BannerAction onClick={endSetup}>{firstReady ? "以后再说" : "收起"}</BannerAction>
+        </BannerActions>
+      </>
+    ) });
+  }
+  if (balanceSeverity === "low" && !balanceSnoozed) {
+    // Suggest the cheaper tier only for assistants paying with this wallet,
+    // and only where the user may change it.
+    const canSave = walletPayers.some(s => s.state === "ok" && !s.tierLocked && (s.tiers?.length ?? 0) > 1);
+    homeAlerts.push({ id: "low-balance", label: "余额快用完了", status: "warning", node: (
+      <>
+        <BannerTitle>{walletName}{balanceAmount ? `还剩 ${balanceAmount}` : "余额偏低"}，建议提前充值，避免对话中断</BannerTitle>
+        {canSave && <BannerDescription>也可以在下方把「速度与价格」换成省钱档，让余额用得更久。</BannerDescription>}
+        <BannerActions>
+          <BannerAction variant={rowNeedsUser ? "secondary" : "primary"} disabled={busy || unavailable || !state?.workspace} onClick={() => void act("recharge")}>{rechargeLabel}</BannerAction>
+          <BannerAction onClick={snoozeBalance}>稍后提醒</BannerAction>
+        </BannerActions>
+      </>
+    ) });
+  }
+  if (anyConnected && starterEligible && !dismissedStarterPrompt) {
+    homeAlerts.push({ id: "starter", label: "先试一句", status: "default", node: (
+      <>
+        <BannerTitle>接好了，先试一句 · 发送后按用量计费</BannerTitle>
+        <BannerDescription><span className="select-text">{firstPrompt.trim()}</span></BannerDescription>
+        <BannerActions>
+          <BannerAction variant="secondary" disabled={busy || unavailable} onClick={() => void copy("copy-first-prompt", "首句提示词")}>
+            <span className="inline-flex items-center gap-1.5">
+              <Copy size={13} aria-hidden="true" />
+              {copied === "首句提示词" ? "已复制，打开助手粘贴发送" : "复制首句提示词"}
+            </span>
+          </BannerAction>
+          <BannerAction onClick={() => {
+            setDismissedStarterPrompt(true);
+            try {
+              localStorage.setItem("jieshangai:dismiss-starter-prompt", "1");
+            } catch {
+              /* ignore storage failures */
+            }
+          }}>不再提示</BannerAction>
+        </BannerActions>
+      </>
+    ) });
+  }
+  // What blocks messages comes first; onboarding tips come last. While an
+  // assistant row needs the user, money and tips fold into the one-line list
+  // so they never take the row's place.
+  const alertRank = ["balance-out", "switch-both", "setup-progress", "low-balance", "starter"];
+  homeAlerts.sort((a, b) => alertRank.indexOf(a.id) - alertRank.indexOf(b.id));
+  const fullAlerts = rowNeedsUser ? homeAlerts.filter(a => ["balance-out", "switch-both", "setup-progress"].includes(a.id)) : homeAlerts;
+  const pickedAlert = alertFocus.top === (fullAlerts[0]?.id ?? "") ? homeAlerts.find(a => a.id === alertFocus.id) : undefined;
+  const focusedAlert = pickedAlert ?? fullAlerts[0];
+  const otherAlerts = homeAlerts.filter(a => a !== focusedAlert);
+  const focusAlert = (id: string) => setAlertFocus({ id, top: fullAlerts[0]?.id ?? "" });
+  // The banner's own button is the page's solid one unless a row needs the user more.
+  const alertOwnsPrimary = !!focusedAlert && focusedAlert.status !== "default" &&
+    (focusedAlert.id === "balance-out" ? !blockedRow : !rowNeedsUser || focusedAlert.id !== "low-balance");
+
+  const homeHeadline = (() => {
+    if (!state) return ["正在检测本机助手……", ""];
+    const working = namesOf(["ready", "advisory"]);
+    const localOnly = namesOf(["local"]);
+    const needs = namesOf(["action"]);
+    const blocked = namesOf(["blocked"]);
+    const setup = namesOf(["setup"]);
+    const checking = namesOf(["checking", "busy"]);
+    const usable = [...working, ...localOnly];
+    if (balanceSeverity === "out" && usable.length) return ["可以打开助手，充值后才能发消息", `${walletName}的余额已用完。`];
+    // An assistant that needs the user outranks an install still running.
+    if (installing && !needs.length && !blocked.length) return ["正在安装助手", "请保持接上AI 打开。如果系统询问安装权限，请先核对应用名称。"];
+    if (needs.length) return [usable.length ? `${usable.join("、")} 可以使用，${needs.join("、")} 需要处理` : `${needs.join("、")} 需要处理`,
+      "在下方对应助手旁按提示操作，原来的设置会保留。"];
+    if (blocked.length) return [usable.length ? `${usable.join("、")} 可以使用，${blocked.join("、")} 暂时用不了` : `${blocked.join("、")} 的连接已停用`,
+      "请检查账户状态，原来的设置仍然保留。"];
+    if (checking.length && !usable.length) return ["正在检查助手……", ""];
+    if (localOnly.length && !working.length) return ["本机配置已保存，联网后可以发消息", "可以先打开助手，网络恢复后就能正常使用。"];
+    if (localOnly.length) return [`${working.join("、")} 可以使用，${localOnly.join("、")} 正在确认网络`, "已保存的助手可以先打开，发消息需要联网。"];
+    if (working.length) return [working.length > 1 ? "两个助手都可以直接用" : `${working[0]} 可以直接用`,
+      setup.length ? `需要时可以在下方接上 ${setup.join("、")}。` : "关掉接上AI 也不影响使用，需要时再回来。"];
+    return ["选择要接上的助手", "接上后会自动配置推荐模型。原来的设置会备份，随时可以还原。"];
+  })();
+  const allGood = !!state && !installing && balanceSeverity !== "out" && rows.length > 0 &&
+    rows.every(r => ["ready", "advisory", "setup"].includes(r.d.status.kind)) && rows.some(r => ["ready", "advisory"].includes(r.d.status.kind));
+
+  const navItems: { id: "home" | "usage" | "ext"; label: string; pages: Page[] }[] = [
+    { id: "home", label: "首页", pages: ["home"] },
+    { id: "usage", label: "用量", pages: ["usage"] },
+    { id: "ext", label: "扩展", pages: ["skills", "mcp", "prompts"] },
+  ];
+  const tierFeedback = (agent: Agent) => {
+    const f = switches.forAgent(agent);
+    return f?.choice.kind === "tier" && f.operation !== "sync-catalog" ? f : undefined;
+  };
+  const tierDisabled = (agent: Agent) => {
+    const f = switches.forAgent(agent);
+    return busy || unavailable || switchPending(f) || !!state?.installTasks?.find(t => t.agent === agent)?.busy ||
+      (f?.operation === "check-tier" && f.phase !== "done");
+  };
+  const tierAgents = (state?.statuses ?? []).filter(s => s.state === "ok" && (s.tier || state?.catalogs?.[s.agent]?.tier || s.tiers?.length || s.tierLocked));
+
+  const detailAgent = agents.find(a => a.agent === panelAgent)!;
+  const detailStatus = state?.statuses?.find(s => s.agent === panelAgent);
+  const recentDirs = (state?.recentDirs ?? []).filter((d) => d && d !== state?.workDir);
+
   return (
-    <div className="flex h-full min-h-0 w-full overflow-hidden bg-surface-1 text-foreground">
-      {/* Sidebar */}
-      <aside className="flex min-h-0 w-56 shrink-0 flex-col overflow-hidden border-r border-border bg-surface-2 px-3 py-3">
-        <div className="mb-3 flex items-center gap-2.5 px-2">
+    <div className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-surface-1 text-foreground">
+      {/* Top bar */}
+      <header className="flex h-13 shrink-0 items-center gap-3 border-b border-border bg-surface-2 px-4">
+        <div className="flex min-w-0 items-center gap-2">
           <img src="/brand.svg" alt="" className="size-6 rounded-md" />
-          <span className={cn(typeClass("subtitle"), "text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+          <span className={cn(typeClass("subtitle"), "whitespace-nowrap text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
             接上AI
           </span>
           {test && (
@@ -777,318 +1216,147 @@ function DesktopShell() {
           )}
         </div>
 
-        {/* Workspace & Account Switcher */}
-        <div className="mb-3">
-          <DropdownMenu size="compact" disabled={busy || switching || unavailable}>
-            <DropdownTrigger
-              render={
-                <button
-                  type="button"
-                  aria-label={`工作区菜单：${workspaceLabel}`}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-lg border border-border bg-surface-1 px-2.5 py-1.5 text-left transition-colors duration-80 hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
-                  )}
-                >
-                  <WorkspaceIcon size={15} className="shrink-0 text-primary" aria-hidden="true" />
-                  <div className="min-w-0 flex-1">
-                    <div
-                      className={cn(typeClass("caption"), "truncate text-foreground")}
-                      style={{ fontVariationSettings: fontWeights.semibold }}
-                    >
-                      {workspaceLabel}
-                    </div>
-                    {state?.accountLabel && (
-                      <div className={cn(typeClass("micro"), "truncate text-muted-foreground")}>
-                        {state.accountLabel}
-                      </div>
-                    )}
-                  </div>
-                  <ChevronsUpDown size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-                </button>
-              }
-            />
-            <DropdownContent align="start" sideOffset={6} className="w-56">
-              <DropdownLabel>
-                {state?.accountLabel || (state?.authorized ? "已授权本机账号" : "未登录工作区")}
-              </DropdownLabel>
-              <DropdownSeparator />
-              <MenuItem
-                index={0}
-                icon={ArrowLeftRight}
-                label="切换工作区 / 账号"
-                onSelect={() => configured.length > 1 ? setSwitchOpen(true) : void act("switch-account", configured[0]?.agent ?? preferredSwitchAgent)}
-              />
-              <MenuItem
-                index={1}
-                icon={ExternalLink}
-                label="打开网页控制台"
-                onSelect={() => void act("open-web")}
-              />
-              <MenuItem
-                index={2}
-                icon={Wallet}
-                label="账户充值"
-                disabled={!state?.workspace}
-                onSelect={() => void act("recharge")}
-              />
-              <DropdownSeparator />
-              <MenuItem
-                index={3}
-                icon={RefreshCw}
-                label="重新检查助手与账户"
-                onSelect={() => void act("refresh")}
-              />
-              <MenuItem
-                index={4}
-                icon={RotateCcw}
-                label="管理连接与恢复设置"
-                onSelect={() => go("settings")}
-              />
-            </DropdownContent>
-          </DropdownMenu>
-        </div>
-
-        <nav ref={navRef} aria-label="主导航" className="relative flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto" {...navHover.handlers}>
-          <FluidHoverHighlight hover={navHover} className={cn(shape.bg, "z-0")} />
-          {pages.map(({ page: value, icon: Icon }, index) => {
-            const active = page === value;
+        <nav aria-label="主导航" className="mx-auto flex items-center gap-0.5 rounded-lg bg-surface-1 p-0.5 ring-1 ring-border">
+          {navItems.map((item) => {
+            const active = item.pages.includes(page);
             return (
-              <div key={value} className="flex flex-col">
-                {value === "skills" && (
-                  <span className={cn(typeClass("micro"), "mt-3 mb-1 px-2 text-muted-foreground")}>
-                    进阶扩展（选配）
-                  </span>
+              <button
+                key={item.id}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => go(item.id === "ext" ? (["skills", "mcp", "prompts"].includes(page) ? page : "skills") : item.pages[0])}
+                className={cn(
+                  "relative inline-flex h-7 items-center rounded-md px-4 whitespace-nowrap transition-colors duration-80",
+                  typeClass("body"),
+                  active ? "choice-active" : "choice-idle",
                 )}
-                {value === "settings" && <span className="my-2 h-px bg-border" aria-hidden="true" />}
-                <button
-                  ref={(el) => navHover.registerItem(index, el)}
-                  type="button"
-                  aria-current={active ? "page" : undefined}
-                  onClick={() => go(value)}
-                  className={cn(
-                    "relative z-10 flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-left transition-colors duration-80",
-                    typeClass("body"),
-                    active ? "choice-active" : "choice-idle",
-                  )}
-                  style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
-                >
-                  <Icon size={16} strokeWidth={active ? 2 : 1.5} aria-hidden="true" />
-                  <span>{t(`nav.${value}`)}</span>
-                  {value === "settings" && availableVersion && (
-                    <span className="ml-auto size-2 rounded-full bg-primary" aria-hidden="true" />
-                  )}
-                </button>
-              </div>
+                style={{ fontVariationSettings: active ? fontWeights.semibold : fontWeights.normal }}
+              >
+                {item.label}
+              </button>
             );
           })}
         </nav>
 
-        <div className="mt-2 flex shrink-0 flex-col gap-1.5">
-          <Elevated offset={2} shadowLevel={1} className="rounded-xl">
-            <Card aria-label="账户余额" role="region" className="flex flex-col gap-2 rounded-xl p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className={cn(typeClass("caption"), "inline-flex items-center gap-1.5 text-muted-foreground")}>
-                  <Wallet size={12} aria-hidden="true" />
-                  {separateAccounts ? "当前工作区余额" : "账户余额"}
-                </span>
-                {state?.balance?.low && (
-                  <Badge variant="solid" color="amber" size="compact">
-                    偏低
-                  </Badge>
-                )}
-              </div>
-              <p className={cn(typeClass("subtitle"), "m-0 tabular-nums text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
-                {state?.balance?.text ?? (state?.authorized ? "余额暂不可用" : "接上后查看余额")}
-              </p>
-              {state?.balance?.hint && (
-                <small className={cn(typeClass("micro"), state.balance.red ? "text-destructive" : "text-muted-foreground")}>
-                  {state.balance.hint}
-                </small>
-              )}
-              <div className="flex items-center gap-1.5 pt-1">
-                <Button
-                  className="flex-1"
-                  variant="tertiary"
-                  size="compact"
-                  trailingIcon={ArrowUpRight}
-                  disabled={busy || unavailable || !state?.workspace}
-                  onClick={() => void act("recharge")}
-                >
-                  去网页充值
-                </Button>
-                <Tooltip content="刷新余额" side="top">
-                  <Button
-                    variant="ghost"
-                    size="compact"
-                    aria-label="刷新余额"
-                    disabled={balanceLoading || unavailable}
-                    onClick={() => void refreshBalance()}
-                  >
-                    <RefreshCw size={14} aria-hidden="true" className={balanceLoading ? "animate-spin" : undefined} />
-                  </Button>
-                </Tooltip>
-              </div>
-              {balanceError && <small role="status">{balanceError}</small>}
-            </Card>
-          </Elevated>
-
-          {state?.support && (
-            <Button
-              variant="ghost"
-              size="compact"
-              leadingIcon={LifeBuoy}
-              className="justify-start"
-              disabled={busy || unavailable}
-              onClick={() => void act("support")}
-            >
-              联系客服
-            </Button>
-          )}
+        <div className="flex shrink-0 items-center gap-1.5">
           <CommandPalette
+            compact
             commands={buildCommands({ state, busy, switching, unavailable, installing, balanceLoading, clientChecking })}
             blocked={modal || !!clientUpdate || !!diagnosticFallback}
             os={state?.os}
             onExecute={executeCommand}
           />
-          <button
-            type="button"
-            disabled={clientChecking || clientUpdating}
-            onClick={() => (availableVersion ? openAvailableUpdate() : void checkClientUpdate())}
-            title={availableVersion ? `点击更新至 ${availableVersion}` : "点击检查客户端更新"}
-            className={cn(
-              typeClass("micro"),
-              "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-muted-foreground transition-colors hover:bg-hover hover:text-foreground disabled:opacity-50",
-            )}
-          >
-            <span className="truncate">接上AI {state?.version ?? ""}</span>
-            {availableVersion && (
-              <Badge variant="solid" color="accent" size="compact">
-                有更新
-              </Badge>
-            )}
-          </button>
+          {/* Account menu */}
+          <DropdownMenu size="compact" disabled={busy || switching || unavailable}>
+            <DropdownTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={`账户菜单：${workspaceLabel}`}
+                  className="flex max-w-52 items-center gap-2 rounded-full border border-border bg-surface-1 py-0.5 pr-2.5 pl-0.5 text-left transition-colors duration-80 hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                >
+                  <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-surface-3 text-primary">
+                    <WorkspaceIcon size={13} aria-hidden="true" />
+                  </span>
+                  <span className={cn(typeClass("caption"), "truncate text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                    {separateAccounts ? "2 个付费账户" : workspaceLabel}
+                  </span>
+                  <ChevronsUpDown size={12} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+                </button>
+              }
+            />
+            <DropdownContent align="end" sideOffset={6} className="w-64">
+              <DropdownLabel>
+                {state?.accountLabel || (state?.authorized ? "已授权本机账号" : "未登录")}
+              </DropdownLabel>
+              {configured.length > 0 && (
+                <div className={cn(typeClass("caption"), "flex flex-col gap-0.5 px-3 pb-1.5 text-muted-foreground")}>
+                  {configured.map(s => (
+                    <span key={s.agent} className="flex justify-between gap-3">
+                      <span className="text-foreground">{shortName(s.agent)}</span>
+                      <span className="truncate">{[s.workspaceLabel, s.accountLabel].filter(Boolean).join(" · ") || "付费账户待确认"}</span>
+                      {separateAccounts && s.balanceText && <span className="shrink-0" title="上次查询的结果">{s.balanceText}</span>}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <DropdownSeparator />
+              <MenuItem
+                index={0}
+                icon={ArrowLeftRight}
+                label="切换账号"
+                onSelect={() => configured.length > 1 ? setSwitchOpen(true) : void act("switch-account", configured[0]?.agent ?? preferredSwitchAgent)}
+              />
+              <MenuItem index={1} icon={ExternalLink} label="打开网页控制台" onSelect={() => void act("open-web")} />
+              <MenuItem index={2} icon={Wallet} label="账户充值" disabled={!state?.workspace} onSelect={() => void act("recharge")} />
+              <DropdownSeparator />
+              <MenuItem index={3} icon={RefreshCw} label="重新检查助手与账户" onSelect={() => void act("refresh")} />
+              <MenuItem index={4} icon={LifeBuoy} label="联系客服" disabled={!state?.support} onSelect={() => void act("support")} />
+              <DropdownSeparator />
+              <MenuItem index={5} icon={LogOut} label="退出本机…" destructive disabled={!state?.authorized && !configured.length} onSelect={() => void act("sign-out")} />
+            </DropdownContent>
+          </DropdownMenu>
+          <Tooltip content={availableVersion ? `设置 · 接上AI 可更新到 ${availableVersion}` : "设置"} side="bottom">
+            <button
+              type="button"
+              aria-label={availableVersion ? "设置（有更新）" : "设置"}
+              aria-current={page === "settings" ? "page" : undefined}
+              onClick={() => go("settings")}
+              className={cn(
+                "relative flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-80 hover:bg-hover hover:text-foreground",
+                page === "settings" && "bg-hover text-foreground",
+              )}
+            >
+              <Settings size={16} aria-hidden="true" />
+              {availableVersion && <span className="absolute top-1 right-1 size-2 rounded-full bg-[var(--cta)] ring-2 ring-surface-2" aria-hidden="true" />}
+            </button>
+          </Tooltip>
         </div>
-      </aside>
+      </header>
 
       {/* Main Content */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-y-auto px-7 py-6">
-        <div className="mx-auto flex w-full max-w-4xl flex-col gap-5">
-          <header className="flex flex-wrap items-start justify-between gap-4">
-            <div className="min-w-0">
-              <h1 className={cn(typeClass("display"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.bold }}>
-                {firstSetup ? setupTitle : current.title}
-              </h1>
-              <p className={cn(typeClass("body"), "mt-1 mb-0 text-muted-foreground")}>{firstSetup ? setupHelp : current.subtitle}</p>
-            </div>
-            {page === "home" && (
-              <div className="flex items-center gap-2">
-                {toolUpdatesReady.length > 0 ? (
-                  <Tooltip
-                    content={
-                      (state?.tools ?? [])
-                        .filter((t) => t.updateAvailable)
-                        .map((t) => `${t.agent === "claude" ? "Claude Code" : "Codex"} → ${formatToolUpdateTarget(t) || "新版"}`)
-                        .join(" · ") || "更新已安装的助手"
-                    }
-                    side="bottom"
-                  >
-                    <Button
-                      variant="tertiary"
-                      size="compact"
-                      leadingIcon={RefreshCw}
-                      disabled={busy || unavailable || installing}
-                      onClick={() => void updateAll()}
-                    >
-                      全部更新
-                    </Button>
-                  </Tooltip>
-                ) : (
-                  <Button
-                    variant="tertiary"
-                    size="compact"
-                    loading={!!state?.toolUpdates?.checking}
-                    leadingIcon={state?.toolUpdates?.checking ? undefined : RefreshCw}
-                    disabled={busy || unavailable || !!state?.toolUpdates?.checking}
-                    onClick={() => void checkAll()}
-                  >
-                    {state?.toolUpdates?.checking ? "正在检查" : "检查更新"}
-                  </Button>
-                )}
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-7 py-6">
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
+          {page !== "home" && page !== "models" && (
+            <header className="flex flex-wrap items-start justify-between gap-4">
+              <div className="min-w-0">
+                <h1 className={cn(typeClass("display"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.bold }}>
+                  {["skills", "mcp", "prompts"].includes(page) ? "扩展" : current.title}
+                </h1>
+                <p className={cn(typeClass("body"), "mt-1 mb-0 text-muted-foreground")}>
+                  {["skills", "mcp", "prompts"].includes(page) ? "选配功能，不装也能正常使用。" : current.subtitle}
+                </p>
               </div>
-            )}
-            {(page === "models" || page === "skills" || page === "mcp" || page === "prompts") && (
+            </header>
+          )}
+          {["skills", "mcp", "prompts"].includes(page) && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div aria-label="扩展类别" role="group" className="flex items-center gap-5 border-b border-border">
+                {(["skills", "mcp", "prompts"] as const).map(p => (
+                  <button
+                    key={p}
+                    type="button"
+                    aria-current={page === p ? "page" : undefined}
+                    onClick={() => go(p)}
+                    className={cn(typeClass("body"), "-mb-px border-b-2 py-2 transition-colors", page === p ? "border-foreground text-foreground" : "border-transparent text-muted-foreground hover:text-foreground")}
+                    style={{ fontVariationSettings: page === p ? fontWeights.semibold : fontWeights.normal }}
+                  >
+                    {{ skills: "技能 Skills", mcp: "外部工具 MCP", prompts: "提示词" }[p]}
+                  </button>
+                ))}
+              </div>
               <AgentTabs value={panelAgent} busy={busy || catalogLoading} onChange={(a) => void loadPanel(page, a)} />
-            )}
-          </header>
+            </div>
+          )}
 
-          {test && page === "home" && (
+
+          {test && (page === "home" || page === "settings") && (
             <Banner status="warning" contrast="low" size="compact">
               <BannerTitle>测试版，请勿用于正式账户。</BannerTitle>
             </Banner>
           )}
-          {availableVersion && dismissedUpdateVersion !== availableVersion && (
-            <Banner
-              status="info"
-              contrast="low"
-              size="compact"
-              dismissible
-              dismissLabel="暂不提醒此版本"
-              onDismiss={() => setDismissedUpdateVersion(availableVersion)}
-            >
-              <BannerTitle>接上AI 有新版本 {availableVersion} 可用</BannerTitle>
-              <BannerDescription>
-                {availableUpdate?.notes || "包含最新功能与稳定性优化，更新后会自动保留你当前的连接配置。"}
-              </BannerDescription>
-              <BannerActions>
-                <BannerAction
-                  variant="primary"
-                  disabled={clientChecking || clientUpdating || installing}
-                  onClick={openAvailableUpdate}
-                >
-                  立即更新
-                </BannerAction>
-              </BannerActions>
-            </Banner>
-          )}
-          {page === "home" && anyConnected && state?.balance?.low && !dismissedLowBalance && (
-            <Banner
-              status="warning"
-              contrast="low"
-              size="compact"
-              dismissible
-              dismissLabel="暂不提醒"
-              onDismiss={() => setDismissedLowBalance(true)}
-            >
-              <BannerTitle>当前账户余额偏低（{state.balance.text}），建议提前充值避免对话中断</BannerTitle>
-              <BannerActions>
-                <BannerAction
-                  variant="secondary"
-                  disabled={busy || unavailable || !state.workspace}
-                  onClick={() => void act("recharge")}
-                >
-                  去网页充值
-                </BannerAction>
-              </BannerActions>
-            </Banner>
-          )}
-
-          {page === "home" && switchBoth && configured.length === 2 && (
-            <Banner status="info" contrast="low" size="compact">
-              <BannerTitle>请核对 Claude 的费用归属后，再为 Codex 选择相同工作区。未完成授权的助手保留原配置。</BannerTitle>
-              <BannerActions>
-                <BannerAction disabled={busy || installing} onClick={() => void act("switch-account", "codex")}>继续授权 Codex</BannerAction>
-                <BannerAction onClick={() => setSwitchBoth(false)}>收起</BannerAction>
-              </BannerActions>
-            </Banner>
-          )}
-          {page === "home" && separateAccounts && (
-            <Banner status="warning" contrast="low" size="compact">
-              <BannerTitle>请分别核对两张卡上的费用归属，侧栏只显示当前工作区。</BannerTitle>
-              <BannerActions><BannerAction onClick={() => setSwitchOpen(true)}>管理账号</BannerAction></BannerActions>
-            </Banner>
-          )}
           {/* Status & feedback banners */}
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-2 empty:hidden">
             {(error || state?.engineError) && (
               <Banner status="error" contrast="high" size="compact">
                 <BannerTitle>{state?.engineError || error}</BannerTitle>
@@ -1106,242 +1374,289 @@ function DesktopShell() {
                 )}
               </Banner>
             )}
-            {!state && !error && (
-              <Banner status="default" contrast="low" size="compact" icon={Loader2}>
-                <BannerTitle>正在检测本机助手……</BannerTitle>
-              </Banner>
-            )}
           </div>
 
-          {page === "home" && (() => {
-            const neitherInstalled =
-              !!state?.tools?.length &&
-              state.tools.every((t) => t.inspected !== false && !t.cliInstalled && !t.guiInstalled);
-            return (
-              <>
-                {anyConnected && !dismissedStarterPrompt && (state?.today?.requests ?? 0) < 5 && (
-                  <Banner
-                    status="default"
-                    contrast="low"
-                    size="compact"
-                    dismissible
-                    dismissLabel="不再提示"
-                    onDismiss={() => {
-                      setDismissedStarterPrompt(true);
-                      try {
-                        localStorage.setItem("jieshangai:dismiss-starter-prompt", "1");
-                      } catch {
-                        /* ignore storage failures */
-                      }
-                    }}
-                  >
-                    <BannerTitle>先试一句 · 发送后按用量计费</BannerTitle>
-                    <BannerDescription>
-                      <span className="select-text">{firstPrompt.trim()}</span>
-                    </BannerDescription>
-                    <BannerActions>
-                      <BannerAction
-                        variant="secondary"
-                        disabled={busy || unavailable}
-                        onClick={() => void copy("copy-first-prompt", "首句提示词")}
-                      >
-                        <span className="inline-flex items-center gap-1.5">
-                          <Copy size={13} aria-hidden="true" />
-                          {copied === "首句提示词" ? "已复制，打开助手粘贴发送" : "复制首句提示词"}
-                        </span>
-                      </BannerAction>
-                    </BannerActions>
-                  </Banner>
+          {page === "home" && wizard && (
+            <SetupWizard
+              state={state}
+              busy={busy || unavailable}
+              awaitingLogin={awaitingLogin}
+              onBack={() => {
+                setAwaitingLogin(false);
+                setSetupFirst(undefined);
+                setSetupNext(undefined);
+              }}
+              payer={state?.authorized ? [state.workspace?.label, state.accountLabel].filter(Boolean).join(" · ") || "账户待确认" : ""}
+              onSwitchPayer={(picked: Agent[]) => void act("switch-account", picked[0] ?? "claude")}
+              onStart={(picked: Agent[]) => {
+                const [first, second] = picked;
+                setSetupFirst(first);
+                setSetupNext(second);
+                if (!state?.authorized) setAwaitingLogin(true);
+                void act(state?.authorized ? "connect" : "switch-account", first);
+              }}
+              onInstallOnly={async (picked: Agent[]) => {
+                setSetupFirst(undefined);
+                setSetupNext(undefined);
+                for (const agent of picked) await act("install-suite", agent);
+              }}
+              onReopenLogin={() => void act("switch-account", setupFirst ?? "claude")}
+            />
+          )}
+
+          {page === "home" && !wizard && (
+            <>
+              <div className="flex flex-col gap-1.5">
+                {focusedAlert ? (
+                  <Banner status={focusedAlert.status} contrast="low" size="compact">{focusedAlert.node}</Banner>
+                ) : (
+                  <div className="flex items-center gap-3.5">
+                    <span className={cn("flex size-10 shrink-0 items-center justify-center rounded-full", allGood ? "bg-success/12 text-success-ink" : rowNeedsUser ? "bg-warning/12 text-warning-ink" : "bg-surface-3 text-muted-foreground")}>
+                      {!state ? <Loader2 size={20} className="animate-spin" aria-hidden="true" /> : allGood ? <CheckCircle2 size={22} aria-hidden="true" /> : <Info size={20} aria-hidden="true" />}
+                    </span>
+                    <div className="min-w-0">
+                      <h1 className={cn(typeClass("title"), "m-0 text-[22px] leading-[30px] text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                        {homeHeadline[0]}
+                      </h1>
+                      {homeHeadline[1] && <p className={cn(typeClass("body"), "m-0 text-muted-foreground")}>{homeHeadline[1]}</p>}
+                    </div>
+                  </div>
                 )}
-                <section className="grid grid-cols-1 gap-4 md:grid-cols-2" aria-label="助手">
-                  {agents.map((item) => (
-                    <AssistantCard
-                      key={item.agent}
-                      {...item}
-                      state={state}
-                      busy={busy || !!launching[item.agent]}
-                      feedback={switches.forAgent(item.agent)}
-                      onRetry={() => switches.retry(item.agent)}
-                      unavailable={unavailable}
-                      cancelling={cancelling}
-                      recommended={neitherInstalled && item.agent === "claude"}
-                      demotePrimary={neitherInstalled && item.agent === "codex"}
-                      act={(a, agent) => void act(a, agent)}
-                      cancelInstall={(agent) => void cancelInstall(agent)}
-                      onSwitchTier={(agent, tier) => void switches.run(agent, { kind: "tier", tier })}
-                      onSelectModel={(agent, opts) => void switches.run(agent, { kind: "model", ...opts })}
-                      onOpenModels={(agent) => {
-                        setPanelAgent(agent);
-                        go("models");
-                      }}
-                    />
-                  ))}
-                </section>
-                {anyConnected && (
-                  <Elevated offset={2} shadowLevel={1} className="rounded-xl">
-                    <Card
-                      aria-label="今日用量概览"
-                      role="region"
-                      className="rounded-xl px-4 py-3"
-                    >
-                      <div className="flex w-full flex-wrap items-center justify-between gap-3">
-                        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
-                          <span
-                            className={cn(typeClass("caption"), "inline-flex items-center gap-1.5 text-muted-foreground")}
-                            style={{ fontVariationSettings: fontWeights.semibold }}
-                          >
-                            <BarChart3 size={14} aria-hidden="true" />
-                            近 24 小时用量
-                          </span>
-                          <span className={cn(typeClass("caption"), "tabular-nums text-foreground")}>
-                            花费{" "}
-                            <strong style={{ fontVariationSettings: fontWeights.semibold }}>
-                              ¥{state?.today?.costCny ?? "0.00"}
-                            </strong>
-                          </span>
-                          <span className={cn(typeClass("caption"), "tabular-nums text-foreground")}>
-                            请求{" "}
-                            <strong style={{ fontVariationSettings: fontWeights.semibold }}>
-                              {(state?.today?.requests ?? 0).toLocaleString("zh-CN")}
-                            </strong>{" "}
-                            次
-                          </span>
-                          <span className={cn(typeClass("caption"), "tabular-nums text-foreground")}>
-                            Tokens{" "}
-                            <strong style={{ fontVariationSettings: fontWeights.semibold }}>
-                              {formatCompactTokens(state?.today?.tokens ?? 0)}
-                            </strong>
-                          </span>
-                        </div>
-                        <Button
-                          variant="ghost"
-                          size="compact"
-                          trailingIcon={ChevronRight}
-                          onClick={() => go("usage")}
-                        >
-                          查看全部日志
+                {otherAlerts.length > 0 && (
+                  <p className={cn(typeClass("caption"), "m-0 flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-muted-foreground")}>
+                    {focusedAlert ? `另有 ${otherAlerts.length} 项提醒：` : "提醒："}
+                    {otherAlerts.map(a => (
+                      <button key={a.id} type="button" className="action-link text-foreground underline-offset-2 hover:underline" onClick={() => focusAlert(a.id)}>
+                        {a.label} ›
+                      </button>
+                    ))}
+                  </p>
+                )}
+              </div>
+
+              <Elevated offset={2} shadowLevel={1} className="rounded-xl">
+                <Card role="region" aria-label="助手" className="flex flex-col rounded-xl p-0">
+                  <div className="flex items-center justify-between gap-3 border-b border-border/70 px-5 py-2.5">
+                    <h2 className={cn(typeClass("body"), "m-0 text-muted-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>我的助手</h2>
+                    {toolUpdatesReady.length > 0 ? (
+                      <Tooltip
+                        content={(state?.tools ?? []).filter((t) => t.updateAvailable)
+                          .map((t) => `${shortName(t.agent)} → ${formatToolUpdateTarget(t) || "新版"}`).join(" · ") || "更新已安装的助手"}
+                        side="bottom"
+                      >
+                        <Button variant="ghost" size="compact" leadingIcon={RefreshCw} disabled={busy || unavailable || installing} onClick={() => void updateAll()}>
+                          全部更新
                         </Button>
-                      </div>
-                    </Card>
-                  </Elevated>
-                )}
-                {(anyConnected || localAvailable) && state?.workDir && (() => {
-                  const fullDir = state.workDir;
-                  const shortDir = fullDir.split(/[\\/]/).filter(Boolean).pop() || fullDir;
-                  const isDefaultWorkDir = workDirKind(fullDir) === "default";
-                  const recents = (state.recentDirs ?? []).filter((d) => d && d !== fullDir);
-                  const basenameCounts = new Map<string, number>();
-                  for (const dir of [fullDir, ...recents]) {
-                    const base = dir.split(/[\\/]/).filter(Boolean).pop() || dir;
-                    basenameCounts.set(base, (basenameCounts.get(base) ?? 0) + 1);
-                  }
-                  const recentLabel = (dir: string) => {
-                    const parts = dir.split(/[\\/]/).filter(Boolean);
-                    const base = parts[parts.length - 1] || dir;
-                    if ((basenameCounts.get(base) ?? 0) > 1 && parts.length >= 2) {
-                      return `${parts[parts.length - 2]}/${base}`;
-                    }
-                    return base;
-                  };
-                  return (
-                    <Elevated offset={2} shadowLevel={1} className="rounded-xl">
-                      <Card
-                        aria-label="命令行工作目录"
-                        role="region"
-                        className="rounded-xl px-4 py-3"
+                      </Tooltip>
+                    ) : (
+                      <Button
+                        variant="ghost"
+                        size="compact"
+                        loading={!!state?.toolUpdates?.checking}
+                        leadingIcon={state?.toolUpdates?.checking ? undefined : RefreshCw}
+                        disabled={busy || unavailable || !!state?.toolUpdates?.checking}
+                        onClick={() => void checkAll()}
                       >
-                        <div className="flex w-full flex-wrap items-center justify-between gap-3">
-                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                            <FolderOpen size={15} className="shrink-0 text-primary" aria-hidden="true" />
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span
-                                  className={cn(typeClass("caption"), "text-muted-foreground")}
-                                  style={{ fontVariationSettings: fontWeights.semibold }}
-                                >
-                                  命令行工作目录
-                                </span>
-                                <span
-                                  className={cn(typeClass("caption"), "truncate text-foreground")}
-                                  style={{ fontVariationSettings: fontWeights.semibold }}
-                                >
-                                  {shortDir}
-                                </span>
-                                <Badge variant="ghost" color="gray" size="compact">
-                                  仅打开命令行时生效
-                                </Badge>
-                              </div>
-                              <p className={cn(typeClass("micro"), "m-0 truncate text-muted-foreground")} title={fullDir}>
-                                {fullDir}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {recents.length > 0 && (
-                              <DropdownMenu size="compact" disabled={busy || unavailable}>
-                                <DropdownTrigger
-                                  render={
-                                    <Button variant="ghost" size="compact" trailingIcon={ChevronsUpDown}>
-                                      最近目录
-                                    </Button>
-                                  }
-                                />
-                                <DropdownContent align="end" sideOffset={6} className="w-64">
-                                  <DropdownLabel>最近使用过的工作文件夹</DropdownLabel>
-                                  <DropdownSeparator />
-                                  {recents.map((dir, index) => (
-                                    <MenuItem
-                                      key={dir}
-                                      index={index}
-                                      icon={FolderOpen}
-                                      label={recentLabel(dir)}
-                                      onSelect={() => void selectWorkDir(dir)}
-                                    />
-                                  ))}
-                                  <DropdownSeparator />
-                                  <MenuItem
-                                    index={recents.length}
-                                    icon={RotateCcw}
-                                    label="恢复默认工作区"
-                                    onSelect={() => void selectWorkDir("")}
-                                  />
-                                </DropdownContent>
-                              </DropdownMenu>
-                            )}
-                            {!isDefaultWorkDir && (
-                              <Button
-                                variant="ghost"
-                                size="compact"
-                                leadingIcon={RotateCcw}
-                                disabled={busy || unavailable}
-                                onClick={() => void selectWorkDir("")}
-                              >
-                                恢复默认
-                              </Button>
-                            )}
-                            <Button
-                              variant="tertiary"
-                              size="compact"
-                              leadingIcon={FolderOpen}
-                              disabled={busy || unavailable}
-                              onClick={() => void act("pick-work-dir")}
-                            >
-                              选择文件夹
+                        {state?.toolUpdates?.checking ? "正在检查" : "检查更新"}
+                      </Button>
+                    )}
+                  </div>
+                  <div className="flex flex-col divide-y divide-border/70">
+                    {agents.map((item) => (
+                      <AssistantCard
+                        key={item.agent}
+                        {...assistantProps(item)}
+                        emphasize={!alertOwnsPrimary && emphasized === item.agent}
+                        showPayer={separateAccounts}
+                        payerDetail={payerDetail}
+                        recommended={neitherInstalled && item.agent === "claude"}
+                        demotePrimary={neitherInstalled && item.agent === "codex"}
+                      />
+                    ))}
+                  </div>
+                  {state?.toolUpdates?.error && (
+                    <p className={cn(typeClass("caption"), "m-0 border-t border-border/70 px-5 py-2 text-muted-foreground")} role="status">
+                      {state.toolUpdates.error}
+                    </p>
+                  )}
+                </Card>
+              </Elevated>
+
+              {(anyConnected || localAvailable || state?.authorized) && (
+                <Elevated offset={2} shadowLevel={1} className="rounded-xl">
+                  <Card aria-label="账户余额" role="region" className="flex flex-col rounded-xl p-0">
+                    <div className="flex flex-wrap items-end justify-between gap-4 px-5 py-4">
+                      <div className="min-w-0">
+                        <span className={cn(typeClass("body"), "inline-flex items-center gap-1.5 text-muted-foreground")}>
+                          <Wallet size={14} aria-hidden="true" />
+                          {walletLabel ? `${separateAccounts ? `当前查看：${[walletLabel, payerDetail ? state?.accountLabel : ""].filter(Boolean).join(" · ")}` : walletLabel} 余额` : "账户余额"}
+                          {balanceSeverity === "out"
+                            ? <Badge variant="solid" color="red" size="compact">{state?.balance?.text?.startsWith("欠") ? "欠费" : "已用完"}</Badge>
+                            : state?.balance?.low && <Badge variant="solid" color="amber" size="compact">偏低</Badge>}
+                        </span>
+                        <div className="mt-0.5 flex items-center gap-1.5">
+                          {/* The amount is big; the words around it stay body text. */}
+                          {balanceAmount ? (
+                            <p className={cn("m-0 text-[26px] leading-[34px] tabular-nums",
+                              balanceSeverity === "out" ? "text-destructive" : state?.balance?.low ? "text-warning-ink" : "text-foreground")}
+                              style={{ fontVariationSettings: fontWeights.semibold }}>
+                              {/* Screen readers hear the engine's full wording; the eye sees the amount. */}
+                              <span className="sr-only">{state?.balance?.text}</span>
+                              <span aria-hidden="true">{state?.balance?.text?.startsWith("欠") ? `欠 ${balanceAmount}` : balanceAmount}</span>
+                            </p>
+                          ) : (
+                            <p className={cn(typeClass("body"), "m-0 text-muted-foreground")}>
+                              {state?.balance?.text ?? (state?.authorized ? "余额暂不可用" : "接上后查看余额")}
+                            </p>
+                          )}
+                          <Tooltip content="刷新余额" side="top">
+                            <Button variant="ghost" size="compact" aria-label="刷新余额" disabled={balanceLoading || unavailable} onClick={() => void refreshBalance()}>
+                              <RefreshCw size={14} aria-hidden="true" className={balanceLoading ? "animate-spin" : undefined} />
+                            </Button>
+                          </Tooltip>
+                        </div>
+                        {(state?.balance?.hint || (balanceAmount && state?.balance?.text?.startsWith("欠"))) && (
+                          <small className={cn(typeClass("caption"), "block", state?.balance?.red ? "text-destructive" : "text-muted-foreground")}>
+                            {state?.balance?.hint || state?.balance?.text?.replace(/^欠\s?¥\s?[\d,]+(?:\.\d+)?[，,]?\s*/, "")}
+                          </small>
+                        )}
+                        {separateAccounts && (
+                          <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>两个助手分别付费，见各自名称旁的标签。</p>
+                        )}
+                        {balanceError && <small role="status" className={cn(typeClass("caption"), "block text-muted-foreground")}>{balanceError}</small>}
+                      </div>
+                      <div className="flex flex-col items-end gap-1.5">
+                        {anyConnected && (
+                          <span className={cn(typeClass("body"), "tabular-nums text-muted-foreground")} aria-label="今日用量概览">
+                            {state?.today
+                              ? <>近 24 小时花了 <strong className="text-foreground" style={{ fontVariationSettings: fontWeights.semibold }}>¥{state.today.costCny}</strong></>
+                              : "暂时读不到花费"}
+                          </span>
+                        )}
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            variant={state?.balance?.low ? "secondary" : "tertiary"}
+                            size="compact"
+                            trailingIcon={ArrowUpRight}
+                            disabled={busy || unavailable || !state?.workspace}
+                            onClick={() => void act("recharge")}
+                          >
+                            {rechargeLabel}
+                          </Button>
+                          {anyConnected && (
+                            <Button variant="ghost" size="compact" trailingIcon={ChevronRight} onClick={() => go("usage")}>
+                              花费明细
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    {tierAgents.length > 0 && (() => {
+                      // Same tier everywhere: say what it means once, not per assistant.
+                      const tierOf = (x: (typeof tierAgents)[number]) => x.tier || state?.catalogs?.[x.agent]?.tier;
+                      const sameTier = tierAgents.every(x => tierOf(x) === tierOf(tierAgents[0]) && !tierFeedback(x.agent));
+                      const shared = sameTier ? tierHint(tierOf(tierAgents[0]), tierAgents[0].tiers) : "";
+                      const sharedLabel = sameTier ? tierLabel(tierOf(tierAgents[0]), tierAgents[0].tiers) : "";
+                      return (
+                        <div className="flex flex-col gap-3 border-t border-border/70 px-5 py-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <h2 className={cn(typeClass("subtitle"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>速度与价格</h2>
+                            <Button variant="ghost" size="compact" trailingIcon={ArrowUpRight} disabled={busy || unavailable} onClick={() => void act("open-pricing")}>
+                              比较价格
                             </Button>
                           </div>
+                          {tierAgents.map(s => (
+                            <TierSelector
+                              key={s.agent}
+                              agent={s.agent}
+                              name={s.name}
+                              title={shortName(s.agent)}
+                              tier={tierOf(s)}
+                              tiers={s.tiers}
+                              tierLocked={s.tierLocked}
+                              tierLockReason={s.tierLockReason}
+                              hideHint={sameTier && !!shared}
+                              disabled={tierDisabled(s.agent)}
+                              feedback={tierFeedback(s.agent)}
+                              onRetry={() => switches.retry(s.agent)}
+                              recoveryDisabled={busy || unavailable}
+                              onSwitchTier={(agent, tier) => void switches.run(agent, { kind: "tier", tier })}
+                            />
+                          ))}
+                          <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>
+                            {shared ? `${sharedLabel}：${shared}。` : ""}
+                            {tierAgents.length > 1 ? "每个助手单独设置，只影响这个助手之后的花费。" : "切换只影响之后的花费。"}
+                          </p>
                         </div>
-                      </Card>
-                    </Elevated>
-                  );
-                })()}
-              </>
-            );
-          })()}
+                      );
+                    })()}
+                  </Card>
+                </Elevated>
+              )}
+            </>
+          )}
 
-          {page === "home" && state?.toolUpdates?.error && (
-            <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")} role="status">
-              {state.toolUpdates.error}
-            </p>
+          {page === "models" && (
+            <section aria-label="助手详情" className="flex flex-col gap-4">
+              <Button variant="ghost" size="compact" leadingIcon={ChevronLeft} className="-ml-2 self-start" onClick={() => go("home")}>首页</Button>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="flex size-10 items-center justify-center rounded-xl bg-surface-2 ring-1 ring-border"><BrandIcon agent={panelAgent} size={22} /></span>
+                <div className="min-w-0">
+                  <h1 className={cn(typeClass("title"), "m-0 text-[22px] leading-[30px] text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
+                    {shortName(panelAgent)}
+                  </h1>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {detailStatus?.configured ? <PayerPill s={detailStatus} state={state} detail={payerDetail} /> : (
+                      <span className={cn(typeClass("caption"), "text-muted-foreground")}>还没接上</span>
+                    )}
+                  </div>
+                </div>
+                <div className="ml-auto">
+                  <AgentTabs value={panelAgent} busy={busy || (detailTab === "models" && catalogLoading)} onChange={(a) => { setPanelAgent(a); lastCatalogKeyRef.current = ""; }} />
+                </div>
+              </div>
+              <div
+                role="tablist"
+                aria-label="助手详情"
+                className="flex items-center gap-5 border-b border-border"
+                onKeyDown={(event) => {
+                  // Arrow keys move between tabs, as in any tab list.
+                  const order: DetailTab[] = ["models", "versions", "connection"];
+                  const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+                  const index = event.key === "Home" ? 0 : event.key === "End" ? order.length - 1 : (order.indexOf(detailTab) + step + order.length) % order.length;
+                  if (!step && event.key !== "Home" && event.key !== "End") return;
+                  event.preventDefault();
+                  setDetailTab(order[index]);
+                  document.getElementById(`detail-tab-${order[index]}`)?.focus();
+                }}
+              >
+                {([["models", "模型与价格"], ["versions", "版本与组件"], ["connection", "连接与排障"]] as const).map(([tab, text]) => (
+                  <button
+                    key={tab}
+                    id={`detail-tab-${tab}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === tab}
+                    aria-controls="detail-panel"
+                    tabIndex={detailTab === tab ? 0 : -1}
+                    onClick={() => setDetailTab(tab)}
+                    className={cn(typeClass("body"), "-mb-px border-b-2 py-2 transition-colors", detailTab === tab ? "border-foreground text-foreground" : "border-transparent text-muted-foreground hover:text-foreground")}
+                    style={{ fontVariationSettings: detailTab === tab ? fontWeights.semibold : fontWeights.normal }}
+                  >
+                    {text}
+                  </button>
+                ))}
+              </div>
+              <Elevated offset={2} shadowLevel={1} className="rounded-xl">
+                <Card id="detail-panel" role="tabpanel" aria-labelledby={`detail-tab-${detailTab}`} className="rounded-xl p-0 empty:hidden">
+                  <AssistantDetail
+                    key={`${panelAgent}-${detailTab}`}
+                    {...assistantProps(detailAgent)}
+                    tab={detailTab}
+                  />
+                </Card>
+              </Elevated>
+            </section>
           )}
 
           <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">正在打开{current.title}…</p>}>
@@ -1354,15 +1669,28 @@ function DesktopShell() {
                 onRangeChange={(nextRange) => void loadUsage(nextRange)}
                 onRefresh={() => void loadUsage(usageRange)}
                 onGoHome={() => go("home")}
+                walletLabel={walletLabel}
+                modelNames={Object.fromEntries(Object.values(state?.catalogs ?? {})
+                  .flatMap(c => c?.models ?? []).filter(m => m.display_name).map(m => [m.id, m.display_name!]))}
               />
             )}
-            {page === "models" && (() => {
+            {page === "models" && detailTab === "models" && (() => {
               const panelStatus = state?.statuses?.find((s) => s.agent === panelAgent);
               return (
+                <>
+                <div className="mt-1">
+                  <h2 className={cn(typeClass("subtitle"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>本档全部模型</h2>
+                  <p className={cn(typeClass("caption"), "m-0 mt-0.5 text-muted-foreground")}>
+                    {panelAgent === "claude"
+                      ? "「设为默认」改命令行用的模型，「设为桌面默认」改桌面版用的模型。价格按每百万 Token 计。"
+                      : "「设为默认」改 Codex 用的模型。价格按每百万 Token 计。"}
+                  </p>
+                </div>
                 <ModelsPage
                   key={panelAgent}
                   agent={panelAgent}
                   catalog={state?.catalogs?.[panelAgent]}
+                  tool={state?.tools?.find(t => t.agent === panelAgent)}
                   connected={panelAgentConnected}
                   loading={catalogLoading}
                   busy={busy || unavailable}
@@ -1381,6 +1709,7 @@ function DesktopShell() {
                     void switches.run(panelAgent, { kind: "model", mode: "desktop", model, tier })
                   }
                 />
+                </>
               );
             })()}
             {page === "skills" && (
@@ -1424,16 +1753,29 @@ function DesktopShell() {
                 setMode={setMode}
                 state={state}
                 availableVersion={availableVersion}
+                availableNotes={availableUpdate?.notes}
                 clientChecking={clientChecking}
                 clientUpdating={clientUpdating}
                 installing={installing}
                 disabled={busy || unavailable}
                 reportCopied={copied === "诊断信息"}
-                onClientUpdate={() => void checkClientUpdate()}
+                onClientUpdate={() => (availableVersion ? openAvailableUpdate() : void checkClientUpdate())}
                 onToolUpdates={() => void act("check-updates")}
+                onUpdateAll={toolUpdatesReady.length ? () => void updateAll() : undefined}
                 onCopyReport={() => void copy("copy-report", "诊断信息")}
+                onSupport={state?.support ? () => void act("support") : undefined}
                 onRestore={(agent) => void act("restore", agent)}
                 onSignOut={() => void act("sign-out")}
+                workDir={state?.workDir}
+                recentDirs={recentDirs}
+                onPickWorkDir={() => void act("pick-work-dir")}
+                onSelectWorkDir={(dir) => void selectWorkDir(dir)}
+                trayPrefs={trayPrefs}
+                trayAvailable={trayAvailable}
+                onTrayPrefs={(next) => void updateTrayPrefs(next)}
+                onCopyFirstPrompt={() => void copy("copy-first-prompt", "首句提示词")}
+                firstPromptCopied={copied === "首句提示词"}
+                diagnosticsOpen={diagnosticsOpen}
               />
             )}
           </Suspense>
@@ -1489,16 +1831,17 @@ function DesktopShell() {
       <Dialog open={switchOpen} onOpenChange={setSwitchOpen}>
         <DialogContent size="sm">
           <DialogTitle>选择要切换的助手</DialogTitle>
-          <DialogDescription>通过网页授权后只更改所选助手，另一个仍使用原来的账户和余额。请在网页确认费用归属。</DialogDescription>
+          <DialogDescription>通过网页授权后只更改所选助手，另一个仍使用原来的账户和余额。请在网页确认付费账户。</DialogDescription>
           {configured.map(s => (
             <Button key={s.agent} variant="secondary" disabled={busy || installing || !!launching[s.agent]} onClick={() => {
               setSwitchOpen(false);
               void act("switch-account", s.agent);
-            }}>切换 {s.name} · {[s.workspaceLabel, s.accountLabel].filter(Boolean).join(" · ") || "费用归属待确认"}</Button>
+            }}>切换 {s.name} · {[s.workspaceLabel, s.accountLabel].filter(Boolean).join(" · ") || "付费账户待确认"}</Button>
           ))}
           <Button variant="tertiary" disabled={busy || installing || !!launching.claude || !!launching.codex} onClick={() => {
             setSwitchOpen(false);
-            setSwitchBoth(true);
+            setSwitchBoth({ before: claudePayer(), confirmed: false });
+            go("home");
             void act("switch-account", "claude");
           }}>依次切换两个助手（先授权 Claude）</Button>
         </DialogContent>

@@ -17,6 +17,7 @@ type modelPrefs struct {
 	ClaudeDesktopByTier   map[string]string `json:"claude_desktop_by_tier,omitempty"`
 	ClaudeApprovedOpus    map[string]string `json:"claude_approved_opus,omitempty"`
 	ClaudeSyncedTier      string            `json:"claude_synced_tier,omitempty"`
+	ClaudeGUIIssue        string            `json:"claude_gui_issue,omitempty"`
 	ClaudeGUIPending      bool              `json:"claude_gui_pending,omitempty"`
 	ClaudeMode            string            `json:"claude_mode,omitempty"`  // "" | "native" | "cn"
 	ClaudeModel           string            `json:"claude_model,omitempty"` // explicit selected model ID
@@ -55,6 +56,7 @@ func loadConnectionModelPrefs(agent, origin, secret string) modelPrefs {
 		p.ClaudeDesktopByTier = nil
 		p.ClaudeSyncedTier = ""
 		p.ClaudeGUIPending = false
+		p.ClaudeGUIIssue = ""
 		p.ClaudeTierUnconfirmed = false
 	}
 	p.ClaudeApprovedOpus = nil // Unscoped confirmations have no billing identity.
@@ -311,6 +313,7 @@ func decorateCatalogWithPrefs(agent string, cat *DesktopCatalogPayload, prefs mo
 		sel := resolveClaudeSelection(cat, prefs)
 		cat.DesktopModel = claudeDesktopCatalog(cat, prefs.ClaudeDesktopByTier[cat.Tier]).DefaultModel
 		cat.GUIModelPending = prefs.ClaudeGUIPending
+		cat.GUIModelIssue = prefs.ClaudeGUIIssue
 		cat.ClaudeMode = sel.mode
 		cat.ActiveModel = sel.activeModel
 		return

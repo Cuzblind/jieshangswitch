@@ -261,7 +261,7 @@ const MenuItem = forwardRef<HTMLDivElement, MenuItemProps>(
                   : "text-destructive/80"
                 : isActive || checked
                   ? "text-foreground"
-                  : "text-muted-foreground"
+                  : "text-foreground/85"
             )}
             style={{
               fontVariationSettings: checked

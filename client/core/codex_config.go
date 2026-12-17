@@ -47,16 +47,41 @@ func parseCodex(text string) (codexDocument, error) {
 	root := true
 	blockStart := -1
 	blockProvider := false
+	tailStart := -1
 	for p.NextExpression() {
 		n := p.Expression()
 		switch n.Kind {
 		case unstable.Table, unstable.ArrayTable:
 			root = false
-			if blockStart >= 0 {
+			if blockStart >= 0 && tailStart < 0 {
 				key := n.Key()
-				matches := n.Kind == unstable.Table && key.Next() && string(key.Node().Data) == "model_providers" &&
+				if !key.Next() {
+					return doc, ErrConfigUnreadable
+				}
+				if blockProvider {
+					// Codex inserts new tables before trailing comments, including
+					// our end marker. Only the provider belongs to this installer.
+					// Refuse ambiguous markers around an incomplete provider.
+					providers, _ := doc.root["model_providers"].(map[string]any)
+					relay, _ := providers[ProviderID].(map[string]any)
+					if relay["env_key"] != CodexEnvName || relay["wire_api"] != "responses" {
+						return doc, ErrConfigUnreadable
+					}
+					tailStart = lineStart(text, int(key.Node().Raw.Offset))
+					// Keep section comments together with the user's first table.
+					for tailStart > blockStart {
+						prev := lineStart(text, tailStart-1)
+						line := strings.TrimSpace(text[prev:tailStart])
+						if line != "" && !strings.HasPrefix(line, "#") {
+							break
+						}
+						tailStart = prev
+					}
+					continue
+				}
+				matches := n.Kind == unstable.Table && string(key.Node().Data) == "model_providers" &&
 					key.Next() && string(key.Node().Data) == ProviderID && !key.Next()
-				if blockProvider || !matches {
+				if !matches {
 					return doc, ErrConfigUnreadable
 				}
 				blockProvider = true
@@ -74,6 +99,9 @@ func parseCodex(text string) (codexDocument, error) {
 						return doc, ErrConfigUnreadable
 					}
 					doc.block = &textEdit{start: blockStart, end: lineEnd(text, int(n.Raw.Offset))}
+					if tailStart >= 0 {
+						doc.block.text = text[tailStart:lineStart(text, int(n.Raw.Offset))]
+					}
 					blockStart = -1
 				}
 			}

@@ -85,5 +85,5 @@ func (m *toolManager) workspaceHintAfterInstall(agent string, progress func(stri
 	if !status.canEnablePlatform() {
 		return
 	}
-	progress("如需 Claude 工作区，可稍后在首页手动启用组件。")
+	progress("如需 Claude 工作区，可稍后在 Claude 的「版本与组件」中启用。")
 }

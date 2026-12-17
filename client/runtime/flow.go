@@ -48,6 +48,7 @@ type Env struct {
 	InvalidateTools     func(string)
 	WorkspaceCheck      func(context.Context, bool, bool) error
 	CheckToolUpdates    func(context.Context) error
+	inspectRuntime      func(context.Context)
 	InstallDiagnostics  func(agent string) string
 	SyncGUIModels       func(agent, origin, secret string, cat *DesktopCatalogPayload) error
 	LaunchGUI           func(agent, secret, origin string) error
@@ -407,15 +408,18 @@ func (a *App) writeDesktopCatalog(agent, secret string, cat *DesktopCatalogPaylo
 func (a *App) syncClaudeGUI(secret string, snapshot, gui *DesktopCatalogPayload, prefs *modelPrefs, persist bool, opts guiWriteOptions) error {
 	err := a.syncGUIModels("claude", secret, gui, opts)
 	snapshot.GUIModelPending = err != nil
+	snapshot.GUIModelIssue = guiIssueCode(err)
 	snapshot.GUIModelSynced = err == nil && gui.Enabled && gui.DefaultModel != ""
 	syncedTier := ""
 	if snapshot.GUIModelSynced {
 		syncedTier = snapshot.Tier
 	}
-	changed := prefs.scopeChanged || prefs.ClaudeTierUnconfirmed || prefs.ClaudeGUIPending != snapshot.GUIModelPending || prefs.ClaudeSyncedTier != syncedTier
+	changed := prefs.scopeChanged || prefs.ClaudeTierUnconfirmed || prefs.ClaudeGUIPending != snapshot.GUIModelPending ||
+		prefs.ClaudeGUIIssue != snapshot.GUIModelIssue || prefs.ClaudeSyncedTier != syncedTier
 	prefs.ClaudeTierUnconfirmed = false
 	prefs.ClaudeSyncedTier = syncedTier
 	prefs.ClaudeGUIPending = snapshot.GUIModelPending
+	prefs.ClaudeGUIIssue = snapshot.GUIModelIssue
 	if persist && changed {
 		if saveErr := saveModelPrefs(*prefs); saveErr != nil {
 			return saveErr
@@ -431,7 +435,7 @@ func (a *App) syncGUIModels(agent, secret string, cat *DesktopCatalogPayload, op
 	if a.env.SyncGUIModels != nil {
 		err = a.env.SyncGUIModels(agent, a.origin, secret, cat)
 	} else {
-		err = configureDesktopProfile(agent, a.origin, secret, cat, a.env.guiRunning, opts)
+		err = configureDesktopProfile(agent, a.origin, secret, cat, a.env.guiBusy, opts)
 	}
 	if err == nil {
 		return nil
@@ -457,6 +461,29 @@ func guiSyncError(err error) error {
 		}
 	}
 	return nil
+}
+
+// Persist a bounded reason only. Raw OS errors can include private paths.
+func guiIssueCode(err error) string {
+	var conflict *guiSwitchRequest
+	switch {
+	case err == nil:
+		return ""
+	case errors.As(err, &conflict):
+		return "switch"
+	case errors.Is(err, errGUIInUse):
+		return "running"
+	case errors.Is(err, errGUIManaged):
+		return "managed"
+	case errors.Is(err, errGUIAmbiguous):
+		return "ambiguous"
+	case errors.Is(err, errGUIUnsafe):
+		return "path"
+	case errors.Is(err, errGUIChanged):
+		return "changed"
+	default:
+		return "config"
+	}
 }
 
 func guiSyncIncomplete(err error) bool {
@@ -539,7 +566,7 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 		if codexNeedsReplacement(cat, *prefs) {
 			cat.ActiveModel = prefs.CodexModel
 			cat.NeedsReplacement = true
-			return "当前线路的 GLM 暂不支持 Codex，请在可用模型中选择替代模型。", nil
+			return "当前线路的 GLM 暂不支持 Codex，请在 Codex 的「模型与价格」中选择替代模型。", nil
 		}
 		targetModel := cat.DefaultModel
 		forceModel := false
@@ -837,6 +864,11 @@ func classifyChatProbeFailure(status int, raw []byte) error {
 	if status != http.StatusOK {
 		_ = json.Unmarshal(raw, &detail)
 	}
+	if status == http.StatusBadRequest {
+		if match := modelVersionError.FindStringSubmatch(detail.Error.Message); match != nil {
+			return fmt.Errorf("%s %s 低于这个模型要求的 %s。请更新对应的桌面版或命令行，再新建会话。", match[1], match[2], match[3])
+		}
+	}
 	if detail.Error.Code == "BALANCE_LOW" || detail.Error.Type == "BALANCE_LOW" {
 		if strings.HasPrefix(detail.Error.Message, "接上AI：") {
 			return errors.New(detail.Error.Message)
@@ -844,7 +876,7 @@ func classifyChatProbeFailure(status int, raw []byte) error {
 		return errors.New("账户可用余额不足以开始本次请求")
 	}
 	if status == http.StatusPaymentRequired || (status == http.StatusForbidden && (strings.Contains(lower, "insufficient_user_quota") || strings.Contains(lower, "余额"))) {
-		return errors.New("账户余额不足，请先点击左下角「去网页充值」")
+		return errors.New("账户余额不足，请先点首页余额旁的「充值」")
 	}
 	if status == http.StatusTooManyRequests || status >= 500 {
 		return errors.New("当前线路暂时拥挤或上游异常，可切换到其他线路后再试")

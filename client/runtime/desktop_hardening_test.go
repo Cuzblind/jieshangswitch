@@ -249,7 +249,7 @@ func TestDesktopConnectWaitsForColdGUIInspection(t *testing.T) {
 			}
 			app.setView(View{Screen: "success", Agent: "claude"})
 			done := make(chan struct{})
-			go func() { app.finishDesktopConnection("claude"); close(done) }()
+			go func() { app.finishDesktopConnection("claude", false); close(done) }()
 			waitDesktopRead(t, waiting)
 			inspected.Store(true)
 			resume()

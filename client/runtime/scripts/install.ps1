@@ -592,6 +592,7 @@ function Edit-CodexText([string]$Text, [switch]$Clear, [string]$Base, [string]$M
   $inRoot = $true
   $inBlock = $false
   $blockSeen = $blockProvider = $false
+  $relayEnv = $relayWire = $preserveTail = $false
   $changed = $false
   $lines = New-Object System.Collections.Generic.List[object]
   $keys = @{}
@@ -643,16 +644,28 @@ function Edit-CodexText([string]$Text, [switch]$Clear, [string]$Base, [string]$M
         $inRoot = $false
         if ($depth -or $quote -or $statement -notmatch '\][ \t]*$') { throw 'config-unreadable' }
         if ($inBlock) {
-          if ($blockProvider -or $statement -cnotmatch '^[ \t]*\[[ \t]*(?:model_providers|"model_providers"|''model_providers'')[ \t]*\.[ \t]*(?:jieshangai|"jieshangai"|''jieshangai'')[ \t]*\][ \t]*$') {
-            throw 'config-unreadable'
+          $isProvider = $statement -cmatch '^[ \t]*\[[ \t]*(?:model_providers|"model_providers"|''model_providers'')[ \t]*\.[ \t]*(?:jieshangai|"jieshangai"|''jieshangai'')[ \t]*\][ \t]*$'
+          if (-not $blockProvider) {
+            if (-not $isProvider) { throw 'config-unreadable' }
+            $blockProvider = $true
+          } else {
+            # Codex can insert user tables before the trailing end marker.
+            if ($isProvider -or -not ($relayEnv -and $relayWire)) { throw 'config-unreadable' }
+            $preserveTail = $true
           }
-          $blockProvider = $true
         }
       } elseif ($statement -notmatch '^[ \t]*$' -and (($inBlock -and -not $blockProvider) -or $statement -notmatch '=[ \t]*[^ \t]')) {
         throw 'config-unreadable'
       }
     }
-    if ($inBlock) { continue }
+    if ($inBlock -and -not $preserveTail) {
+      if ($top -and $blockProvider) {
+        if ($relayEnv -and $relayWire -and -not $statement.Trim()) { $lines.Add($raw) }
+        if ($statement -cmatch '^[ \t]*env_key[ \t]*=[ \t]*"JIESHANGAI_CODEX_KEY"[ \t]*$') { $relayEnv = $true }
+        if ($statement -cmatch '^[ \t]*wire_api[ \t]*=[ \t]*"responses"[ \t]*$') { $relayWire = $true }
+      }
+      continue
+    }
     if ($top -and $inRoot) {
       $m = [regex]::Match($raw, '^[ \t]*(?<key>[a-z_]+|"[a-z_]+"|''[a-z_]+'')[ \t]*=[ \t]*')
       if ($m.Success) {

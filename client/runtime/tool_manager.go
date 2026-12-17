@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,8 @@ type ToolStatus struct {
 	GUIExternal     bool             `json:"guiExternal,omitempty"`
 	CLIVersion      string           `json:"cliVersion,omitempty"`
 	GUIVersion      string           `json:"guiVersion,omitempty"`
+	RuntimeVersion  string           `json:"runtimeVersion,omitempty"`
+	RuntimeAt       string           `json:"runtimeAt,omitempty"`
 	LatestCLI       string           `json:"latestCli,omitempty"`
 	LatestGUI       string           `json:"latestGui,omitempty"`
 	GUIAvailable    bool             `json:"guiAvailable"`
@@ -42,6 +45,8 @@ type toolManager struct {
 	origin             string
 	download           *toolDownloader
 	mu                 sync.Mutex
+	latestMu           sync.Mutex
+	runtimeMu          sync.Mutex
 	workspaceMu        sync.Mutex
 	inspectionMu       sync.Mutex
 	nodeMu             sync.Mutex
@@ -156,9 +161,7 @@ func (m *toolManager) snapshot() []ToolStatus {
 		s := &out[i]
 		// Only advertise one-click updates for components we actually manage;
 		// system-installed apps (/Applications) or external CLIs cannot be replaced in-place.
-		cliUpdatable := s.CLIVersion != "" && !s.CLIExternal && newerVersion(s.LatestCLI, s.CLIVersion)
-		guiUpdatable := s.GUIVersion != "" && !s.GUIExternal && newerVersion(s.LatestGUI, s.GUIVersion)
-		s.UpdateAvailable = cliUpdatable || guiUpdatable
+		s.UpdateAvailable = s.updatable("cli") || s.updatable("gui")
 	}
 	return out
 }
@@ -226,14 +229,23 @@ func (m *toolManager) cliReady(agent string) bool {
 }
 
 func (m *toolManager) cliReadyContext(ctx context.Context, agent string) bool {
+	return m.inspectCLI(ctx, agent, false)
+}
+
+func (m *toolManager) inspectCLI(ctx context.Context, agent string, force bool) bool {
 	m.mu.Lock()
 	for {
 		s := m.states[agent]
-		if ctx.Err() != nil || freshToolProbe(m.probed[agent]) {
+		if ctx.Err() != nil || !force && freshToolProbe(m.probed[agent]) {
 			m.mu.Unlock()
 			return s.CLIInstalled
 		}
 		wait, running := m.probing[agent]
+		// A forced background verification must not hold up a launch.
+		if running && !force && s.CLIInstalled && m.entries[agent].Program != "" {
+			m.mu.Unlock()
+			return true
+		}
 		if !running {
 			break
 		}
@@ -258,7 +270,7 @@ func (m *toolManager) cliReadyContext(ctx context.Context, agent string) bool {
 	if m.probeCLI != nil {
 		e, result = m.probeCLI(agent)
 	} else {
-		e, result = m.probeCLIProcess(ctx, agent)
+		e, result = m.readCLIVersion(ctx, agent, force)
 	}
 	elapsed := time.Since(started)
 
@@ -333,12 +345,14 @@ func (m *toolManager) saveInspection(agent string) {
 // recordLatest keeps the newest versions seen and stores them, so the update
 // button survives a restart. Empty values (source unreachable) keep the old ones.
 func (m *toolManager) recordLatest(agent, cli, gui string) {
+	m.latestMu.Lock()
+	defer m.latestMu.Unlock()
 	m.mu.Lock()
 	s := m.states[agent]
-	if cli != "" {
+	if newerVersion(cli, s.LatestCLI) {
 		s.LatestCLI = cli
 	}
-	if gui != "" {
+	if newerVersion(gui, s.LatestGUI) {
 		s.LatestGUI = gui
 	}
 	m.states[agent] = s
@@ -368,12 +382,21 @@ func (m *toolManager) forgetGUIProbe(agent string) {
 	m.mu.Unlock()
 }
 
-// probeCLIProcess finds the CLI and runs `--version`; it does not touch state.
-func (m *toolManager) probeCLIProcess(ctx context.Context, agent string) (toolEntry, cliProbe) {
+var cliVersionPattern = regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?`)
+
+func (m *toolManager) readCLIVersion(ctx context.Context, agent string, force bool) (toolEntry, cliProbe) {
 	e, ok := m.readEntry(agent)
 	// Our own install recorded the version it verified; its program still exists.
-	if ok && e.Version != "" {
+	if !force && ok && e.Version != "" {
 		if st, err := os.Stat(e.Program); err == nil && !st.IsDir() {
+			// Do not regress to an old installation receipt after a live
+			// --version check of the same managed executable and arguments.
+			m.mu.Lock()
+			cached := m.entries[agent]
+			m.mu.Unlock()
+			if cached.Program == e.Program && slices.Equal(cached.Args, e.Args) && cached.Version != "" {
+				e.Version = cached.Version
+			}
 			return e, cliFound
 		}
 	}
@@ -405,13 +428,16 @@ func (m *toolManager) probeCLIProcess(ctx context.Context, agent string) (toolEn
 	defer cancel()
 	out, err := runToolCommand(ctx, e.Program, append(append([]string{}, e.Args...), "--version"), m.environment(), false)
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || force && !errors.Is(err, os.ErrNotExist) {
 			return e, cliUnknown
 		}
 		return e, cliMissing
 	}
-	v := regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?`).FindString(out)
+	v := cliVersionPattern.FindString(out)
 	if v == "" {
+		if force {
+			return e, cliUnknown
+		}
 		return e, cliMissing
 	}
 	if len(v) > 100 {
@@ -707,11 +733,11 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	if err != nil {
 		return err
 	}
-	if update && !newerVersion(release.Version, m.state(agent).CLIVersion) {
-		return nil
+	if update && (!newerVersion(release.Version, m.state(agent).CLIVersion) || newerVersion(m.state(agent).LatestCLI, release.Version)) {
+		return errors.New("下载源未提供目标版本，已保留当前命令行")
 	}
 	if update {
-		if _, owned := m.readEntry(agent); !owned && m.cliReadyContext(ctx, agent) {
+		if _, owned := m.readEntry(agent); !owned {
 			return errors.New("这个命令行由其他安装器管理，请使用原渠道更新")
 		}
 	}
@@ -781,6 +807,9 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	if verifyErr != nil {
 		return processFailure("verify", usedSource, verifyOut, verifyErr)
 	}
+	if cliVersionPattern.FindString(verifyOut) != release.Version {
+		return errors.New("命令行版本校验失败，已保留当前安装")
+	}
 	if update && !m.isolate && running(agent) {
 		return errors.New("命令行正在运行，请保存任务并关闭后重试更新")
 	}
@@ -799,8 +828,10 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 		return err
 	}
 	entry.Version = release.Version
-	b, _ := json.Marshal(entry)
-	if err = writePrivateFile(m.receipt(agent), b); err != nil {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err = m.activateCLI(agent, entry); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -818,8 +849,9 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	m.probed[agent] = time.Now()
 	m.mu.Unlock()
 	m.saveInspection(agent)
-	if err := m.writeLauncher(agent, entry); err != nil {
-		return err
+	// A version update replaces the shim in place. Leave PATH untouched.
+	if update {
+		return nil
 	}
 	progress("正在设置命令行全局 PATH……")
 	if err := ensurePersistentToolPath(); err != nil {
@@ -859,6 +891,28 @@ func npmEntry(prefix, node, agent, goos string) (toolEntry, error) {
 	}
 	return toolEntry{Program: p}, nil
 }
+
+// Do not publish a new in-memory version unless both the launch shim and
+// its receipt are ready. A locked shim must leave the old launcher intact.
+func (m *toolManager) activateCLI(agent string, entry toolEntry) error {
+	path := m.receipt(agent)
+	old, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	next, _ := json.Marshal(entry)
+	if err = writePrivateFile(path, next); err != nil {
+		return err
+	}
+	if err = m.writeLauncher(agent, entry); err != nil {
+		if old == nil {
+			return errors.Join(err, os.Remove(path))
+		}
+		return errors.Join(err, writePrivateFile(path, old))
+	}
+	return nil
+}
+
 func (m *toolManager) writeLauncher(agent string, e toolEntry) error {
 	d := filepath.Join(m.root, "bin")
 	if err := os.MkdirAll(d, 0700); err != nil {
@@ -888,7 +942,16 @@ func (m *toolManager) writeLauncher(agent string, e toolEntry) error {
 		}
 		line += " %*\r\n"
 	}
-	return os.WriteFile(filepath.Join(d, name), []byte(line), 0700)
+	tmp, err := os.CreateTemp(d, ".launcher-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.WriteString(line)
+	if err = errors.Join(writeErr, tmp.Chmod(0700), tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(d, name))
 }
 
 // metadata text has the same fixed host/redirect policy as binary transfers.

@@ -31,6 +31,8 @@ var uiFS embed.FS
 // View is what the page renders. Only user-facing copy lives here: never
 // secrets, origins, paths or raw errors.
 type View struct {
+	claudeImport  *claudeImport // private, scoped to the current import prompt
+	ClaudeLaunch  string        `json:"claudeLaunch,omitempty"`
 	restoreTarget *restoreTarget
 	guiSwitch     *guiSwitchRequest // private authorization challenge, never serialized
 	Screen        string            `json:"screen"`
@@ -344,9 +346,15 @@ func (a *App) snapshot() snapshot {
 
 func (a *App) setView(v View) {
 	a.mu.Lock()
-	a.cancelPickerLocked()
+	prev := a.view.claudeImport
+	a.cancelManualPickerLocked()
 	a.view = v
 	a.mu.Unlock()
+	// An explicit action can dismiss the post-install launch. The installer
+	// still owns its downloads, but the web page must not wait indefinitely.
+	if prev != nil && prev.installed != nil && prev != v.claudeImport {
+		a.progress(prev.ticket, -1, "failed", "CLIENT_NOT_RELOADED")
+	}
 }
 
 func (a *App) getView() View {
