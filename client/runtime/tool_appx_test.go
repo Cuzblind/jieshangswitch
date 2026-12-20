@@ -45,11 +45,21 @@ func runAppxFixture(t *testing.T, script string, expectedExit int) string {
 	if err != nil {
 		t.Skip("PowerShell is unavailable")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	timeout := 20 * time.Second
+	if runtime.GOOS == "windows" && runtime.GOARCH == "arm64" {
+		// Windows PowerShell can take over 20 seconds to start on ARM64 CI.
+		// Keep this allowance local to the isolated script fixtures.
+		timeout = time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.Env = append(os.Environ(), "POWERSHELL_TELEMETRY_OPTOUT=1", "POWERSHELL_UPDATECHECK=Off", "JIESHANGAI_MSIX=mock-only")
 	out, err := cmd.CombinedOutput()
+	// Killing a timed-out process can also produce the expected exit code 1.
+	if ctx.Err() != nil {
+		t.Fatalf("%s fixture stopped after %s: %v", shell, timeout, ctx.Err())
+	}
 	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != expectedExit {
 		t.Fatalf("unexpected script result: %v, %s", err, out)
 	}
