@@ -123,7 +123,6 @@ function goWireType(rawType) {
     DesktopClaudeSlots: "ClaudeSlots",
     UsageBilling: "{}",
     workspaceStatus: "{}",
-    ComponentStatus: "{}",
     InstallFailure: "{}",
   }[type] ?? type;
 }
@@ -179,12 +178,11 @@ function crossCheckNestedDtos(ts, tsState) {
     refinements: { agent: "Agent" }, rendererOptional: ["inspected", "guiInspected"],
   });
   checkObject(runtime("workspace.go"), "workspaceStatus", tools, "workspace");
-  for (const component of ["cliInstall", "guiInstall"]) {
-    const status = checkObject(toolFailure, "ComponentStatus", tools, component, {
-      rendererOptional: ["phase", "message"], wireOnly: ["updatedAt"],
-    });
-    checkObject(toolFailure, "InstallFailure", status, "failure", { rendererOptional: ["retryable"], wireOnly: ["stage", "source", "detail"] });
-  }
+  const status = tsFields(ts, "ComponentStatus");
+  crossCheckDto(toolFailure, "ComponentStatus", ts, "ComponentStatus", status, {
+    refinements: { operation: '"install" | "update"' }, rendererOptional: ["phase", "message", "updatedAt"],
+  });
+  checkObject(toolFailure, "InstallFailure", status, "failure", { rendererOptional: ["retryable"], wireOnly: ["stage", "source", "detail"] });
 }
 
 function crossCheckActions(policy, native, ts, go, goApp) {
@@ -200,7 +198,7 @@ function crossCheckActions(policy, native, ts, go, goApp) {
     equal(policy.file, `Action::${variant} wire name`, name, serdeName);
   }
   const rustNames = [...nameByVariant.values()];
-  equal(policy.file, "Action count", rustNames.length, 56);
+  equal(policy.file, "Action count", rustNames.length, 57);
   const tsUnion = requireMatch(ts, /export type Action\s*=([^;]+);/, "Action");
   sameNames(ts.file, "Action", strings(tsUnion[1]), rustNames, policy.file);
   const clipboard = ["copy-qq", "copy-email", "copy-report", "copy-first-prompt"];

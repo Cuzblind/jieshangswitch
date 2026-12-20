@@ -58,6 +58,7 @@ type BackupEntry struct {
 }
 
 type manifest struct {
+	writes       *configWrites
 	path         string
 	root         string
 	exists       bool
@@ -67,7 +68,9 @@ type manifest struct {
 
 func (p Paths) manifestPath() string { return filepath.Join(p.Dir(), manifestName) }
 
-func (p Paths) loadManifest() (*manifest, error) {
+func (p Paths) loadManifest() (*manifest, error) { return p.loadManifestFor("") }
+
+func (p Paths) loadManifestFor(agent string) (*manifest, error) {
 	if err := checkContainedFile(p.Root, ".jieshangai/"+manifestName); err != nil {
 		return nil, err
 	}
@@ -101,7 +104,7 @@ func (p Paths) loadManifest() (*manifest, error) {
 			}
 			return strings.ToLower(s)
 		}
-		path, err := resolveManagedPath(m.root, f[0])
+		path, err := managedPathFor(m.root, f[0], agent)
 		if err != nil {
 			return nil, err
 		}
@@ -171,7 +174,7 @@ func (m *manifest) save() error {
 		}
 		b.WriteString(k + "\t" + had + "\t" + dash(e.Original) + "\t" + dash(e.Written) + "\n")
 	}
-	return atomicWrite(m.path, []byte(b.String()), 0o600)
+	return m.writes.write(m.path, []byte(b.String()), 0o600)
 }
 
 // backupOnce mirrors backup_once in install.sh.
@@ -195,7 +198,11 @@ func (m *manifest) backupOnce(path string) error {
 		}
 		e.HadOriginal, e.Original = true, h
 	} else if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {
-		if err := copyFile(path, bak, st.Mode().Perm()); err != nil {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := m.writes.write(bak, b, st.Mode().Perm()); err != nil {
 			return err
 		}
 		h, err := fileHash(bak)
@@ -208,6 +215,19 @@ func (m *manifest) backupOnce(path string) error {
 	}
 	m.Files[k] = e
 	return m.save()
+}
+
+// A model refresh can carry project trust, MCP servers or manual shell
+// changes forward. Keep the last known clean fingerprint so restore still
+// warns and saves the edited file, including after subsequent refreshes.
+func (m *manifest) recordCodexUpdate(path, previous, next string) error {
+	if e := m.Files[m.key(path)]; e != nil && e.Written != "" {
+		h := hashBytes([]byte(previous))
+		if h != e.Written && (!e.HadOriginal || h != e.Original) {
+			return nil
+		}
+	}
+	return m.recordWrite(path, []byte(next))
 }
 
 // recordWrite mirrors record_write in install.sh.
@@ -249,19 +269,28 @@ func (r RestoreReport) Message() string {
 }
 
 // EditedSinceWrite lists tracked files the user changed after our last write.
-func (p Paths) EditedSinceWrite() ([]string, error) {
+func (p Paths) EditedSinceWrite() ([]string, error) { return p.EditedForAgent("") }
+
+// EditedForAgent inspects only the restore scope selected in the client.
+func (p Paths) EditedForAgent(agent string) ([]string, error) {
+	if agent != "" && agent != "codex" && agent != "claude" {
+		return nil, ErrBadInput
+	}
 	configMu.Lock()
 	defer configMu.Unlock()
-	m, err := p.loadManifest()
+	m, err := p.loadManifestFor(agent)
 	if err != nil {
 		return nil, err
 	}
-	return m.edited(), nil
+	return m.edited(agent), nil
 }
 
-func (m *manifest) edited() []string {
+func (m *manifest) edited(agent string) []string {
 	var out []string
 	for _, k := range m.keys() {
+		if !inRestoreScope(k, agent) {
+			continue
+		}
 		e := m.Files[k]
 		if e.Written == "" {
 			if k == claudeKey || k == codexKey {
@@ -308,7 +337,7 @@ func (p Paths) restore(o RestoreOpts, agent string) (RestoreReport, error) {
 	configMu.Lock()
 	defer configMu.Unlock()
 	var r RestoreReport
-	m, err := p.loadManifest()
+	m, err := p.loadManifestFor(agent)
 	if err != nil {
 		return r, err
 	}
@@ -321,11 +350,11 @@ func (p Paths) restore(o RestoreOpts, agent string) (RestoreReport, error) {
 			}
 		}
 	}
-	r.Edited = m.edited()
+	r.Edited = m.edited(agent)
 	if len(r.Edited) > 0 && !o.Confirm {
 		return r, ErrNeedsConfirm
 	}
-	if err := p.checkCleanupPaths(); err != nil {
+	if err := p.checkCleanupPaths(agent); err != nil {
 		return r, err
 	}
 	backups := make(map[string]originalBackup)
@@ -416,7 +445,7 @@ func (p Paths) restore(o RestoreOpts, agent string) (RestoreReport, error) {
 }
 
 func (p Paths) saveRecoveryCopy(name string, data []byte) (string, error) {
-	copyFile, err := os.CreateTemp(p.Dir(), name+".recovery.*")
+	copyFile, err := CreatePrivateTemp(p.Dir(), name+".recovery.")
 	if err != nil {
 		return "", err
 	}
@@ -500,12 +529,4 @@ func fileHash(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func copyFile(src, dst string, mode os.FileMode) error {
-	b, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	return atomicWrite(dst, b, mode)
 }

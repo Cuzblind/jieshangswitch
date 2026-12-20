@@ -102,6 +102,10 @@ func (r *remoteRange) ReadAt(p []byte, off int64) (int, error) {
 // and applies the install-time identity rules so a foreign package is never
 // offered as an update.
 func (d *toolDownloader) remoteMSIXVersion(ctx context.Context, raw, agent, arch string) (string, error) {
+	return d.remoteMSIXVersionFor(ctx, raw, agent, arch, guiInfo{})
+}
+
+func (d *toolDownloader) remoteMSIXVersionFor(ctx context.Context, raw, agent, arch string, current guiInfo) (string, error) {
 	if !d.allow(raw) {
 		return "", errors.New("download source rejected")
 	}
@@ -123,6 +127,11 @@ func (d *toolDownloader) remoteMSIXVersion(ctx context.Context, raw, agent, arch
 	}
 	if err = checkMSIXIdentity(identity, agent, arch); err != nil {
 		return "", err
+	}
+	if current.PackageName != "" {
+		if err = checkAppxChannel(current, identity); err != nil {
+			return "", err
+		}
 	}
 	if identity.Version == "" {
 		return "", errors.New("桌面版安装包缺少版本信息")

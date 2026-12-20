@@ -46,7 +46,7 @@ func (a *App) pauseClaudeImport(ticket string) bool {
 		button = "已退出，继续导入"
 	case !installed && a.env.ToolSnapshot != nil:
 		for _, tool := range a.env.ToolSnapshot() {
-			if tool.Agent == "claude" && tool.GUIAvailable && !tool.GUIInspected {
+			if tool.Agent == "claude" && tool.GUIAvailable && (!tool.GUIInspected || tool.GUIProbeFailed) {
 				issue = errors.New("Windows 暂时无法确认 Claude 桌面版的安装状态，请稍后重试。")
 			}
 		}

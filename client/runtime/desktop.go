@@ -103,6 +103,7 @@ func DesktopEnv() (Env, error) {
 	e.FindCLI, e.FindCLIContext = tools.cliReady, tools.cliReadyContext
 	e.InspectToolsContext, e.InvalidateTools = tools.inspectContext, tools.invalidateProbes
 	e.inspectGUIContext = tools.refreshGUI
+	e.registration = tools.checkRegistration
 	e.InstallDesktop = tools.install
 	e.InstallCLI = func(agent string) error { return tools.installCLI(context.Background(), agent, false, func(string) {}) }
 	e.ToolSnapshot, e.InspectTools, e.CheckToolUpdates = tools.snapshot, tools.inspect, tools.checkUpdates
@@ -115,6 +116,9 @@ func DesktopEnv() (Env, error) {
 	e.Edited = func() bool { return editedSinceWrite() || desktopGUIEdited() }
 	e.Restore = func(confirm bool) (bool, error) {
 		if _, err := readGUIBackups(); err != nil {
+			return false, err
+		}
+		if _, _, err := onboardingRestoreState(); err != nil {
 			return false, err
 		}
 		used, err := engineRestore(confirm)
@@ -597,7 +601,7 @@ func (a *App) launchDesktop(r DesktopRequest, flow *claudeImport) error {
 			return nil
 		}
 		if a.env.GOOS == "windows" && errors.Is(err, errGUIStartItemMissing) {
-			a.setView(View{Screen: "notice", Agent: r.Agent, Line: err.Error(), Button: "打开 Windows 应用设置", Action: "open-app-repair"})
+			a.setView(View{Screen: "notice", Agent: r.Agent, Line: "Windows 没能打开桌面版的启动项，原有设置已保留。", Button: "检查启动项", Action: "check-registration"})
 			return nil
 		}
 		return err
@@ -640,6 +644,20 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 				if tool.Agent != r.Agent {
 					continue
 				}
+				// A stale retry button must not start an all-component install
+				// (or resync the connection) over an existing installation.
+				if tool.GUIInstalled && tool.CLIInstalled {
+					a.refreshRuntimeEvidence()
+					a.setView(View{Screen: "home", Agent: r.Agent, Notice: "已检测到桌面版和命令行，无需重复安装。请先尝试打开，或单独检查桌面版。"})
+					return nil
+				}
+				if tool.GUIProbeFailed {
+					if tool.CLIInstalled {
+						return errGUIProbe
+					}
+					component = "cli"
+					continue
+				}
 				if tool.GUIInstalled && !tool.CLIInstalled {
 					component = "cli"
 				}
@@ -659,6 +677,14 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		if r.Mode == "guide-gui" {
 			if r.Agent == "claude" {
+				if a.env.GOOS == "windows" && a.env.ToolSnapshot != nil {
+					for _, tool := range a.env.ToolSnapshot() {
+						c := tool.GUIInstall
+						if tool.Agent == r.Agent && c != nil && c.Source == "msstore" && c.Failure != nil && c.Failure.Code == "channel" {
+							return a.env.Open("https://apps.microsoft.com/detail/9p6k58ths811")
+						}
+					}
+				}
 				return a.env.Open("https://claude.com/download")
 			}
 			return a.env.Open("https://chatgpt.com/download/")
@@ -670,15 +696,33 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if a.env.ToolSnapshot != nil {
 			for _, tool := range a.env.ToolSnapshot() {
 				if tool.Agent == r.Agent {
+					if tool.GUIProbeFailed && r.Mode == "gui" {
+						return errGUIProbe
+					}
 					checkCLI = r.Mode != "gui" && tool.updatable("cli")
 					checkGUI = r.Mode != "cli" && tool.updatable("gui")
+					if r.Mode == "" && tool.needsGUIRecheck() {
+						checkGUI = false
+						if !checkCLI {
+							return errors.New("上次桌面版安装未完成，请先检查本机状态，再单独重试桌面版")
+						}
+					}
 				}
 			}
 		}
 		if !checkCLI && !checkGUI {
 			return errors.New("没有可直接更新的组件，请重新检查更新")
 		}
-		if checkCLI && a.env.Running(r.Agent) || checkGUI && a.env.guiBusy(r.Agent) {
+		if checkGUI {
+			running, err := a.env.guiProcessState(r.Agent)
+			if err != nil {
+				return errGUIProbe
+			}
+			if running {
+				return errors.New("请先保存任务并关闭这个助手，再更新")
+			}
+		}
+		if checkCLI && a.env.Running(r.Agent) {
 			return errors.New("请先保存任务并关闭这个助手，再更新")
 		}
 		a.setView(View{Screen: "home"})
@@ -918,11 +962,22 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			return errors.New("此操作仅适用于 Windows 上的 Claude 桌面版")
 		}
 		return a.env.WorkspaceCheck(context.Background(), r.Action == "enable-workspace", r.Action == "check-workspace")
+	case "check-registration":
+		return a.desktopRegistration(r)
 	case "open-app-repair":
 		if a.env.GOOS != "windows" {
 			return errors.New("此操作仅适用于 Windows")
 		}
-		return a.env.Open("ms-settings:appsfeatures")
+		if err := a.env.Open("ms-settings:appsfeatures"); err != nil {
+			return err
+		}
+		// Do not reopen the old repair prompt when returning from Settings.
+		a.mu.Lock()
+		if a.view.Action == r.Action && a.view.Agent == r.Agent && a.view.Screen == "notice" {
+			a.view = View{Screen: "home"}
+		}
+		a.mu.Unlock()
+		return nil
 	case "launch-gui":
 		var flow *claudeImport
 		if v := a.getView(); r.Confirm && v.Screen == "confirm" && v.Action == r.Action && v.Agent == r.Agent {

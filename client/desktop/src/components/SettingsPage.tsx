@@ -163,7 +163,7 @@ function DiagnosticsInspector({
             {diagnostic.assistants.map((assistant) => {
               const rows: [string, string][] = [
                 ["CLI", toolVersion(assistant.cli)],
-                ["桌面版", toolVersion(assistant.gui)],
+                ["桌面版", toolVersion(assistant.gui) + (assistant.guiRegistrationIssue ? " · 注册异常" : "")],
                 ["配置", assistant.configured === undefined ? "待检测" : assistant.configured ? "已配置" : "未配置"],
                 ["连接", connectionLabels[assistant.connection]],
               ];
@@ -206,6 +206,7 @@ export function SettingsPage({
   onSignOut,
   availableNotes,
   onUpdateAll,
+  updateAllLabel = "全部更新",
   onSupport,
   workDir,
   recentDirs = [],
@@ -224,6 +225,7 @@ export function SettingsPage({
   diagnosticsOpen?: boolean;
   availableNotes?: string;
   onUpdateAll?: () => void;
+  updateAllLabel?: string;
   onSupport?: () => void;
   workDir?: string;
   recentDirs?: string[];
@@ -342,7 +344,7 @@ export function SettingsPage({
           </Button>
           {onUpdateAll && (
             <Button className="ml-1.5" variant="secondary" size="compact" disabled={disabled || installing} onClick={onUpdateAll}>
-              全部更新
+              {updateAllLabel}
             </Button>
           )}
         </SettingRow>

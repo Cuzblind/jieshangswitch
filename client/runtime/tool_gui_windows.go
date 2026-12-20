@@ -35,16 +35,14 @@ func (m *toolManager) installAppxCurrentUser(ctx context.Context, packagePath st
 	}
 	defer os.RemoveAll(dir)
 	scriptPath := filepath.Join(dir, "install-appx.ps1")
-	ps := "$ErrorActionPreference='Stop'; Add-AppxPackage -Path $env:JIESHANGAI_MSIX -ErrorAction Stop\n"
-	if err = writePrivateFile(scriptPath, []byte(ps)); err != nil {
+	if err = writePrivateFile(scriptPath, []byte(currentUserAppxScript)); err != nil {
 		return "", err
 	}
 	env := append(m.environment(), "JIESHANGAI_MSIX="+packagePath, "JIESHANGAI_INSTALLER_PS1="+scriptPath)
 	return runToolCommand(ctx, powershell(), []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath}, env, true)
 }
 
-// Long enough for a healthy Store download; the mirror then takes over within
-// minutes where the Store CDN stalls.
+// The Store is the last fallback for new installations.
 const storeInstallTimeout = 6 * time.Minute
 
 func currentUserSID() (string, error) {
@@ -72,8 +70,7 @@ func elevatedAppxScript(msix, result, sid string) string {
 		"try {\n" +
 		"  Add-AppxPackage -Path $Msix -ErrorAction Stop\n" +
 		"} catch {\n" +
-		"  $msg = $_.Exception.Message\n" +
-		"  if ($_.Exception.HResult) { $msg += (' (0x{0:X8})' -f $_.Exception.HResult) }\n" +
+		appxCapture +
 		"  try { Add-Content -LiteralPath $Result -Value ('JIESHANGAI_APPX_ERROR: ' + $msg) } catch {}\n" +
 		"  exit 3\n" +
 		"}\n"
@@ -134,7 +131,11 @@ func (m *toolManager) installAppxElevated(ctx context.Context, packagePath, agen
 	// Keep the exit code, elapsed time, and timeout state in the existing private
 	// diagnostic stream so a dismissed or blocked UAC prompt is actionable.
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	m.diagnostic(agent, "gui", "elevation", "appx", fmt.Sprintf("elapsed_ms=%d timeout=%t\n%s", time.Since(started).Milliseconds(), timedOut, out), err)
+	detail := fmt.Sprintf("elapsed_ms=%d timeout=%t", time.Since(started).Milliseconds(), timedOut)
+	if err != nil {
+		detail += " " + processFailure("install", "appx", out, err).appxDiagnostic()
+	}
+	m.diagnostic(agent, "gui", "elevation", "appx", detail, err)
 	return out, err
 }
 
@@ -146,6 +147,8 @@ func (m *toolManager) storeID(agent string) string {
 }
 
 func (m *toolManager) rgAdguardGUI(ctx context.Context, agent string) (guiRelease, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	form := url.Values{
 		"type": {"ProductId"},
 		"url":  {m.storeID(agent)},
@@ -198,11 +201,6 @@ func (m *toolManager) installStore(ctx context.Context, agent string, progress f
 	return winInstallResult{Output: out, Err: err}
 }
 
-func inspectGUIScript(names []string) string {
-	quoted := "'" + strings.Join(names, "','") + "'"
-	return "$ErrorActionPreference='Stop';$p=@(foreach($n in @(" + quoted + ")){Get-AppxPackage -Name $n -ErrorAction SilentlyContinue}) | Sort-Object Version -Descending | Select-Object -First 1;if($p){$m=Get-AppxPackageManifest $p;$a=@($m.Package.Applications.Application | Where-Object {$_.Executable -like '*.exe'})[0];@{path=(Join-Path $p.InstallLocation $a.Executable);version=$p.Version.ToString();family=$p.PackageFamilyName;appId=$a.Id}|ConvertTo-Json -Compress}"
-}
-
 func inspectGUI(ctx context.Context, agent string) (guiInfo, error) {
 	names := []string{"AnthropicPBC.Claude", "Claude"}
 	if agent == "codex" {
@@ -217,6 +215,9 @@ func inspectGUI(ctx context.Context, agent string) (guiInfo, error) {
 	if strings.TrimSpace(out) != "" {
 		if e = json.Unmarshal([]byte(strings.TrimSpace(out)), &info); e != nil {
 			return info, e
+		}
+		if info.Path != "" {
+			info.Path = filepath.Clean(info.Path)
 		}
 	}
 	if info.Path == "" && agent == "claude" {
@@ -255,7 +256,9 @@ func (m *toolManager) latestGUI(ctx context.Context, agent string) (guiRelease, 
 // nor the vendor URLs carry one, and an empty result silently disabled updates.
 func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (string, error) {
 	var failures []error
-	current := m.state(agent).GUIVersion
+	state := m.state(agent)
+	current := state.GUIVersion
+	channel := state.appxChannel()
 	var mirror string
 	overrideDL := m.overrideDownloader()
 	for _, fn := range []func(context.Context, string) (guiRelease, bool){
@@ -263,7 +266,7 @@ func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (strin
 		m.fallbackOverrideGUIRelease,
 	} {
 		if r, ok := fn(ctx, agent); ok {
-			if version, err := overrideDL.remoteMSIXVersion(ctx, r.URL, agent, m.arch); err == nil {
+			if version, err := overrideDL.remoteMSIXVersionFor(ctx, r.URL, agent, m.arch, channel); err == nil {
 				// A valid but stale mirror is not proof that the app is current.
 				if newerVersion(version, current) {
 					return version, nil
@@ -278,8 +281,12 @@ func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (strin
 			return "", ctx.Err()
 		}
 	}
-	if r, err := m.latestGUI(ctx, agent); err == nil {
-		if version, err := m.download.remoteMSIXVersion(ctx, r.URL, agent, m.arch); err == nil {
+	lookup := m.latestGUI
+	if channel.PackageName == "AnthropicPBC.Claude" {
+		lookup = m.rgAdguardGUI
+	}
+	if r, err := lookup(ctx, agent); err == nil {
+		if version, err := m.download.remoteMSIXVersionFor(ctx, r.URL, agent, m.arch, channel); err == nil {
 			return version, nil
 		} else {
 			failures = append(failures, err)
@@ -294,11 +301,12 @@ func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (strin
 }
 func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, update bool, targetVersion string, progress func(string)) error {
 	overrideDL := m.overrideDownloader()
+	channel := m.state(agent).appxChannel()
 	diag := func(stage, source string, err error) {
 		m.diagnostic(agent, "gui", stage, source, "", err)
 	}
 
-	preStoreCandidates := []winGUICandidate{
+	candidates := []winGUICandidate{
 		{
 			Source:     "offline",
 			DiagSource: "offline",
@@ -313,6 +321,7 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 				return file, rel, file != "", nil
 			},
 		},
+		m.msixRetryCandidate(agent, targetVersion, progress),
 		// 1. Operator primary mirror (gui-mirrors.json top-level, e.g. domestic COS/OSS).
 		{
 			Source:     "mirror",
@@ -323,7 +332,7 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 				return "", rel, ok, nil
 			},
 			ProbeVer: func(ctx context.Context, rel guiRelease) (string, error) {
-				return overrideDL.remoteMSIXVersion(ctx, rel.URL, agent, m.arch)
+				return overrideDL.remoteMSIXVersionFor(ctx, rel.URL, agent, m.arch, channel)
 			},
 			Download: func(ctx context.Context, rel guiRelease, minVersion string) (string, error) {
 				return m.downloadGUIReleaseWith(ctx, overrideDL, agent, rel, "mirror", minVersion, progress)
@@ -333,8 +342,13 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 		{
 			Source:     "rg-adguard",
 			DiagSource: "rg-adguard",
+			Sample:     m.download.sampleMSIX,
 			StartNote:  "正在从微软商店直连源获取 " + agentName(agent) + "……",
 			Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
+				// Store Claude and direct Claude have different package families.
+				if update && channel.PackageName == "Claude" {
+					return "", guiRelease{}, false, nil
+				}
 				mirror, err := m.rgAdguardGUI(ctx, agent)
 				if err != nil {
 					return "", guiRelease{}, false, transferFailure("metadata", "https://store.rg-adguard.net/api/GetFiles", 0, err)
@@ -349,13 +363,14 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 		{
 			Source:     "mirror",
 			DiagSource: "fallback-mirror",
+			Sample:     overrideDL.sampleMSIX,
 			StartNote:  "正在从备用加速镜像获取官方桌面版……",
 			Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
 				rel, ok := m.fallbackOverrideGUIRelease(ctx, agent)
 				return "", rel, ok, nil
 			},
 			ProbeVer: func(ctx context.Context, rel guiRelease) (string, error) {
-				return overrideDL.remoteMSIXVersion(ctx, rel.URL, agent, m.arch)
+				return overrideDL.remoteMSIXVersionFor(ctx, rel.URL, agent, m.arch, channel)
 			},
 			Download: func(ctx context.Context, rel guiRelease, minVersion string) (string, error) {
 				return m.downloadGUIReleaseWith(ctx, overrideDL, agent, rel, "mirror", minVersion, progress)
@@ -366,6 +381,7 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 	officialCandidate := winGUICandidate{
 		Source:     "official",
 		DiagSource: "official",
+		Sample:     m.download.sampleMSIX,
 		StartNote:  "正在获取官方桌面版完整安装包……",
 		Resolve: func(ctx context.Context) (string, guiRelease, bool, error) {
 			rel, err := m.latestGUI(ctx, agent)
@@ -375,45 +391,46 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 			return "", rel, true, nil
 		},
 		ProbeVer: func(ctx context.Context, rel guiRelease) (string, error) {
-			return m.download.remoteMSIXVersion(ctx, rel.URL, agent, m.arch)
+			return m.download.remoteMSIXVersionFor(ctx, rel.URL, agent, m.arch, channel)
 		},
 		Download: func(ctx context.Context, rel guiRelease, minVersion string) (string, error) {
 			return m.downloadGUIRelease(ctx, agent, rel, "official", minVersion, progress)
 		},
 	}
 
-	var file, sourceLabel string
-	var selectErr error
-	if update {
-		// Updates skip winget msstore completely and evaluate every direct package source
-		// against the exact targetVersion from checkUpdates.
-		all := append(preStoreCandidates, officialCandidate)
-		file, sourceLabel, selectErr = selectWindowsGUICandidate(ctx, agent, m.arch, targetVersion, all, progress, diag)
-	} else {
-		file, sourceLabel, selectErr = selectWindowsGUICandidate(ctx, agent, m.arch, "", preStoreCandidates, progress, diag)
-		// 4. Fallback to Microsoft Store (winget) for fresh installs when direct channels fail.
-		if file == "" && ctx.Err() == nil && !m.storeUnavailableFor(agent) {
-			store := m.installStore(ctx, agent, progress)
-			m.diagnostic(agent, "gui", "msstore", "msstore", store.Output, store.Err)
-			if ctx.Err() != nil {
-				return ctx.Err()
+	// winget can wait for the Store for several minutes. Try every direct
+	// vendor package before allowing that fallback, and only on new installs.
+	if !update || channel.PackageName != "AnthropicPBC.Claude" {
+		candidates = append(candidates, officialCandidate)
+	}
+	file, sourceLabel, selectErr := selectWindowsGUICandidate(ctx, agent, m.arch, targetVersion, candidates, progress, diag)
+	if localTransferFailure(selectErr) {
+		return selectErr
+	}
+	if !update && file == "" && ctx.Err() == nil && !m.storeUnavailableFor(agent) {
+		store := m.installStore(ctx, agent, progress)
+		m.diagnostic(agent, "gui", "msstore", "msstore", store.Output, store.Err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if store.Err == nil && store.Code == "" {
+			info, err := m.probeDesktop(ctx, agent, true)
+			if err != nil {
+				return err
 			}
-			if store.Err == nil {
-				if info, err := inspectGUI(ctx, agent); err == nil && info.Path != "" {
-					m.clearStoreUnavailable(agent)
-					return nil
-				}
-			}
-			if store.Code == "unavailable" || store.Code == "source-unavailable" || store.Err != nil {
-				if ctx.Err() == nil {
-					m.markStoreUnavailable(agent)
-				}
-				progress("微软商店暂不可用，切换官方完整安装包……")
+			if info.Path != "" {
+				m.clearStoreUnavailable(agent)
+				return nil
 			}
 		}
-		// 5. Official vendor direct package (works reliably overseas or with proxy).
-		if file == "" && ctx.Err() == nil {
-			file, sourceLabel, selectErr = selectWindowsGUICandidate(ctx, agent, m.arch, "", []winGUICandidate{officialCandidate}, progress, diag)
+		if store.Code == "unavailable" || store.Code == "source-unavailable" || store.Err != nil {
+			m.markStoreUnavailable(agent)
+		}
+		if store.Err != nil && store.Code == "" {
+			f := processFailure("install", "msstore", store.Output, store.Err)
+			if f.Code != "installation" && f.Code != "network" {
+				return f
+			}
 		}
 	}
 	if file == "" {
@@ -430,40 +447,62 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 	// Windows explicitly reports an access/elevation requirement.
 	dir, e := os.MkdirTemp(m.root, "msix-")
 	if e != nil {
-		return e
+		return storageFailure("install", e)
 	}
 	defer os.RemoveAll(dir)
 	p := filepath.Join(dir, agent+".msix")
 	if e = os.Link(file, p); e != nil {
 		if e = copyToolFile(file, p, 0600); e != nil {
-			return e
+			return storageFailure("install", e)
 		}
 	}
-	// A Store job abandoned at its timeout may have finished during the download.
-	if !update {
-		if info, err := inspectGUI(ctx, agent); err == nil && info.Path != "" {
-			return nil
-		}
+	// The Store can finish during the download. Recheck the installed family,
+	// version and process against the exact file about to be deployed.
+	current, err := m.probeDesktop(ctx, agent, update)
+	if err != nil {
+		return err
 	}
-	if update {
-		if running, lookupErr := inspectGUIProcess(m.goos, agent); lookupErr != nil {
-			return lookupErr
-		} else if running {
-			return errors.New("桌面版正在运行，请保存任务并关闭后重试更新")
-		}
+	if current.Path != "" || update {
+		m.recordGUI(agent, current)
+	}
+	pkg, err := validateMSIXVersion(p, agent, m.arch, targetVersion)
+	if err != nil {
+		return processFailure("verify", sourceLabel, "", err)
+	}
+	if done, err := checkAppxDeployment(current, pkg, update, targetVersion); err != nil || done {
+		return err
+	}
+	if update && guiIsRunning(current) {
+		return errors.New("桌面版正在运行，请保存任务并关闭后重试更新")
 	}
 	progress("正在为当前用户安装桌面版……")
+	lookup := func(ctx context.Context, id string) (string, error) {
+		return runToolCommand(ctx, powershell(), []string{"-NoProfile", "-NonInteractive", "-Command", appxLogScript},
+			append(m.environment(), "JIESHANGAI_APPX_ACTIVITY="+id), false)
+	}
 	out, e := m.installAppxCurrentUser(ctx, p)
-	if e != nil && appxNeedsElevation(out) {
-		out += "\n"
-		elevatedOut, elevatedErr := m.installAppxElevated(ctx, p, agent, progress)
-		out += elevatedOut
-		e = elevatedErr
+	if e != nil {
+		out = withAppxEvents(ctx, out, lookup)
+		if ctx.Err() == nil && appxNeedsElevation(out) {
+			// The elevated result supersedes the user attempt. In particular
+			// never reuse the first deployment's ActivityId or error code.
+			out, e = m.installAppxElevated(ctx, p, agent, progress)
+			if e != nil {
+				out = withAppxEvents(ctx, out, lookup)
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if e != nil {
-		logOut, _ := runToolCommand(context.Background(), powershell(), []string{"-NoProfile", "-NonInteractive", "-Command", "Get-AppxLog | Select-Object -First 15 | Format-List | Out-String"}, m.environment(), false)
-		out += "\n" + logOut
-		return processFailure("install", sourceLabel, out, e)
+		f := processFailure("install", sourceLabel, out, e)
+		m.rememberMSIXRetry(agent, targetVersion, file, f)
+		f.checkAliasAccess(ctx, func(ctx context.Context) (string, error) {
+			return runToolCommand(ctx, powershell(), []string{"-NoProfile", "-NonInteractive", "-Command", aliasAccessScript}, cmdEnv(), false)
+		})
+		m.diagnostic(agent, "gui", "install", sourceLabel, f.appxDiagnostic(), f)
+		return f
 	}
 	return nil
 }
@@ -474,7 +513,11 @@ func (m *toolManager) downloadGUIRelease(ctx context.Context, agent string, r gu
 
 func (m *toolManager) downloadGUIReleaseWith(ctx context.Context, dl *toolDownloader, agent string, r guiRelease, source, minVersion string, progress func(string)) (string, error) {
 	file, err := dl.file(ctx, r.URL, r.SHA256, progress)
-	if err != nil && r.FallbackURL != "" {
+	// Only a transport outage can use the Store's original compatibility
+	// URL. Never downgrade after a certificate, HTTP, disk or integrity error.
+	var failure *InstallFailure
+	if err != nil && ctx.Err() == nil && r.FallbackURL != "" && r.SHA1 != "" &&
+		errors.As(err, &failure) && failure.Code == "network" && failure.NativeCode == "" {
 		progress("HTTPS 下载暂不可达，切换微软 CDN 兼容通道……")
 		fallback := &toolDownloader{
 			client: m.download.client,
@@ -485,11 +528,7 @@ func (m *toolManager) downloadGUIReleaseWith(ctx context.Context, dl *toolDownlo
 		file, err = fallback.file(ctx, r.FallbackURL, r.SHA256, progress)
 	}
 	if err != nil {
-		raw := r.URL
-		if r.FallbackURL != "" {
-			raw = r.FallbackURL
-		}
-		return "", transferFailure("download", raw, 0, err)
+		return "", transferFailure("download", r.URL, 0, err)
 	}
 	if err = verifyFileSHA1(file, r.SHA1); err != nil {
 		return "", processFailure("verify", source, "", err)
@@ -501,11 +540,4 @@ func (m *toolManager) downloadGUIReleaseWith(ctx context.Context, dl *toolDownlo
 		return "", processFailure("verify", source, "", err)
 	}
 	return file, nil
-}
-
-func appxNeedsElevation(output string) bool {
-	lower := strings.ToLower(output)
-	return strings.Contains(lower, "requires elevation") ||
-		strings.Contains(lower, "requires administrator privileges") ||
-		strings.Contains(lower, "0x80073d28")
 }

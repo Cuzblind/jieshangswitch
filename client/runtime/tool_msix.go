@@ -14,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 )
 
 var storeMirrorRowPattern = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
@@ -119,7 +120,7 @@ func parseStoreMirrorMSIX(body []byte, arch string) (guiRelease, error) {
 		if u.Scheme == "http" {
 			u.Scheme = "https"
 		}
-		if !allowedDownloadURL(u.String()) {
+		if !allowedDownloadURL(u.String()) || (u.Hostname() != "dl.delivery.mp.microsoft.com" && u.Hostname() != "tlu.dl.delivery.mp.microsoft.com") {
 			continue
 		}
 		hashes := sha1Pattern.FindAllString(string(row), -1)
@@ -220,6 +221,7 @@ type winGUICandidate struct {
 	DiagSource string
 	StartNote  string
 	Resolve    func(ctx context.Context) (file string, rel guiRelease, ok bool, err error)
+	Sample     func(context.Context, guiRelease) bool
 	ProbeVer   func(ctx context.Context, rel guiRelease) (string, error)
 	Download   func(ctx context.Context, rel guiRelease, minVersion string) (string, error)
 }
@@ -239,7 +241,18 @@ func selectWindowsGUICandidate(
 	var lastErr error
 	sawStaleVersion := false
 
-	for _, c := range candidates {
+	sampled := false
+	for i := range candidates {
+		if !sampled && candidates[i].Sample != nil {
+			// Local media, a retry receipt and the explicit operator primary
+			// get first refusal without starting any speculative requests.
+			sampled = true
+			if progress != nil {
+				progress("正在检查可用下载源……")
+			}
+			candidates = append(candidates[:i:i], preferResponsiveMSIX(ctx, targetVersion, candidates[i:])...)
+		}
+		c := candidates[i]
 		if ctx.Err() != nil {
 			return "", "", ctx.Err()
 		}
@@ -275,8 +288,20 @@ func selectWindowsGUICandidate(
 		if targetVersion != "" {
 			knownVer := strings.TrimSpace(rel.Version)
 			if knownVer == "" && c.ProbeVer != nil {
-				if probed, err := c.ProbeVer(ctx, rel); err == nil {
+				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				probed, err := c.ProbeVer(probeCtx, rel)
+				cancel()
+				if err == nil {
 					knownVer = strings.TrimSpace(probed)
+				} else {
+					var f *InstallFailure
+					if errors.As(err, &f) && f.Code == "channel" {
+						if diag != nil {
+							diag("verify", c.DiagSource, err)
+						}
+						lastErr = err
+						continue
+					}
 				}
 			}
 			if knownVer != "" && !versionMeetsTarget(knownVer, targetVersion) {
@@ -288,6 +313,9 @@ func selectWindowsGUICandidate(
 				lastErr = err
 				continue
 			}
+		}
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
 		}
 		if c.StartNote != "" && progress != nil {
 			progress(c.StartNote)
@@ -302,6 +330,9 @@ func selectWindowsGUICandidate(
 			}
 			if diag != nil {
 				diag("download", c.DiagSource, dlErr)
+			}
+			if localTransferFailure(dlErr) {
+				return "", "", dlErr
 			}
 			lastErr = dlErr
 			continue

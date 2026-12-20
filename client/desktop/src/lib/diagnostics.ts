@@ -1,10 +1,14 @@
-import type { Agent, DesktopState } from "@/lib/desktop";
+import type { Agent, ComponentStatus, DesktopState } from "@/lib/desktop";
 
 const assistants = ["claude", "codex"] as const;
 const connectionStates = ["ok", "none", "nocli", "broken", "offline", "expired", "conflict", "disabled", "stopped"] as const;
 const workspaceStates = ["ready", "restart", "disabled", "policy", "services", "system-repair", "virtualization", "unknown"] as const;
-const installStages = ["probe", "launch", "elevation", "metadata", "version-skip", "download", "install", "verify", "npm", "msstore", "workspace"] as const;
+const installStages = ["probe", "launch", "registration", "elevation", "metadata", "version-skip", "download", "install", "verify", "npm", "msstore", "workspace"] as const;
 const installSources = ["local", "official", "mirror", "offline", "override-mirror", "fallback-mirror", "rg-adguard", "appx", "msstore", "windows"] as const;
+const accessStates = ["entries", "no-both", "no-admins", "no-system", "missing", "unknown", "skipped"] as const;
+const appxExtensions = ["windows.firewallrules", "windows.service", "windows.appexecutionalias", "windows.appextension",
+  "windows.protocol", "windows.filetypeassociation", "windows.startuptask", "windows.comserver", "windows.fileexplorercontextmenus",
+  "windows.appurihandler", "windows.repositoryextension", "windows.fulltrustprocess"] as const;
 const checks = ["还没检查", "能用了", "连接过期了", "连不上", "没装上", "没接好"] as const;
 const failures = ["没拿到网页发来的连接", "没能写好设置", "没能自动装上助手", "接好后检查没通过"] as const;
 
@@ -49,6 +53,7 @@ type InstallerEvent = {
   stage: (typeof installStages)[number];
   source?: (typeof installSources)[number];
   result: "ok" | "failed" | "unknown";
+  appxCodes?: string[];
 };
 
 function parseJson(source: string): unknown {
@@ -57,6 +62,28 @@ function parseJson(source: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+// Project the HRESULTs explicitly. The original exception, event text,
+// ActivityId, paths, account and command output never belong on the clipboard.
+function installationFailure(record?: ComponentStatus) {
+  if (record?.status !== "failed" || !record.failure) return;
+  const { nativeCode, appxCodes, appxExtension } = record.failure;
+  const isCode = (value: unknown): value is string => typeof value === "string" && /^0x[0-9a-f]{8}$/i.test(value);
+  return {
+    at: timestamp(record.updatedAt),
+    operation: known(record.operation, ["install", "update"] as const),
+    target: version(record.targetVersion),
+    stage: known(record.phase, installStages),
+    source: known(record.source, installSources),
+    nativeCode: isCode(nativeCode) ? nativeCode : undefined,
+    appxCodes: Array.isArray(appxCodes) ? appxCodes.filter(isCode).slice(0, 6) : undefined,
+    appxExtension: known(appxExtension, appxExtensions),
+    appxAliasDenied: record.failure.appxAliasDenied === true || undefined,
+    appxParentAccess: record.failure.appxAliasDenied === true ? known(record.failure.appxParentAccess, accessStates) : undefined,
+    appxProfileAccess: record.failure.appxAliasDenied === true ? known(record.failure.appxProfileAccess, [...accessStates, "user-only"]) : undefined,
+    appxAliasAccess: record.failure.appxAliasDenied === true ? known(record.failure.appxAliasAccess, accessStates) : undefined,
+  };
 }
 
 // Reports can contain installer stdout, arbitrary errors and credentials in
@@ -83,8 +110,14 @@ function parseReport(report?: string) {
       const component = known(fields.component, ["cli", "gui"] as const);
       const stage = known(fields.stage, installStages);
       if (!at || !agent || !component || !stage) continue;
+      // Registration writes a bounded, codes-only log record. Never extract
+      // substrings from general command output or from exception messages.
+      const appxCodes = stage === "registration" && component === "gui" && fields.source === "appx" &&
+        typeof fields.output === "string" && /^0x[0-9a-f]{8}(,0x[0-9a-f]{8}){0,5}$/i.test(fields.output)
+        ? fields.output.split(",") : undefined;
       events.push({
         at, agent, component, stage,
+        appxCodes,
         source: known(fields.source, installSources),
         result: fields.result === "ok" ? "ok" : fields.result ? "failed" : "unknown",
       });
@@ -114,7 +147,13 @@ export function buildDiagnosticSummary(state?: DesktopState) {
         connection,
         configured,
         cli: toolHealth(tool?.cliInstalled ?? status?.installed, tool?.inspected, tool?.cliVersion),
-        gui: toolHealth(tool?.guiInstalled, tool?.inspected === false ? false : tool?.guiInspected, tool?.guiVersion, tool?.guiAvailable),
+        gui: tool?.guiProbeFailed === true
+          ? { state: "unknown" as const, version: version(tool.guiVersion) }
+          : toolHealth(tool?.guiInstalled, tool?.guiInspected, tool?.guiVersion, tool?.guiAvailable),
+        guiRegistrationIssue: tool?.guiRegistrationIssue === true || undefined,
+        guiProbeFailed: tool?.guiProbeFailed === true || undefined,
+        guiFailure: installationFailure(tool?.guiInstall),
+        cliFailure: installationFailure(tool?.cliInstall),
         workspace: known(tool?.workspace?.state, workspaceStates),
         updateAvailable: tool?.updateAvailable === true,
       };

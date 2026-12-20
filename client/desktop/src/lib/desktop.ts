@@ -19,6 +19,7 @@ export type Action =
   | "enable-workspace"
   | "launch-gui"
   | "open-app-repair"
+  | "check-registration"
   | "cancel-install"
   | "launch"
   | "check"
@@ -267,6 +268,29 @@ export interface CatalogSnapshot {
   cn_alternatives?: CatalogModel[];
   models: CatalogModel[];
 }
+export interface ComponentStatus {
+  status: string;
+  operation?: "install" | "update";
+  targetVersion?: string;
+  updatedAt?: string;
+  source?: string;
+  phase?: string;
+  message?: string;
+  notice?: string;
+  failure?: {
+    code: string;
+    nativeCode?: string;
+    appxCodes?: string[];
+    appxExtension?: string;
+    appxAliasDenied?: boolean;
+    appxParentAccess?: string;
+    appxProfileAccess?: string;
+    appxAliasAccess?: string;
+    message: string;
+    retryable?: boolean;
+  };
+}
+
 export interface DesktopState {
   view: View;
   statuses: Assistant[];
@@ -294,6 +318,8 @@ export interface DesktopState {
     agent: Agent;
     cliInstalled: boolean;
     guiInstalled: boolean;
+    guiRegistrationIssue?: boolean;
+    guiProbeFailed?: boolean;
     cliExternal?: boolean;
     guiExternal?: boolean;
     cliVersion?: string;
@@ -310,8 +336,8 @@ export interface DesktopState {
     guiInspected?: boolean;
     workspace?: { state: string; detail: string };
     note?: string;
-    cliInstall?: {status: string; source?: string; phase?: string; message?: string; notice?: string; failure?: {code: string; nativeCode?: string; message: string; retryable?: boolean}};
-    guiInstall?: {status: string; source?: string; phase?: string; message?: string; notice?: string; failure?: {code: string; nativeCode?: string; message: string; retryable?: boolean}};
+    cliInstall?: ComponentStatus;
+    guiInstall?: ComponentStatus;
   }>;
   installTasks?: Array<{
     component?: string;
@@ -430,13 +456,16 @@ export function isNewerVersion(latest?: string, current?: string): boolean {
 export function formatToolUpdateTarget(tool: {
   cliVersion?: string;
   guiVersion?: string;
+  guiProbeFailed?: boolean;
+  guiRegistrationIssue?: boolean;
   cliExternal?: boolean;
   guiExternal?: boolean;
   latestCli?: string;
   latestGui?: string;
 }): string {
   const cliUpdatable = Boolean(tool.cliVersion && !tool.cliExternal && isNewerVersion(tool.latestCli, tool.cliVersion));
-  const guiUpdatable = Boolean(tool.guiVersion && !tool.guiExternal && isNewerVersion(tool.latestGui, tool.guiVersion));
+  const guiUpdatable = Boolean(tool.guiVersion && !tool.guiExternal && !tool.guiProbeFailed && !tool.guiRegistrationIssue &&
+    isNewerVersion(tool.latestGui, tool.guiVersion));
   if (cliUpdatable && guiUpdatable) {
     if (tool.latestCli === tool.latestGui) return tool.latestCli ?? "";
     return `CLI ${tool.latestCli} · 桌面 ${tool.latestGui}`;
@@ -458,6 +487,7 @@ export function viewAction(action?: string): Action {
     case "logout-confirm":
     case "launch":
     case "open-app-repair":
+    case "check-registration":
     case "launch-gui":
     case "install-suite":
       return action;

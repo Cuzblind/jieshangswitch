@@ -1,0 +1,43 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
+set "JAI_OLDCP="
+for /f "tokens=2 delims=:" %%C in ('chcp') do set "JAI_OLDCP=%%C"
+chcp 65001 >nul
+set "PSModulePath="
+set "JAI_POWERSHELL=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+pushd "%SystemRoot%\System32" || goto unavailable
+echo 接上AI - Windows 安装检查（只读）
+echo 不改权限，不改配置，不重装，不上传。请使用出问题的 Windows 账号运行。
+echo.
+echo 1. 当前权限条目
+"%JAI_POWERSHELL%" -NoLogo -NoProfile -NonInteractive -Command "@ACCESS@"
+if "%ERRORLEVEL%"=="10" goto profile
+if "%ERRORLEVEL%"=="11" goto review
+if "%ERRORLEVEL%"=="0" goto entries
+echo 部分目录无法检查。unknown 表示无法读取，missing 表示目录不存在，skipped 表示已跳过。
+goto history
+:profile
+echo 用户主目录只允许当前用户，已关闭继承。请让管理员核对原有权限和继承范围。
+goto history
+:review
+echo 有目录未查到 SYSTEM 或管理员组的允许条目。请让管理员结合下面的报错核对。
+goto history
+:entries
+echo 检查的目录均有这两项记录。这里不检测实际写入能力。
+:history
+echo.
+echo 2. 当前账户最近 7 天的相关安装错误（历史记录可能已解决）
+"%JAI_POWERSHELL%" -NoLogo -NoProfile -NonInteractive -Command "@RECENT@"
+if errorlevel 1 echo 未找到相关错误，或无法读取系统事件。
+echo.
+echo 若仍安装失败，可把此窗口的内容发给客服。请勿自行重置目录权限或卸载应用。
+popd
+goto finish
+:unavailable
+echo 无法访问系统目录，未做任何更改。
+:finish
+pause
+if defined JAI_OLDCP chcp %JAI_OLDCP% >nul
+endlocal
+exit /b

@@ -1,9 +1,6 @@
 package core
 
-import (
-	"os"
-	"path/filepath"
-)
+import "os"
 
 func isPlainFileInfo(st os.FileInfo, directory bool) bool {
 	if isLink(st) {
@@ -38,8 +35,7 @@ func writeConfig(path string, data []byte, fallback os.FileMode) error {
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".jieshangai.tmp.*")
+	tmp, err := CreateConfigTemp(path)
 	if err != nil {
 		return err
 	}

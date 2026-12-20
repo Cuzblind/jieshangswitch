@@ -105,6 +105,31 @@ func (m *toolManager) importOfflineCLI(ctx context.Context, agent string, progre
 		return false, err
 	}
 	progress("正在使用随包提供的离线命令行资源……")
+	return m.installOfflineBundle(ctx, agent, dir, b)
+}
+
+func (m *toolManager) installOfflineBundle(ctx context.Context, agent, dir string, b offlineBundle) (bool, error) {
+	// Never unpack into an installation the old launcher may still use.
+	// In particular, the build machine's active.json is not a local receipt.
+	if err := waitForInstaller(ctx, &m.nodeMu, nil, ""); err != nil {
+		return false, err
+	}
+	defer m.nodeMu.Unlock()
+	for _, sub := range []string{"node", agent} {
+		if err := os.MkdirAll(filepath.Join(m.root, sub), 0700); err != nil {
+			return false, err
+		}
+	}
+	stage, err := os.MkdirTemp(m.root, "offline-")
+	if err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(stage)
+		}
+	}()
 	for name := range b.Files {
 		if !strings.HasPrefix(name, "tools/node/") && !strings.HasPrefix(name, "tools/"+agent+"/") {
 			continue
@@ -112,98 +137,90 @@ func (m *toolManager) importOfflineCLI(ctx context.Context, agent string, progre
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
+		rel := strings.TrimPrefix(name, "tools/")
+		if filepath.ToSlash(filepath.Clean(rel)) != rel {
+			return false, errors.New("离线资源路径无效")
+		}
+		dest, err := archivePath(stage, rel)
+		if err != nil {
+			return false, err
+		}
 		source, err := offlineFile(dir, b, name)
 		if err != nil {
 			return false, err
 		}
-		dest, err := archivePath(m.root, strings.TrimPrefix(name, "tools/"))
-		if err != nil {
-			return false, err
-		}
-		if digest, err := fileDigest(dest); err == nil && digest == b.Files[name] {
-			continue
-		}
-		tmp := dest + ".offline-part"
-		_ = os.Remove(tmp)
-		if err = copyToolFile(source, tmp, 0700); err != nil {
-			return false, err
-		}
-		if err = os.Rename(tmp, dest); err != nil {
+		if err = copyToolFile(source, dest, 0700); err != nil {
 			return false, err
 		}
 	}
-	rebase := func(p string) (string, error) {
-		if !pathInside(b.BuildRoot, p) {
+	rebase := func(path string) (string, error) {
+		rel, err := filepath.Rel(b.BuildRoot, path)
+		if err != nil || !filepath.IsLocal(rel) || b.Files["tools/"+filepath.ToSlash(rel)] == "" {
 			return "", errors.New("离线安装记录无效")
 		}
-		rel, err := filepath.Rel(b.BuildRoot, p)
-		if err != nil {
-			return "", err
-		}
-		return archivePath(m.root, filepath.ToSlash(rel))
+		return archivePath(stage, filepath.ToSlash(rel))
 	}
-	// Receipts are rewritten only after all payload checks have succeeded.
 	var node struct {
 		Path string `json:"path"`
 	}
-	nodeReceipt, err := offlineFile(dir, b, "tools/node/active.json")
-	if err != nil {
-		return false, err
-	}
-	data, err := os.ReadFile(nodeReceipt)
-	if err != nil {
-		return false, err
-	}
-	if json.Unmarshal(data, &node) != nil {
-		return false, errors.New("离线运行环境记录无效")
-	}
-	if !pathInside(m.root, node.Path) {
-		node.Path, err = rebase(node.Path)
-		if err != nil {
+	var entry toolEntry
+	for sub, target := range map[string]any{"node": &node, agent: &entry} {
+		path := filepath.Join(stage, sub, "active.json")
+		data, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(data, target) != nil {
+			return false, errors.New("离线安装记录无效")
+		}
+		if err = os.Remove(path); err != nil {
 			return false, err
 		}
 	}
-	data, _ = json.Marshal(node)
-	if err = writePrivateFile(filepath.Join(m.root, "node", "active.json"), data); err != nil {
+	if node.Path, err = rebase(node.Path); err != nil {
 		return false, err
 	}
-	entryReceipt, err := offlineFile(dir, b, "tools/"+agent+"/active.json")
-	if err != nil {
-		return false, err
-	}
-	data, err = os.ReadFile(entryReceipt)
-	if err != nil {
-		return false, err
-	}
-	var entry toolEntry
-	if json.Unmarshal(data, &entry) != nil {
-		return false, errors.New("离线命令行记录无效")
-	}
-	entry.Program, err = rebase(entry.Program)
-	if err != nil {
+	if entry.Program, err = rebase(entry.Program); err != nil {
 		return false, err
 	}
 	for i, arg := range entry.Args {
-		if filepath.IsAbs(arg) {
-			entry.Args[i], err = rebase(arg)
-			if err != nil {
-				return false, err
-			}
+		if entry.Args[i], err = rebase(arg); err != nil {
+			return false, err
 		}
 	}
-	data, _ = json.Marshal(entry)
-	if err = writePrivateFile(m.receipt(agent), data); err != nil {
+	if !strings.HasPrefix(probeNode(ctx, node.Path), "v24.") {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, errors.New("离线运行环境启动验证失败，已保留当前安装")
+	}
+	if !safeVersion(entry.Version) {
+		return false, errors.New("离线命令行版本无效")
+	}
+	if err = m.verifyCLIEntry(ctx, entry, agent, "offline", entry.Version); err != nil {
 		return false, err
 	}
+	if err = ctx.Err(); err != nil {
+		return false, err
+	}
+	active := filepath.Join(m.root, "node", "active.json")
+	old, err := snapshotRuntimeFile(active)
+	if err != nil || old.path != active {
+		return false, errors.New("无法读取原运行环境记录")
+	}
+	data, _ := json.Marshal(node)
+	if err = writePrivateFile(active, data); err != nil {
+		return false, err
+	}
+	if err = m.activateCLIWithNode(agent, entry, node.Path); err != nil {
+		return false, old.rollbackOnError(err)
+	}
+	committed = true
 	m.mu.Lock()
 	m.node = node.Path
 	m.mu.Unlock()
 	m.forgetCLIProbe(agent)
-	if !m.cliReady(agent) {
-		return false, errors.New("离线命令行启动验证失败")
-	}
-	return true, m.writeLauncher(agent, entry)
+	m.cliReadyContext(ctx, agent)
+	return true, nil
 }
+
 func offlineGUI(agent string) (string, guiRelease, error) {
 	dir, b, err := loadOffline()
 	if err != nil {

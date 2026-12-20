@@ -17,6 +17,12 @@ const (
 var siteFiles = [...]string{"codex.env", "codex-catalog.json", "model-prefs.json", "install-stamp.json", "install-error.log"}
 
 func resolveManagedPath(root, key string) (string, error) {
+	return managedPathFor(root, key, "")
+}
+
+// Validate every manifest key, but only inspect the filesystem for files
+// this operation can touch. A broken Claude path must not block Codex.
+func managedPathFor(root, key, agent string) (string, error) {
 	// Older Windows manifests used backslashes or absolute paths. Normalize
 	// separators before checking traversal, and match the canonical spelling.
 	key = strings.ReplaceAll(key, "\\", "/")
@@ -40,6 +46,9 @@ func resolveManagedPath(root, key string) (string, error) {
 	for _, allowed := range managedKeys {
 		if key == allowed || (runtime.GOOS == "windows" && strings.EqualFold(key, allowed)) {
 			path := filepath.Join(absRoot, filepath.FromSlash(allowed))
+			if !inRestoreScope(allowed, agent) {
+				return path, nil
+			}
 			return path, checkContainedFile(absRoot, allowed)
 		}
 	}
@@ -64,8 +73,15 @@ func checkContainedFile(root, rel string) error {
 	return nil
 }
 
-func (p Paths) checkCleanupPaths() error {
+func siteInScope(name, agent string) bool {
+	return agent == "" || agent == "codex" && (name == "codex.env" || name == "codex-catalog.json")
+}
+
+func (p Paths) checkCleanupPaths(agent string) error {
 	for _, key := range managedKeys {
+		if !inRestoreScope(key, agent) {
+			continue
+		}
 		if _, err := resolveManagedPath(p.Root, key); err != nil {
 			return err
 		}
@@ -74,6 +90,9 @@ func (p Paths) checkCleanupPaths() error {
 		}
 	}
 	for _, name := range siteFiles {
+		if !siteInScope(name, agent) {
+			continue
+		}
 		if err := checkContainedFile(p.Root, ".jieshangai/"+name); err != nil {
 			return err
 		}

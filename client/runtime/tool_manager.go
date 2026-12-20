@@ -19,25 +19,30 @@ import (
 )
 
 type ToolStatus struct {
-	Workspace       *workspaceStatus `json:"workspace,omitempty"`
-	Agent           string           `json:"agent"`
-	CLIInstalled    bool             `json:"cliInstalled"`
-	GUIInstalled    bool             `json:"guiInstalled"`
-	CLIExternal     bool             `json:"cliExternal,omitempty"`
-	GUIExternal     bool             `json:"guiExternal,omitempty"`
-	CLIVersion      string           `json:"cliVersion,omitempty"`
-	GUIVersion      string           `json:"guiVersion,omitempty"`
-	RuntimeVersion  string           `json:"runtimeVersion,omitempty"`
-	RuntimeAt       string           `json:"runtimeAt,omitempty"`
-	LatestCLI       string           `json:"latestCli,omitempty"`
-	LatestGUI       string           `json:"latestGui,omitempty"`
-	GUIAvailable    bool             `json:"guiAvailable"`
-	Note            string           `json:"note,omitempty"`
-	UpdateAvailable bool             `json:"updateAvailable,omitempty"`
-	Inspected       bool             `json:"inspected"`    // false until the first CLI probe finished
-	GUIInspected    bool             `json:"guiInspected"` // false until the first desktop-app check finished
-	CLIInstall      *ComponentStatus `json:"cliInstall,omitempty"`
-	GUIInstall      *ComponentStatus `json:"guiInstall,omitempty"`
+	// From the latest live probe only. Do not export installation paths or
+	// publisher details in the desktop state or persist them across boots.
+	guiPackage           msixIdentity
+	Workspace            *workspaceStatus `json:"workspace,omitempty"`
+	Agent                string           `json:"agent"`
+	CLIInstalled         bool             `json:"cliInstalled"`
+	GUIInstalled         bool             `json:"guiInstalled"`
+	GUIRegistrationIssue bool             `json:"guiRegistrationIssue,omitempty"`
+	GUIProbeFailed       bool             `json:"guiProbeFailed,omitempty"` // Transient. Never persist as a missing installation.
+	CLIExternal          bool             `json:"cliExternal,omitempty"`
+	GUIExternal          bool             `json:"guiExternal,omitempty"`
+	CLIVersion           string           `json:"cliVersion,omitempty"`
+	GUIVersion           string           `json:"guiVersion,omitempty"`
+	RuntimeVersion       string           `json:"runtimeVersion,omitempty"`
+	RuntimeAt            string           `json:"runtimeAt,omitempty"`
+	LatestCLI            string           `json:"latestCli,omitempty"`
+	LatestGUI            string           `json:"latestGui,omitempty"`
+	GUIAvailable         bool             `json:"guiAvailable"`
+	Note                 string           `json:"note,omitempty"`
+	UpdateAvailable      bool             `json:"updateAvailable,omitempty"`
+	Inspected            bool             `json:"inspected"`    // false until the first CLI probe finished
+	GUIInspected         bool             `json:"guiInspected"` // false until the first desktop-app check finished
+	CLIInstall           *ComponentStatus `json:"cliInstall,omitempty"`
+	GUIInstall           *ComponentStatus `json:"guiInstall,omitempty"`
 }
 
 type toolManager struct {
@@ -130,16 +135,17 @@ func newToolManager() *toolManager {
 			st.Inspected = last.CLIInspected == nil || *last.CLIInspected
 			st.CLIInstalled, st.CLIVersion, st.CLIExternal = last.CLIInstalled, last.CLIVersion, last.CLIExternal
 			st.GUIInstalled, st.GUIVersion, st.GUIExternal = last.GUIInstalled, last.GUIVersion, last.GUIExternal
+			st.GUIRegistrationIssue = last.GUIRegistrationIssue
 			st.GUIInspected = last.GUIInspected
 			m.states[a] = st
-			if st.GUIInspected && last.GUIAt != nil && freshToolProbe(*last.GUIAt) {
+			if st.GUIInspected && last.GUIAt != nil && freshToolProbe(*last.GUIAt) && !st.needsGUIRecheck() {
 				m.guiProbed[a] = *last.GUIAt
 			}
 			if st.Inspected && last.CLIAt != nil && freshToolProbe(*last.CLIAt) {
 				if !st.CLIInstalled {
 					m.probed[a] = *last.CLIAt
 				} else if entry, ok := m.readEntry(a); ok && entry.Version != "" && entry.Version == st.CLIVersion {
-					if file, err := os.Stat(entry.Program); err == nil && !file.IsDir() {
+					if managedEntryPresence(entry) == cliFound {
 						m.entries[a], m.probed[a] = entry, *last.CLIAt
 					}
 				}
@@ -177,15 +183,14 @@ func (m *toolManager) receipt(agent string) string {
 func (m *toolManager) readEntry(agent string) (toolEntry, bool) {
 	var e toolEntry
 	b, err := os.ReadFile(m.receipt(agent))
-	if err != nil || json.Unmarshal(b, &e) != nil {
-		return e, false
-	}
-	if !pathInside(m.root, e.Program) {
-		return e, false
+	// The external CLI lookup reuses the returned entry. Never pass a
+	// partial receipt's program or arguments on to a different executable.
+	if err != nil || json.Unmarshal(b, &e) != nil || !pathInside(m.root, e.Program) {
+		return toolEntry{}, false
 	}
 	for _, a := range e.Args {
 		if filepath.IsAbs(a) && !pathInside(m.root, a) {
-			return e, false
+			return toolEntry{}, false
 		}
 	}
 	return e, true
@@ -220,6 +225,24 @@ const (
 
 func (p cliProbe) String() string {
 	return [...]string{"missing", "found", "unknown"}[p]
+}
+
+// A managed npm launch needs both Node and its package entry script.
+// A read error is inconclusive and must not erase the last good version.
+func managedEntryPresence(e toolEntry) cliProbe {
+	for i, name := range append([]string{e.Program}, e.Args...) {
+		if i > 0 && !filepath.IsAbs(name) {
+			continue
+		}
+		file, err := os.Stat(name)
+		if os.IsNotExist(err) || err == nil && !file.Mode().IsRegular() {
+			return cliMissing
+		}
+		if err != nil {
+			return cliUnknown
+		}
+	}
+	return cliFound
 }
 
 // cliReady keeps the last result visible while a probe runs and lets
@@ -306,37 +329,46 @@ func (m *toolManager) inspectCLI(ctx context.Context, agent string, force bool) 
 	m.mu.Unlock()
 	m.diagnostic(agent, "cli", "probe", "local", fmt.Sprintf("elapsed_ms=%d result=%s", elapsed.Milliseconds(), result), nil)
 	if result != cliUnknown {
-		m.saveInspection(agent)
+		m.saveInspection(agent, "cli")
 	}
 	return installed
 }
 
 type inspection struct {
-	CLIAt        *time.Time `json:"cliAt,omitempty"`
-	GUIAt        *time.Time `json:"guiAt,omitempty"`
-	CLIInspected *bool      `json:"cliInspected,omitempty"`
-	CLIInstalled bool       `json:"cliInstalled"`
-	CLIVersion   string     `json:"cliVersion,omitempty"`
-	CLIExternal  bool       `json:"cliExternal,omitempty"`
-	GUIInstalled bool       `json:"guiInstalled"`
-	GUIVersion   string     `json:"guiVersion,omitempty"`
-	GUIExternal  bool       `json:"guiExternal,omitempty"`
-	GUIInspected bool       `json:"guiInspected"`
+	CLIAt                *time.Time `json:"cliAt,omitempty"`
+	GUIAt                *time.Time `json:"guiAt,omitempty"`
+	CLIInspected         *bool      `json:"cliInspected,omitempty"`
+	CLIInstalled         bool       `json:"cliInstalled"`
+	CLIVersion           string     `json:"cliVersion,omitempty"`
+	CLIExternal          bool       `json:"cliExternal,omitempty"`
+	GUIInstalled         bool       `json:"guiInstalled"`
+	GUIRegistrationIssue bool       `json:"guiRegistrationIssue,omitempty"`
+	GUIVersion           string     `json:"guiVersion,omitempty"`
+	GUIExternal          bool       `json:"guiExternal,omitempty"`
+	GUIInspected         bool       `json:"guiInspected"`
 }
 
 // saveInspection keeps the last finished probe so the next launch shows it at
 // once and refreshes it in the background.
-func (m *toolManager) saveInspection(agent string) {
+func (m *toolManager) saveInspection(agent, kind string) {
 	m.inspectionMu.Lock()
 	defer m.inspectionMu.Unlock()
 	m.mu.Lock()
 	s := m.states[agent]
+	recovered := s.reconcileInstall(kind)
+	if recovered != nil {
+		m.states[agent] = s
+	}
 	cliAt, guiAt := m.probed[agent], m.guiProbed[agent]
 	m.mu.Unlock()
+	if recovered != nil {
+		m.saveComponent(agent, kind, recovered)
+	}
 	data, _ := json.Marshal(inspection{
 		CLIAt: &cliAt, GUIAt: &guiAt, CLIInspected: &s.Inspected,
 		CLIInstalled: s.CLIInstalled, CLIVersion: s.CLIVersion, CLIExternal: s.CLIExternal,
 		GUIInstalled: s.GUIInstalled, GUIVersion: s.GUIVersion, GUIExternal: s.GUIExternal, GUIInspected: s.GUIInspected,
+		GUIRegistrationIssue: s.GUIRegistrationIssue,
 	})
 	_ = os.MkdirAll(filepath.Join(m.root, agent), 0700)
 	_ = writePrivateFile(filepath.Join(m.root, agent, "inspected.json"), data)
@@ -386,9 +418,11 @@ var cliVersionPattern = regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?`
 
 func (m *toolManager) readCLIVersion(ctx context.Context, agent string, force bool) (toolEntry, cliProbe) {
 	e, ok := m.readEntry(agent)
-	// Our own install recorded the version it verified; its program still exists.
-	if !force && ok && e.Version != "" {
-		if st, err := os.Stat(e.Program); err == nil && !st.IsDir() {
+	if ok {
+		if result := managedEntryPresence(e); result != cliFound {
+			return e, result
+		}
+		if !force && e.Version != "" {
 			// Do not regress to an old installation receipt after a live
 			// --version check of the same managed executable and arguments.
 			m.mu.Lock()
@@ -472,7 +506,11 @@ func (m *toolManager) npmConfigPaths(registry string) (userConfig, globalConfig 
 	userConfig = filepath.Join(m.root, name)
 	_ = os.MkdirAll(m.root, 0700)
 	content := "registry=" + registry + "\n@openai:registry=" + registry + "\n@anthropic-ai:registry=" + registry + "\n"
-	_ = writePrivateFile(userConfig, []byte(content))
+	// The environment is also built for read-only version checks. Do not
+	// rewrite an identical file while npm or a second assistant is reading it.
+	if old, err := os.ReadFile(userConfig); err != nil || string(old) != content {
+		_ = writePrivateFile(userConfig, []byte(content))
+	}
 	m.configOnce.Do(func() {
 		_ = writePrivateFile(globalConfig, nil)
 	})
@@ -518,7 +556,7 @@ func (m *toolManager) environmentForRegistry(registry string) []string {
 		"npm_config_allow_scripts=@anthropic-ai/claude-code",
 	)
 }
-func (m *toolManager) latestFrom(ctx context.Context, agent string) (npmRelease, string, error) {
+func (m *toolManager) latestFrom(ctx context.Context, agent, minimum string) (npmRelease, string, error) {
 	var lastErr error
 	for _, registry := range m.npmRegistryList() {
 		var r npmRelease
@@ -534,12 +572,16 @@ func (m *toolManager) latestFrom(ctx context.Context, agent string) (npmRelease,
 			lastErr = errors.New("安装源返回了无效的软件信息")
 			continue
 		}
+		if newerVersion(minimum, r.Version) {
+			lastErr = errors.New("下载源未提供目标版本，已保留当前命令行")
+			continue
+		}
 		return r, registry, nil
 	}
 	return npmRelease{}, "", lastErr
 }
 func (m *toolManager) latest(ctx context.Context, agent string) (npmRelease, error) {
-	r, _, err := m.latestFrom(ctx, agent)
+	r, _, err := m.latestFrom(ctx, agent, m.state(agent).CLIVersion)
 	return r, err
 }
 func safeVersion(v string) bool {
@@ -553,20 +595,55 @@ func safeVersion(v string) bool {
 	}
 	return true
 }
+
+// A second assistant may wait behind a large download. Keep cancellation
+// responsive while preserving one Node setup and one desktop deployment.
+func waitForInstaller(ctx context.Context, lock *sync.Mutex, progress func(string), waiting string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if lock.TryLock() {
+		return nil
+	}
+	if progress != nil {
+		progress(waiting)
+	}
+	tick := time.NewTicker(150 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			if lock.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
+func probeNode(ctx context.Context, path string) string {
+	probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	out, err := runToolCommand(probe, path, []string{"--version"}, nil, false)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
 func (m *toolManager) ensureNode(ctx context.Context, progress func(string)) (string, error) {
-	m.nodeMu.Lock()
+	if err := waitForInstaller(ctx, &m.nodeMu, progress, "正在等待另一项命令行环境准备完成……"); err != nil {
+		return "", err
+	}
 	defer m.nodeMu.Unlock()
 	active := filepath.Join(m.root, "node", "active.json")
-	repair := false
 	var saved struct {
 		Path string `json:"path"`
 	}
 	if b, e := os.ReadFile(active); e == nil && json.Unmarshal(b, &saved) == nil && pathInside(m.root, saved.Path) {
 		if _, e = os.Stat(saved.Path); e == nil {
-			probe, cancel := context.WithTimeout(ctx, 4*time.Second)
-			out, healthy := runToolCommand(probe, saved.Path, []string{"--version"}, nil, false)
-			cancel()
-			if healthy == nil && strings.HasPrefix(strings.TrimSpace(out), "v24.") {
+			if strings.HasPrefix(probeNode(ctx, saved.Path), "v24.") {
 				m.mu.Lock()
 				m.node = saved.Path
 				m.mu.Unlock()
@@ -575,7 +652,6 @@ func (m *toolManager) ensureNode(ctx context.Context, progress func(string)) (st
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
-			repair = true
 		}
 	}
 	arch := map[string]string{"amd64": "x64", "arm64": "arm64"}[m.arch]
@@ -652,6 +728,9 @@ func (m *toolManager) ensureNode(ctx context.Context, progress func(string)) (st
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
+			if localTransferFailure(err) {
+				return "", err
+			}
 			lastErr = err
 			continue
 		}
@@ -672,24 +751,23 @@ func (m *toolManager) ensureNode(ctx context.Context, progress func(string)) (st
 			continue
 		}
 		inside := "node-" + v + "-" + osname + "-" + arch
-		if repair {
-			if _, e := os.Stat(dest); e == nil {
-				if e = os.Rename(dest, dest+".broken-"+fmt.Sprint(time.Now().UnixNano())); e != nil {
-					_ = os.RemoveAll(stage)
-					return "", e
-				}
-			}
+		// Never move or overwrite an existing runtime. Old launchers, including
+		// the other assistant's, may still reference its absolute path.
+		if _, e := os.Lstat(dest); e == nil {
+			dest += "-" + randHex(8)
+		} else if !os.IsNotExist(e) {
+			_ = os.RemoveAll(stage)
+			return "", e
 		}
 		if err = os.Rename(filepath.Join(stage, inside), dest); err != nil {
-			if _, e := os.Stat(filepath.Join(dest, filepath.FromSlash(program))); e != nil {
-				_ = os.RemoveAll(stage)
-				lastErr = err
-				continue
-			}
+			_ = os.RemoveAll(stage)
+			lastErr = err
+			continue
 		}
 		_ = os.RemoveAll(stage)
 		node := filepath.Join(dest, filepath.FromSlash(program))
-		if _, err = runToolCommand(ctx, node, []string{"--version"}, nil, false); err != nil {
+		if probeNode(ctx, node) != v || ctx.Err() != nil {
+			_ = os.RemoveAll(dest)
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
@@ -698,6 +776,7 @@ func (m *toolManager) ensureNode(ctx context.Context, progress func(string)) (st
 		}
 		b, _ := json.Marshal(map[string]string{"path": node})
 		if err = writePrivateFile(active, b); err != nil {
+			_ = os.RemoveAll(dest)
 			return "", err
 		}
 		m.mu.Lock()
@@ -713,27 +792,51 @@ func (m *toolManager) ensureNode(ctx context.Context, progress func(string)) (st
 	}
 	return "", errInstallDependency
 }
+
+const cliPathNotice = "未能设置终端路径，可从接上AI打开命令行。"
+
+// Only after a managed CLI has been verified. The app launches it using
+// its receipt, even if the user cannot change the shell's global PATH.
+func (m *toolManager) configureCLIPath(agent string, progress func(string)) {
+	if m.isolate || m.state(agent).CLIExternal {
+		return
+	}
+	progress("正在设置命令行全局 PATH……")
+	if err := ensurePersistentToolPath(); err != nil {
+		m.diagnostic(agent, "cli", "path", "local", "", err)
+		progress(cliPathNotice)
+	}
+}
+
 func (m *toolManager) installCLI(ctx context.Context, agent string, update bool, progress func(string)) error {
 	// The user may have installed or removed the CLI elsewhere since the last probe.
 	m.forgetCLIProbe(agent)
 	if !update && m.cliReadyContext(ctx, agent) {
-		progress("正在设置命令行全局 PATH……")
-		if err := ensurePersistentToolPath(); err != nil {
-			return fmt.Errorf("写入命令行 PATH 失败：%w", err)
-		}
+		m.configureCLIPath(agent, progress)
 		progress("命令行版本已安装，正在检查桌面版……")
 		return nil
 	}
 	if !update && !m.isolate {
 		if imported, err := m.importOfflineCLI(ctx, agent, progress); imported || err != nil {
+			if imported && err == nil {
+				m.configureCLIPath(agent, progress)
+			}
 			return err
 		}
 	}
-	release, registry, err := m.latestFrom(ctx, agent)
+	minimum := ""
+	if update {
+		state := m.state(agent)
+		minimum = state.LatestCLI
+		if intent := state.CLIInstall; intent != nil && intent.Status == "running" && intent.TargetVersion != "" {
+			minimum = intent.TargetVersion
+		}
+	}
+	release, registry, err := m.latestFrom(ctx, agent, minimum)
 	if err != nil {
 		return err
 	}
-	if update && (!newerVersion(release.Version, m.state(agent).CLIVersion) || newerVersion(m.state(agent).LatestCLI, release.Version)) {
+	if update && !newerVersion(release.Version, m.state(agent).CLIVersion) {
 		return errors.New("下载源未提供目标版本，已保留当前命令行")
 	}
 	if update {
@@ -756,24 +859,25 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	if err = os.MkdirAll(base, 0700); err != nil {
 		return err
 	}
-	stage, err := os.MkdirTemp(base, "install-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(stage)
+	var stage string
 	allRegs := m.npmRegistryList()
 	primaryReg := allRegs[0]
 	registries := []string{registry}
 	if registry == primaryReg && len(allRegs) > 1 {
 		registries = append(registries, allRegs[1:]...)
 	}
-	var out string
-	var commandErr error
-	usedSource := "npmmirror"
 	for idx, reg := range registries {
-		isPrimary := reg == primaryReg
+		// An interrupted npm install can leave apparently complete modules
+		// behind. Never let fallback inherit that prefix.
+		stage, err = os.MkdirTemp(base, "install-")
+		if err != nil {
+			return storageFailure("npm", err)
+		}
+		defer os.RemoveAll(stage)
+		isPrimary := reg == primaryReg && reg != npmOfficial
+		usedSource := "official"
 		if idx > 0 {
-			progress("国内 npm 镜像连接异常，切换官方 npm 源重试……")
+			progress("国内镜像未能完成安装，切换官方 npm 源重试……")
 		} else if isPrimary {
 			progress("正在从国内镜像安装 " + agentName(agent) + " 命令行版本……")
 		} else {
@@ -781,34 +885,31 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 		}
 		if isPrimary {
 			usedSource = "npmmirror"
-		} else {
-			usedSource = "official"
 		}
 		env := m.environmentForRegistry(reg)
-		args := []string{npm, "install", "--global", "--prefix", stage, "--registry", reg, "--ignore-scripts=false", "--include=optional", "--no-audit", "--no-fund", "--fetch-retries=1", "--fetch-timeout=30000", packageName(agent) + "@" + release.Version}
-		out, commandErr = runToolCommand(ctx, node, args, env, true)
+		args := []string{npm, "install", "--global", "--prefix", stage, "--registry", reg, "--ignore-scripts=false", "--include=optional", "--no-audit", "--no-fund", "--fetch-retries=1", "--fetch-retry-mintimeout=1000", "--fetch-timeout=30000", packageName(agent) + "@" + release.Version}
+		out, commandErr := runToolCommand(ctx, node, args, env, true)
 		m.diagnostic(agent, "cli", "npm", usedSource, out, commandErr)
-		if commandErr == nil || ctx.Err() != nil {
-			break
-		}
-	}
-	if err = commandErr; err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return processFailure("npm", usedSource, out, err)
-	}
-	entry, err := npmEntry(stage, node, agent, m.goos)
-	if err != nil {
-		return err
-	}
-	verifyOut, verifyErr := runToolCommand(ctx, entry.Program, append(append([]string{}, entry.Args...), "--version"), m.environment(), false)
-	m.diagnostic(agent, "cli", "verify", usedSource, verifyOut, verifyErr)
-	if verifyErr != nil {
-		return processFailure("verify", usedSource, verifyOut, verifyErr)
-	}
-	if cliVersionPattern.FindString(verifyOut) != release.Version {
-		return errors.New("命令行版本校验失败，已保留当前安装")
+		if commandErr != nil {
+			if errors.Is(commandErr, os.ErrPermission) {
+				return storageFailure("npm", commandErr)
+			}
+			err = processFailure("npm", usedSource, out, commandErr)
+		} else {
+			err = m.verifyStagedCLI(ctx, stage, node, agent, usedSource, release.Version)
+		}
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !retryNPMSource(err) || idx == len(registries)-1 {
+			return err
+		}
 	}
 	if update && !m.isolate && running(agent) {
 		return errors.New("命令行正在运行，请保存任务并关闭后重试更新")
@@ -823,7 +924,7 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	if err = os.Rename(stage, dest); err != nil {
 		return err
 	}
-	entry, err = npmEntry(dest, node, agent, m.goos)
+	entry, err := npmEntry(dest, node, agent, m.goos)
 	if err != nil {
 		return err
 	}
@@ -848,17 +949,63 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	}
 	m.probed[agent] = time.Now()
 	m.mu.Unlock()
-	m.saveInspection(agent)
-	// A version update replaces the shim in place. Leave PATH untouched.
-	if update {
-		return nil
-	}
-	progress("正在设置命令行全局 PATH……")
-	if err := ensurePersistentToolPath(); err != nil {
-		return fmt.Errorf("写入命令行 PATH 失败：%w", err)
+	m.saveInspection(agent, "cli")
+	// Updates replace the shim in place.
+	if !update {
+		m.configureCLIPath(agent, progress)
 	}
 	return nil
 }
+
+func retryNPMSource(err error) bool {
+	var failure *InstallFailure
+	if !errors.As(err, &failure) {
+		return false
+	}
+	switch failure.Code {
+	case "network", "dns", "tls", "npm", "incomplete":
+		return true
+	}
+	return false
+}
+
+func (m *toolManager) verifyStagedCLI(ctx context.Context, stage, node, agent, source, expected string) error {
+	entry, err := npmEntry(stage, node, agent, m.goos)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return storageFailure("verify", err)
+		}
+		if os.IsNotExist(err) {
+			return installFailure("incomplete", "verify", source, "命令行安装包缺少入口文件，已保留当前安装。", err)
+		}
+		return err
+	}
+	return m.verifyCLIEntry(ctx, entry, agent, source, expected)
+}
+
+func (m *toolManager) verifyCLIEntry(ctx context.Context, entry toolEntry, agent, source, expected string) error {
+	probe, cancel := context.WithTimeout(ctx, cliVersionTimeout)
+	defer cancel()
+	out, err := runToolCommand(probe, entry.Program, append(append([]string{}, entry.Args...), "--version"), m.environment(), false)
+	m.diagnostic(agent, "cli", "verify", source, out, err)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return storageFailure("verify", err)
+		}
+		// npm can exit successfully while optional platform binaries were
+		// skipped by a mirror. A clean prefix from the other registry can fix it.
+		lower := strings.ToLower(out)
+		if os.IsNotExist(err) || strings.Contains(lower, "missing optional dependency") || strings.Contains(lower, "module_not_found") {
+			return installFailure("incomplete", "verify", source, "命令行安装包缺少当前系统需要的组件，已保留当前安装。", err)
+		}
+		return processFailure("verify", source, out, err)
+	}
+	if cliVersionPattern.FindString(out) != expected {
+		return errors.New("命令行版本校验失败，已保留当前安装")
+	}
+	return nil
+}
+
 func npmEntry(prefix, node, agent, goos string) (toolEntry, error) {
 	root := filepath.Join(prefix, "node_modules", filepath.FromSlash(packageName(agent)))
 	if goos != "windows" {
@@ -895,6 +1042,12 @@ func npmEntry(prefix, node, agent, goos string) (toolEntry, error) {
 // Do not publish a new in-memory version unless both the launch shim and
 // its receipt are ready. A locked shim must leave the old launcher intact.
 func (m *toolManager) activateCLI(agent string, entry toolEntry) error {
+	m.mu.Lock()
+	node := m.node
+	m.mu.Unlock()
+	return m.activateCLIWithNode(agent, entry, node)
+}
+func (m *toolManager) activateCLIWithNode(agent string, entry toolEntry, node string) error {
 	path := m.receipt(agent)
 	old, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
@@ -904,7 +1057,7 @@ func (m *toolManager) activateCLI(agent string, entry toolEntry) error {
 	if err = writePrivateFile(path, next); err != nil {
 		return err
 	}
-	if err = m.writeLauncher(agent, entry); err != nil {
+	if err = m.writeLauncher(agent, entry, node); err != nil {
 		if old == nil {
 			return errors.Join(err, os.Remove(path))
 		}
@@ -913,34 +1066,61 @@ func (m *toolManager) activateCLI(agent string, entry toolEntry) error {
 	return nil
 }
 
-func (m *toolManager) writeLauncher(agent string, e toolEntry) error {
+// A batch file is decoded in the console code page. Keep the profile path
+// out of its text, including spaces, Unicode and literal percent signs.
+func (m *toolManager) windowsLauncher(e toolEntry, node string) (string, error) {
+	relative := func(p string) (string, error) {
+		rel, err := filepath.Rel(m.root, p)
+		if err != nil || !filepath.IsLocal(rel) || strings.ContainsAny(rel, "%\"\r\n") {
+			return "", errors.New("无效的命令行入口")
+		}
+		return `%~dp0..\` + strings.ReplaceAll(rel, "/", `\`), nil
+	}
+	line := "@echo off\r\nsetlocal DisableDelayedExpansion\r\n"
+	if node != "" {
+		dir, err := relative(filepath.Dir(node))
+		if err != nil {
+			return "", err
+		}
+		line += `set "PATH=` + dir + `;%PATH%"` + "\r\n"
+	}
+	for i, path := range append([]string{e.Program}, e.Args...) {
+		rel, err := relative(path)
+		if err != nil {
+			return "", err
+		}
+		if i != 0 {
+			line += " "
+		}
+		line += `"` + rel + `"`
+	}
+	return line + " %*\r\n", nil
+}
+
+func (m *toolManager) writeLauncher(agent string, e toolEntry, node string) error {
 	d := filepath.Join(m.root, "bin")
 	if err := os.MkdirAll(d, 0700); err != nil {
 		return err
 	}
-	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
-	line := "#!/bin/sh\nexec " + quote(e.Program)
-	m.mu.Lock()
-	node := m.node
-	m.mu.Unlock()
-	if node != "" {
-		line = "#!/bin/sh\nexport PATH=" + quote(filepath.Dir(node)) + ":\"$PATH\"\nexec " + quote(e.Program)
-	}
-	for _, a := range e.Args {
-		line += " " + quote(a)
-	}
-	line += " \"$@\"\n"
+	var line string
 	name := agent
 	if m.goos == "windows" {
 		name += ".cmd"
-		line = "@echo off\r\n\"" + e.Program + "\""
+		var err error
+		line, err = m.windowsLauncher(e, node)
+		if err != nil {
+			return err
+		}
+	} else {
+		quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+		line = "#!/bin/sh\nexec " + quote(e.Program)
 		if node != "" {
-			line = "@echo off\r\nset \"PATH=" + filepath.Dir(node) + ";%PATH%\"\r\n\"" + e.Program + "\""
+			line = "#!/bin/sh\nexport PATH=" + quote(filepath.Dir(node)) + ":\"$PATH\"\nexec " + quote(e.Program)
 		}
 		for _, a := range e.Args {
-			line += " \"" + a + "\""
+			line += " " + quote(a)
 		}
-		line += " %*\r\n"
+		line += " \"$@\"\n"
 	}
 	tmp, err := os.CreateTemp(d, ".launcher-")
 	if err != nil {
@@ -967,11 +1147,11 @@ func (d *toolDownloader) text(ctx context.Context, raw string, limit int64) ([]b
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errInstallNetwork
+		return nil, transferFailure("metadata", raw, 0, e)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return nil, errInstallNetwork
+		return nil, transferFailure("metadata", raw, res.StatusCode, nil)
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit))
 	if err != nil && ctx.Err() != nil {

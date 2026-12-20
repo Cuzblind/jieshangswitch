@@ -44,7 +44,7 @@ func (a *App) confirmRestore(r DesktopRequest) error {
 		v.Extra = "检测到接入后修改过的设置，恢复可能覆盖这些修改。"
 	} else if r.Agent != "" {
 		p := paths()
-		edits, err := p.EditedSinceWrite()
+		edits, err := p.EditedForAgent(r.Agent)
 		if err != nil {
 			return errors.New("无法读取备份记录，请先检查本机配置")
 		}
@@ -72,6 +72,9 @@ func scopedSnapshots(agent string) ([]runtimeFileSnapshot, error) {
 	files := []string{filepath.Join(p.Dir(), "backup-manifest.tsv"), modelPrefsPath()}
 	tracked := []string{p.CodexConfig(), p.Zshrc(), p.Bashrc()}
 	if agent == "claude" {
+		if _, _, err := onboardingRestoreState(); err != nil {
+			return nil, err
+		}
 		tracked = []string{p.ClaudeSettings()}
 		gui, err := readGUIBackups()
 		if err != nil {

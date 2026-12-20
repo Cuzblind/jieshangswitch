@@ -113,7 +113,7 @@ type ClaudeOpts struct {
 }
 
 // WriteClaude mirrors write_claude_settings (python3 branch).
-func (p Paths) WriteClaude(o ClaudeOpts) error {
+func (p Paths) WriteClaude(o ClaudeOpts) (result error) {
 	configMu.Lock()
 	defer configMu.Unlock()
 	origin, err := NormalizeOrigin(o.Origin)
@@ -133,7 +133,7 @@ func (p Paths) WriteClaude(o ClaudeOpts) error {
 	if o.ManageModels && hasAliases && strings.TrimSpace(o.Model) == "" {
 		return fmt.Errorf("%w: managed Claude aliases require ClaudeOpts.Model", ErrBadInput)
 	}
-	m, err := p.loadManifest()
+	m, err := p.loadManifestFor("claude")
 	if err != nil {
 		return err
 	}
@@ -183,10 +183,12 @@ func (p Paths) WriteClaude(o ClaudeOpts) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
+	m.writes = &configWrites{root: p.Root}
+	defer m.writes.rollback(&result)
 	if err := m.backupOnce(path); err != nil {
 		return err
 	}
-	if err := atomicWrite(path, out, 0o600); err != nil {
+	if err := m.writes.write(path, out, 0o600); err != nil {
 		return err
 	}
 	m.claudeOrigin = origin
@@ -218,10 +220,10 @@ type CodexOpts struct {
 func (p Paths) WriteCodexCatalog(models []CatalogModel) (string, error) {
 	configMu.Lock()
 	defer configMu.Unlock()
-	return p.writeCodexCatalog(models)
+	return p.writeCodexCatalog(models, nil)
 }
 
-func (p Paths) writeCodexCatalog(models []CatalogModel) (string, error) {
+func (p Paths) writeCodexCatalog(models []CatalogModel, writes *configWrites) (string, error) {
 	if len(models) == 0 {
 		return "", nil
 	}
@@ -310,14 +312,14 @@ func (p Paths) writeCodexCatalog(models []CatalogModel) (string, error) {
 	if err := os.MkdirAll(p.Dir(), 0o700); err != nil {
 		return "", err
 	}
-	if err := atomicWrite(catPath, raw, 0o600); err != nil {
+	if err := writes.write(catPath, raw, 0o600); err != nil {
 		return "", err
 	}
 	return catPath, nil
 }
 
 // WriteCodex mirrors write_codex_config + write_codex_env_file + write_shell_rc.
-func (p Paths) WriteCodex(o CodexOpts) error {
+func (p Paths) WriteCodex(o CodexOpts) (result error) {
 	configMu.Lock()
 	defer configMu.Unlock()
 	origin, err := NormalizeOrigin(o.Origin)
@@ -331,7 +333,7 @@ func (p Paths) WriteCodex(o CodexOpts) error {
 	if model != "" && !reModel.MatchString(model) {
 		return ErrBadInput
 	}
-	m, err := p.loadManifest()
+	m, err := p.loadManifestFor("codex")
 	if err != nil {
 		return err
 	}
@@ -374,24 +376,21 @@ func (p Paths) WriteCodex(o CodexOpts) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
+	m.writes = &configWrites{root: p.Root}
+	defer m.writes.rollback(&result)
 	if err := m.backupOnce(path); err != nil {
 		return err
 	}
 	if catalogPath != "" {
-		if _, err := p.writeCodexCatalog(o.CatalogModels); err != nil {
+		if _, err := p.writeCodexCatalog(o.CatalogModels, m.writes); err != nil {
 			return err
 		}
 	}
-	if err := writeConfig(path, []byte(out), 0o600); err != nil {
+	if err := m.writes.config(path, cur, out, 0o600); err != nil {
 		return err
 	}
-	if err := m.recordWrite(path, []byte(out)); err != nil {
+	if err := m.recordCodexUpdate(path, cur, out); err != nil {
 		return err
-	}
-	if o.ClearCatalog && !p.catalogStillReferenced(out) {
-		if err := removeFile(p.CodexCatalog()); err != nil {
-			return err
-		}
 	}
 	if !o.SkipShellEnv {
 		// codex.env (ours; never backed up)
@@ -399,7 +398,7 @@ func (p Paths) WriteCodex(o CodexOpts) error {
 			return err
 		}
 		env := fmt.Sprintf("export %s=%s\n", CodexEnvName, shellQuote(o.Secret))
-		if err := atomicWrite(p.CodexEnv(), []byte(env), 0o600); err != nil {
+		if err := m.writes.write(p.CodexEnv(), []byte(env), 0o600); err != nil {
 			return err
 		}
 		// shell rc
@@ -414,10 +413,15 @@ func (p Paths) WriteCodex(o CodexOpts) error {
 			return err
 		}
 		rcOut := renderRC(cur)
-		if err := writeConfig(rc, []byte(rcOut), 0o644); err != nil {
+		if err := m.writes.config(rc, cur, rcOut, 0o644); err != nil {
 			return err
 		}
-		if err := m.recordWrite(rc, []byte(rcOut)); err != nil {
+		if err := m.recordCodexUpdate(rc, cur, rcOut); err != nil {
+			return err
+		}
+	}
+	if o.ClearCatalog && !p.catalogStillReferenced(out) {
+		if err := removeFile(p.CodexCatalog()); err != nil {
 			return err
 		}
 	}
@@ -482,7 +486,7 @@ func (p Paths) Clear() error {
 	if err != nil {
 		return err
 	}
-	if err := p.checkCleanupPaths(); err != nil {
+	if err := p.checkCleanupPaths(""); err != nil {
 		return err
 	}
 	if err := p.clearFiles(m, nil, "", ""); err != nil {
@@ -538,7 +542,7 @@ func (p Paths) clearFiles(m *manifest, backups map[string]originalBackup, origin
 
 func (p Paths) clearSiteFiles(agent string) error {
 	for _, name := range siteFiles {
-		if agent != "" && !(agent == "codex" && (name == "codex.env" || name == "codex-catalog.json")) {
+		if !siteInScope(name, agent) {
 			continue
 		}
 		if name == "codex-catalog.json" {
@@ -587,18 +591,22 @@ func hasLine(text, line string) bool {
 // trimNL mimics $(...) stripping trailing newlines.
 func trimNL(s string) string { return strings.TrimRight(s, "\n") }
 
+// A truncated marker must not discard everything after it. Delay removal
+// until the corresponding end, keeping any earlier unmatched starts intact.
 func stripBlock(lines []string, start, end string) []string {
-	out := []string{}
-	skip := false
-	for _, l := range lines {
-		switch {
-		case l == start:
-			skip = true
-		case l == end:
-			skip = false
-		case !skip:
-			out = append(out, l)
+	out := make([]string, 0, len(lines))
+	pending := -1
+	for _, line := range lines {
+		marker := strings.TrimSuffix(line, "\r")
+		if marker == start {
+			pending = len(out)
 		}
+		if marker == end && pending >= 0 {
+			out = out[:pending]
+			pending = -1
+			continue
+		}
+		out = append(out, line)
 	}
 	return out
 }

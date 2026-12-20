@@ -387,10 +387,27 @@ func TestEnsureNodeFallbackCoversFullPipelineAndHonorsCancel(t *testing.T) {
 			slots: make(chan struct{}, 3),
 		}
 
+		// Both launchers can refer to the old binary by absolute path. A
+		// transient failed probe is not permission to move its directory.
+		old := filepath.Join(m.root, "node", version, "bin", "node")
+		const previous = "#!/bin/sh\nexit 1\n"
+		if err := os.MkdirAll(filepath.Dir(old), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(old, []byte(previous), 0700); err != nil {
+			t.Fatal(err)
+		}
+		active, _ := json.Marshal(map[string]string{"path": old})
+		if err := writePrivateFile(filepath.Join(m.root, "node", "active.json"), active); err != nil {
+			t.Fatal(err)
+		}
 		var progress []string
 		nodePath, err := m.ensureNode(ctx, func(line string) {
 			progress = append(progress, line)
 		})
+		if b, e := os.ReadFile(old); e != nil || string(b) != previous {
+			t.Fatalf("moved an existing runtime: %v", e)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]string(nil), reqs...), progress, nodePath, err
@@ -493,5 +510,116 @@ func TestComponentPreservesOfficialSourceAndNoticeAcrossDownloadTicks(t *testing
 	m.component("codex", "cli", "running", "正在从国内镜像安装 Codex 命令行版本……", nil)
 	if got := m.states["codex"].CLIInstall; got.Source != "npmmirror" || got.Notice != "" {
 		t.Fatalf("npm mirror phase did not reset source/notice: %+v", got)
+	}
+}
+
+func TestNPMRegistrySkipsStalePrimaryForPinnedUpdate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v := "0.177.3"
+		if strings.HasPrefix(r.URL.Path, "/official/") {
+			v = "0.179.0"
+		}
+		_, _ = fmt.Fprintf(w, `{"name":"@openai/codex","version":"%s","dist":{"tarball":"https://registry.npmjs.org/example.tgz"}}`, v)
+	}))
+	defer srv.Close()
+	m := &toolManager{npmRegistries: []string{srv.URL + "/mirror", srv.URL + "/official"}, download: testDownloader(srv)}
+	r, source, err := m.latestFrom(t.Context(), "codex", "0.178.0")
+	if err != nil || r.Version != "0.179.0" || source != srv.URL+"/official" {
+		t.Fatal(source, r.Version, err)
+	}
+	if _, _, err = m.latestFrom(t.Context(), "codex", "0.180.0"); err == nil {
+		t.Fatal("ignored update target")
+	}
+}
+
+func TestNPMRegistryIsolatesPartialInstallAndStopsOnLocalErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake npm")
+	}
+	for _, tc := range []struct {
+		result string
+		code   string
+		tries  int
+	}{
+		{"missing", "", 2}, {"denied", "filesystem", 1}, {"disk", "disk", 1}, {"wrong-version", "verify", 1},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("RELAY_HOME", home)
+			t.Setenv("SHELL", "/bin/sh")
+			m := newToolManager()
+			m.isolate = true
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"name":"@openai/codex","version":"1.2.3","dist":{"tarball":"https://registry.npmjs.org/example.tgz"}}`))
+			}))
+			defer srv.Close()
+			m.npmRegistries = []string{srv.URL + "/mirror", srv.URL + "/official"}
+			m.download = testDownloader(srv)
+			node := filepath.Join(m.root, "node", "v24.0.0", "bin", "node")
+			if err := os.MkdirAll(filepath.Dir(node), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const fake = `#!/bin/sh
+set -eu
+if [ "$1" = "--version" ]; then echo v24.0.0; exit 0; fi
+if [ "$2" = "--version" ]; then
+  case "$1" in
+    *bin/codex.js) if [ -f "$1" ]; then cat "$1"; else echo MODULE_NOT_FOUND >&2; exit 1; fi ;;
+    *) exit 2 ;;
+  esac
+  exit 0
+fi
+[ "$2" = "install" ] && [ "$4" = "--prefix" ] || exit 2
+echo "$5" >> "$HOME/attempts"
+[ ! -e "$5/mirror-remnant" ] || exit 3
+p="$5/lib/node_modules/@openai/codex"
+mkdir -p "$p/bin"
+echo '{"bin":{"codex":"bin/codex.js"}}' > "$p/package.json"
+case "$7" in
+  */mirror)
+    touch "$5/mirror-remnant"
+    case 'FIXTURE' in
+      denied) echo EACCES >&2; exit 1 ;;
+      disk) echo ENOSPC >&2; exit 1 ;;
+      wrong-version) echo 0.0.1 > "$p/bin/codex.js" ;;
+    esac ;;
+  */official) echo 1.2.3 > "$p/bin/codex.js" ;;
+esac
+`
+			if err := os.WriteFile(node, []byte(strings.Replace(fake, "FIXTURE", tc.result, 1)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			data, _ := json.Marshal(map[string]string{"path": node})
+			if err := writePrivateFile(filepath.Join(m.root, "node", "active.json"), data); err != nil {
+				t.Fatal(err)
+			}
+			err := m.installCLI(t.Context(), "codex", false, func(string) {})
+			if tc.code == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				entry, ok := m.readEntry("codex")
+				if !ok || entry.Version != "1.2.3" {
+					t.Fatal("missing receipt")
+				}
+			} else {
+				var f *InstallFailure
+				if tc.code == "verify" {
+					if err == nil || !strings.Contains(err.Error(), "版本校验失败") {
+						t.Fatal(err)
+					}
+				} else if !errors.As(err, &f) || f.Code != tc.code {
+					t.Fatal(err)
+				}
+				if _, ok := m.readEntry("codex"); ok {
+					t.Fatal("activated failed install")
+				}
+			}
+			b, err := os.ReadFile(filepath.Join(home, "attempts"))
+			if err != nil || strings.Count(string(b), "\n") != tc.tries {
+				t.Fatal(string(b), err)
+			}
+		})
 	}
 }

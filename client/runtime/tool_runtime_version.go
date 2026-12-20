@@ -14,17 +14,42 @@ import (
 	"time"
 )
 
+func (s ToolStatus) needsGUIRecheck() bool {
+	c := s.GUIInstall
+	if c != nil && c.Status == "running" {
+		return false
+	}
+	return s.GUIProbeFailed || s.GUIRegistrationIssue || c != nil && c.Failure != nil &&
+		(c.Failure.Code == "probe" || c.Failure.Code == "channel" || c.Failure.Code == "permission" ||
+			c.Failure.Code == "policy" || c.Failure.Code == "filesystem" || strings.EqualFold(c.Failure.NativeCode, "0X80073CF6"))
+}
+
 // Refresh when returning from another app or choosing a model. Never poll
 // local sessions on a timer or wait for this evidence before opening a tool.
 func (a *App) refreshRuntimeEvidence() {
-	if a.env.inspectRuntime == nil {
+	if a.env.inspectRuntime != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			a.env.inspectRuntime(ctx)
+		}()
+	}
+	// Coming back from Windows Settings or the Store should refresh the
+	// affected package even when the six-hour online check is not due.
+	// refreshGUI coalesces probes and applies its short local cache.
+	if a.env.GOOS != "windows" || a.env.ToolSnapshot == nil || a.env.inspectGUIContext == nil {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		a.env.inspectRuntime(ctx)
-	}()
+	for _, tool := range a.env.ToolSnapshot() {
+		if !tool.needsGUIRecheck() {
+			continue
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), guiProbeTimeout)
+			defer cancel()
+			a.env.inspectGUIContext(ctx, tool.Agent)
+		}()
+	}
 }
 
 var modelVersionError = regexp.MustCompile(`(?i)\b(Claude Code|Codex(?: CLI)?) ([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}) does not support this model; version ([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}) or newer is required\b`)

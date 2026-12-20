@@ -28,15 +28,22 @@ func (b *tailBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 func runToolCommand(ctx context.Context, program string, args, env []string, install bool) (string, error) {
+	var c *exec.Cmd
 	if strings.EqualFold(filepath.Ext(program), ".cmd") || strings.EqualFold(filepath.Ext(program), ".bat") {
-		quoted := "\"" + strings.ReplaceAll(program, "\"", "") + "\""
-		for _, a := range args {
-			quoted += " \"" + strings.ReplaceAll(a, "\"", "") + "\""
+		// Only version probes use batch files. cmd.exe does not understand
+		// Go's normal argv quoting. Keep the script path out of the command.
+		if len(args) != 1 || args[0] != "--version" || strings.ContainsAny(program, "\"\r\n") {
+			return "", os.ErrInvalid
 		}
-		program = filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
-		args = []string{"/d", "/s", "/c", "\"" + quoted + "\""}
+		c = hidden(exec.CommandContext(ctx, filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")))
+		c.SysProcAttr.CmdLine = `cmd.exe /d /v:off /s /c ""%JIESHANGAI_CLI_FILE%" --version"`
+		if env == nil {
+			env = os.Environ()
+		}
+		env = append(env, "JIESHANGAI_CLI_FILE="+program)
+	} else {
+		c = hidden(exec.CommandContext(ctx, program, args...))
 	}
-	c := hidden(exec.CommandContext(ctx, program, args...))
 	c.Env = env
 	c.Stdin = nil
 	c.WaitDelay = 2 * time.Second
@@ -80,7 +87,7 @@ func runToolCommand(ctx context.Context, program string, args, env []string, ins
 	return string(b.b), err
 }
 func launchToolTerminal(agent string, e toolEntry, secret string, env []string) error {
-	return launch(agent, secret)
+	return launchWindowsCLI(agent, secret, e)
 }
 
 // WindowsApps (MSIX) folders deny CreateProcess to normal callers — the beta.5

@@ -177,7 +177,8 @@ describe("home layout", () => {
     await userEvent.click(panel.getByRole("button", { name: "更换模型" }));
     const dialog = within(await screen.findByRole("dialog", { name: "省钱线路 · 桌面模型" }));
     expect(dialog.getAllByRole("listitem")).toHaveLength(2);
-    expect(dialog.getByText("当前默认")).toBeVisible();
+    // The dialog is mounted before its opening animation becomes visible.
+    await waitFor(() => expect(dialog.getByText("当前默认")).toBeVisible());
     await userEvent.type(dialog.getByRole("textbox"), "DEEP");
     expect(dialog.getAllByRole("listitem")).toHaveLength(1);
     expect(dialog.getByRole("button", { name: "将 DeepSeek V3.2 设为默认" })).toBeEnabled();
@@ -549,6 +550,268 @@ describe("daily use with saved settings", () => {
     expect(api.action).toHaveBeenLastCalledWith("update-tool", "codex", false);
   });
 
+  it("treats a terminal PATH restriction as a notice and keeps both Codex launch actions", async () => {
+    const state = saved();
+    const notice = "未能设置终端路径，可从接上AI打开命令行。";
+    state.tools = [tool({ agent: "codex", cliInstall: { status: "ready", phase: "path", notice } })];
+    state.installTasks = [{ agent: "codex", component: "cli", busy: false, line: "命令行已安装。" }];
+    api.state.mockResolvedValue(state);
+    render(<App />);
+    const codex = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(codex.getByText(notice)).toBeVisible();
+    expect(codex.getByRole("button", { name: /打开 Codex/ })).toBeEnabled();
+    expect(codex.getByRole("button", { name: /用命令行打开/ })).toBeEnabled();
+    expect(codex.queryByRole("button", { name: /重试安装|重试更新/ })).toBeNull();
+    expect(api.action).not.toHaveBeenCalled();
+    await userEvent.click(codex.getByRole("button", { name: /用命令行打开/ }));
+    expect(api.action).toHaveBeenLastCalledWith("launch", "codex", false);
+  });
+
+  const legacyRegistration = {
+    status: "failed", phase: "install", source: "mirror",
+    failure: { code: "installation", nativeCode: "0X80073CF6", message: "安装未完成，请复制安装诊断查看具体原因。" },
+  };
+
+  it("keeps working Codex entries after an alias denial and retries only the desktop on demand", async () => {
+    const state = saved();
+    state.tools = [tool({ agent: "codex", guiVersion: "26.1209.5187.0", latestGui: "26.1215.5372.0",
+      updateAvailable: true, guiInstall: { ...legacyRegistration, operation: "update", targetVersion: "26.1215.5372.0",
+        failure: { ...legacyRegistration.failure, code: "permission", appxAliasDenied: true,
+          appxParentAccess: "no-both", appxProfileAccess: "user-only" } } })];
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const codex = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(codex.getByText(/拒绝创建命令行别名/)).toBeVisible();
+    expect(codex.getByText(/0x80070005/)).toBeVisible();
+    expect(codex.getByRole("button", { name: /打开 Codex/ })).toBeEnabled();
+    expect(codex.getByRole("button", { name: /用命令行打开/ })).toBeEnabled();
+    expect(codex.queryByRole("button", { name: /重试安装|检查启动项|重试更新/ })).toBeNull();
+    expect(api.action).not.toHaveBeenCalled();
+    await userEvent.click(codex.getByRole("button", { name: "权限处理后重试" }));
+    expect(api.action).toHaveBeenCalledTimes(1);
+    expect(api.action).toHaveBeenCalledWith("update-tool", "codex", false, "gui");
+  });
+
+  it("keeps both working entry points after the beta.26 Windows restart and retries only the Codex desktop", async () => {
+    const state = saved();
+    state.tools = [
+      tool({ guiInstalled: false, guiVersion: undefined, guiInstall: legacyRegistration }),
+      tool({ agent: "codex", guiInstall: legacyRegistration, guiVersion: "26.1209.5187.0",
+        latestGui: "26.1215.2850.0", cliVersion: "0.178.0", latestCli: "0.179.0", updateAvailable: true }),
+    ];
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const codex = within(await screen.findByRole("article", { name: "Codex" }));
+    const claude = within(screen.getByRole("article", { name: "Claude Code" }));
+    expect(screen.queryByText("Claude、Codex 需要处理")).toBeNull();
+    expect(screen.getByRole("heading", { name: "已保留原来的配置" })).toBeVisible();
+    expect(codex.getByText("已检测到原版本 · 上次更新未完成")).toBeVisible();
+    expect(screen.queryByText("上次安装没有完成")).toBeNull();
+    expect(codex.queryByRole("alert")).toBeNull();
+    expect(codex.queryByText("重试安装")).toBeNull();
+    expect(codex.getByText(/Windows 未能注册/)).toBeVisible();
+    expect(codex.getByRole("button", { name: /用命令行打开/ })).toBeEnabled();
+    expect(claude.getByRole("button", { name: /用命令行打开/ })).toBeEnabled();
+    expect(claude.getByRole("button", { name: "重试安装" })).toBeEnabled();
+    expect(claude.queryByRole("button", { name: /安装桌面版/ })).toBeNull();
+    expect(api.action).not.toHaveBeenCalled();
+    await userEvent.click(codex.getByRole("button", { name: /打开 Codex/ }));
+    expect(api.action).toHaveBeenLastCalledWith("launch-gui", "codex", false);
+    await userEvent.click(codex.getByRole("button", { name: /用命令行打开/ }));
+    expect(api.action).toHaveBeenLastCalledWith("launch", "codex", false);
+    await userEvent.click(codex.getByRole("button", { name: /打开 Windows 应用设置/ }));
+    expect(api.action).toHaveBeenLastCalledWith("open-app-repair", "codex", false);
+    await userEvent.click(codex.getByRole("button", { name: "重试更新" }));
+    expect(api.action).toHaveBeenLastCalledWith("update-tool", "codex", false, "gui");
+    expect(api.action.mock.calls.some(([action]) => action === "install-suite")).toBe(false);
+  });
+
+  it("retains scoped CLI update recovery when the GUI and CLI both have a new version", async () => {
+    const state = saved();
+    state.tools = [tool({ agent: "codex", cliVersion: "0.178.0", latestCli: "0.179.0", latestGui: "26.1220.100.0",
+      cliInstall: { status: "failed", operation: "update", targetVersion: "0.179.0",
+        failure: { code: "network", message: "暂时无法下载" } } })];
+    api.state.mockResolvedValue(state);
+    render(<App />);
+    const codex = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(codex.getByRole("button", { name: /打开 Codex/ })).toBeEnabled();
+    await userEvent.click(codex.getByRole("button", { name: "重试更新" }));
+    expect(api.action).toHaveBeenLastCalledWith("update-tool", "codex", false, "cli");
+  });
+
+  it("leaves a failed Windows registration out of bulk updates while keeping a separate retry", async () => {
+    const state = saved();
+    state.tools = [tool({ agent: "codex", guiInstall: legacyRegistration, guiVersion: "26.1209.5187.0",
+      latestGui: "26.1215.2850.0", cliVersion: "0.178.0", latestCli: "0.179.0", updateAvailable: true })];
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "更新其他组件" }));
+    expect(api.action).toHaveBeenCalledTimes(1);
+    expect(api.action).toHaveBeenCalledWith("update-tool", "codex", false, "cli");
+    expect(screen.getByRole("button", { name: "重试更新" })).toBeEnabled();
+  });
+
+  it("keeps a real registration issue visible until Windows reports a healthy package", async () => {
+    const state = saved();
+    state.tools = [tool({ agent: "codex", guiRegistrationIssue: true, guiInstall: legacyRegistration })];
+    api.state.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(card.getByText(/桌面版注册异常 · 可以先用命令行/)).toBeVisible();
+    expect(card.getByRole("button", { name: /用命令行打开/ })).toBeEnabled();
+    expect(card.getByRole("button", { name: /打开 Windows 应用设置/ })).toBeEnabled();
+    expect(card.queryByRole("button", { name: /重试安装/ })).toBeNull();
+    expect(card.getByRole("button", { name: "重新检查更新" })).toBeEnabled();
+    const detail = within(await openDetail("Codex", "版本与组件"));
+    expect(detail.getByText(/4\.29\.0\.0 · 注册异常/)).toBeVisible();
+  });
+
+  it("only attempts to repair Windows registration after a second explicit click", async () => {
+    const state = saved();
+    state.tools = [tool({ agent: "codex", guiRegistrationIssue: true, guiInstall: legacyRegistration })];
+    api.state.mockResolvedValue(state);
+    api.action.mockImplementation(async (action, agent, confirm) => action === "home" ? state : {
+      ...state, view: confirm
+        ? { screen: "done", action: "home", agent, line: "已修复原版本的启动项。", button: "返回首页" }
+        : { screen: "confirm", action, agent, line: "要修复 Codex 的启动项吗？", button: "修复启动项" },
+    });
+    render(<App />);
+    const check = async () => {
+      await userEvent.click(await screen.findByRole("button", { name: "检查启动项" }));
+      const dialog = await screen.findByRole("dialog", { name: "请确认" });
+      await waitFor(() => expect(dialog).toBeVisible());
+      return within(dialog);
+    };
+    const first = await check();
+    expect(api.action.mock.calls).toEqual([["check-registration", "codex", false]]);
+    await userEvent.click(first.getByRole("button", { name: "先不" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.action.mock.calls.at(-1)).toEqual(["home"]);
+    const second = await check();
+    await userEvent.click(second.getByRole("button", { name: "修复启动项" }));
+    // Motion mounts the new description one frame before the dialog fades in.
+    await waitFor(() => expect(screen.getByText("已修复原版本的启动项。")).toBeVisible());
+    expect(api.action.mock.calls.slice(2)).toEqual([
+      ["check-registration", "codex", false], ["check-registration", "codex", true],
+    ]);
+  });
+
+  it.each([["Windows", false, true], ["Windows", true, false], ["macOS", false, false]] as const)(
+    "shows the registration check in the menu only on managed Windows desktops (%s, external=%s)", async (os, external, available) => {
+      const state = saved();
+      state.os = os;
+      state.tools = [tool({ agent: "claude", guiExternal: external })];
+      api.state.mockResolvedValue(state);
+      api.action.mockResolvedValue(state);
+      render(<App />);
+      const menu = within(await openMenu("Claude Code"));
+      const item = menu.queryByRole("menuitem", { name: "检查桌面版启动项" });
+      if (!available) {
+        expect(item).toBeNull();
+        return;
+      }
+      expect(item).toBeEnabled();
+      await userEvent.click(item!);
+      expect(api.action.mock.calls).toEqual([["check-registration", "claude", false]]);
+    },
+  );
+
+  it("rechecks a Windows query failure instead of installing or updating", async () => {
+    const state = saved();
+    state.tools = [tool({ agent: "codex", guiInstall: { status: "failed", operation: "update",
+      targetVersion: "26.1220.0.0", failure: { code: "probe", message: "暂时无法确认桌面版的安装和运行状态" } },
+      latestGui: "26.1220.0.0" })];
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(card.getByRole("button", { name: /打开 Codex/ })).toBeEnabled();
+    expect(card.queryByRole("button", { name: /重试安装|重试更新/ })).toBeNull();
+    await userEvent.click(card.getByRole("button", { name: "重新检查更新" }));
+    expect(api.action).toHaveBeenLastCalledWith("check-updates", undefined, false);
+  });
+
+  it("retires historical and in-memory errors after a healthy recheck", async () => {
+    const state = saved();
+    state.tools = [
+      tool({ guiInstall: legacyRegistration }),
+      tool({ agent: "codex", guiInstall: { status: "ready", phase: "rechecked" } }),
+    ];
+    state.installTasks = [{ agent: "codex", component: "update-gui", busy: false, line: "未完成", error: "Windows 未能注册桌面版" }];
+    api.state.mockResolvedValue(state);
+    render(<App />);
+    expect(await screen.findByRole("button", { name: /打开 Codex/ })).toBeEnabled();
+    expect(screen.queryByText(/未能注册|0X80073CF6|上次安装没有完成/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /重试安装|重试更新/ })).toBeNull();
+  });
+
+  it.each([true, false])("keeps the CLI accessible when Windows cannot query desktop (cached=%s)", async cached => {
+    const state = saved();
+    state.tools = [tool({ agent: "codex", guiProbeFailed: true, guiInstalled: cached, guiInspected: cached,
+      guiVersion: cached ? "26.1209.5187.0" : undefined, latestGui: "26.1215.2850.0", updateAvailable: cached })];
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(card.getByRole("button", { name: /用命令行打开/ })).toBeEnabled();
+    if (cached) expect(card.getByRole("button", { name: /打开 Codex/ })).toBeEnabled();
+    expect(screen.getByRole("heading", { name: "暂时无法确认 Codex 桌面版" })).toBeVisible();
+    expect(card.queryByRole("button", { name: /重试安装|安装桌面版|重试更新/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全部更新" })).toBeNull();
+    await userEvent.click(card.getByRole("button", { name: "重新检查更新" }));
+    expect(api.action).toHaveBeenLastCalledWith("check-updates", undefined, false);
+    const detail = within(await openDetail("Codex", "版本与组件"));
+    expect(detail.getByText(cached ? "26.1209.5187.0 · 暂未确认" : "暂未确认")).toBeVisible();
+    expect(detail.queryByRole("button", { name: /更新桌面版至|安装桌面版/ })).toBeNull();
+  });
+
+  it("keeps the command-line fallback after both updates fail without mixing up their error messages", async () => {
+    const state = saved();
+    state.tools = [tool({ agent: "codex", guiInstall: legacyRegistration, latestGui: "26.1215.2850.0",
+      cliInstall: { status: "failed", operation: "update", failure: { code: "network", message: "命令行下载失败" } },
+      latestCli: "2.2.0" })];
+    state.installTasks = [{ agent: "codex", component: "update-cli", busy: false, line: "未完成", error: "下载失败" }];
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(card.getByRole("button", { name: /用命令行打开/ })).toBeEnabled();
+    expect(card.getByText("命令行下载失败")).toBeVisible();
+    expect(card.queryByText(/0X80073CF6/)).toBeNull();
+    await userEvent.click(card.getByRole("button", { name: "重试更新" }));
+    expect(api.action).toHaveBeenLastCalledWith("update-tool", "codex", false, "cli");
+  });
+
+  it("offers a recheck and only the missing CLI while the desktop is unconfirmed", async () => {
+    const state = saved();
+    state.tools = [tool({ agent: "codex", cliInstalled: false, guiInstalled: false, guiInspected: false,
+      cliVersion: undefined, guiVersion: undefined, guiProbeFailed: true })];
+    state.statuses[1] = { ...state.statuses[1], installed: false, state: "nocli" };
+    api.state.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(card.getByRole("button", { name: "重新检查更新" })).toBeEnabled();
+    expect(card.getByRole("button", { name: /安装命令行/ })).toBeEnabled();
+    expect(card.queryByText(/需要重新安装|重试安装|安装桌面版|安装应用/)).toBeNull();
+  });
+
+  it("does not offer a direct download over the Store edition in the component details", async () => {
+    const state = saved();
+    state.tools = [tool({ latestGui: "20.0.0.0", guiInstall: { status: "failed", operation: "update", source: "msstore",
+      failure: { code: "channel", message: "请在商店中更新" } } })];
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    await screen.findByRole("article", { name: "Claude Code" });
+    const detail = within(await openDetail("Claude Code", "版本与组件"));
+    expect(detail.queryByRole("button", { name: /更新桌面版至/ })).toBeNull();
+    await userEvent.click(detail.getByRole("button", { name: "从原渠道更新桌面版" }));
+    expect(api.action).toHaveBeenLastCalledWith("update-tool", "claude", false, "guide-gui");
+  });
+
   it("rechecks a timeout without repair or reauthorization", async () => {
     const state = saved();
     state.view = { screen: "error", action: "retry", agent: "codex", button: "再试一次", line: "网关超时" };
@@ -629,6 +892,7 @@ describe("component versions", () => {
 
   it("offers independent Codex updates and labels runtime evidence as historical", async () => {
     const state = fixture({
+      statuses: [{ agent: "codex", name: "Codex", state: "ok", configured: true, badge: "能用了" }],
       tools: [tool({ agent: "codex", cliVersion: "0.177.3", latestCli: "0.177.4", guiVersion: "26.1209.1.0",
         runtimeVersion: "0.176.1", runtimeAt: "2026-12-16T05:00:00Z", latestGui: "26.1210.1.0", updateAvailable: true })],
       catalogs: { codex: { enabled: true, version: 1, agent: "codex", tier: "balanced", default_model: "test-gpt",
@@ -638,6 +902,10 @@ describe("component versions", () => {
     api.action.mockResolvedValue(state);
     render(<App />);
     const card = within(await screen.findByRole("article", { name: "Codex" }));
+    expect(card.getByText("Codex 上次会话使用的版本偏低")).toBeVisible();
+    expect(card.queryByText(/桌面版需要更新/)).toBeNull();
+    expect(card.getByRole("button", { name: /打开 Codex/ })).toBeEnabled();
+    expect(screen.queryByRole("heading", { name: /Codex 需要处理/ })).toBeNull();
     await userEvent.click(card.getByText("查看原因"));
     expect(card.getByText(/近期桌面会话 0.176.1 低于/)).toBeVisible();
     const detail = within(await openDetail("Codex", "版本与组件"));

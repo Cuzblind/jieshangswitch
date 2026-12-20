@@ -402,9 +402,12 @@ strip_rc() {
   [ -f "$path" ] && grep -qxF -- "$RC_START" "$path" || return 0
   mode=$(file_mode "$path" 644) || return 1
   text=$(awk -v start="$RC_START" -v end="$RC_END" '
-    $0 == start { skip = 1; next }
-    $0 == end { skip = 0; next }
-    !skip { print }
+    { marker=$0; sub(/\r$/, "", marker) }
+    marker == start { printf "%s", pending; pending=$0 ORS; next }
+    marker == end && pending != "" { pending=""; next }
+    pending != "" { pending=pending $0 ORS; next }
+    { print }
+    END { printf "%s", pending }
   ' "$path") || return 1
   printf '%s\n' "$text" | write_file "$path" "$mode"
 }

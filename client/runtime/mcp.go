@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,51 +66,6 @@ func mcpStore(agent string) string {
 func claudeJSONPath() string { return filepath.Join(homeDir(), ".claude.json") }
 func codexConfigPath() string {
 	return filepath.Join(homeDir(), ".codex", "config.toml")
-}
-
-// writeRuntimeFile publishes a complete file from a unique temp file on the
-// same volume. Only the temp file's permissions are changed.
-func writeRuntimeFile(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	var f *os.File
-	var err error
-	if runtime.GOOS == "windows" && mode == 0o600 {
-		// Go's file modes cannot express a private Windows DACL. Restrict the
-		// staging directory and empty file before writing any sensitive data.
-		stage, err := os.MkdirTemp(dir, ".jieshangai-private-*")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(stage)
-		tmp := filepath.Join(stage, "file")
-		if err := writePrivateFile(tmp, nil); err != nil {
-			return err
-		}
-		f, err = os.OpenFile(tmp, os.O_WRONLY, 0)
-		if err != nil {
-			return err
-		}
-	} else {
-		f, err = os.CreateTemp(dir, ".jieshangai-*")
-		if err != nil {
-			return err
-		}
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	if err := f.Chmod(mode); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
 }
 
 // resolveUserFile preserves links to an assistant's user-owned config.

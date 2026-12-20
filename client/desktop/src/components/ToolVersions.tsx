@@ -21,6 +21,7 @@ export function ToolVersions({ tool, catalog, disabled, onUpdate, windows, detai
   const key = [warnings.gui, warnings.cli, tool.guiVersion, tool.runtimeAt].join("|");
   const warning = !!(warnings.gui || warnings.cli);
   const claude = tool.agent === "claude";
+  const historical = !claude && !!warnings.gui && !!tool.runtimeAt;
   const check = claude
     ? `在 Claude 的${windows ? "「帮助」" : "「Claude」"}菜单检查更新，重新打开并新建会话。输入 /status 查看会话版本。`
     : "请在桌面应用中检查更新，重新打开并新建会话。";
@@ -31,8 +32,11 @@ export function ToolVersions({ tool, catalog, disabled, onUpdate, windows, detai
     const version = gui ? tool.guiVersion : tool.cliVersion;
     const latest = gui ? tool.latestGui : tool.latestCli;
     const label = gui ? "桌面版" : "命令行";
-    if (!installed) return null;
+    if (!installed || (gui && (tool.guiProbeFailed || tool.guiRegistrationIssue || tool.guiInstall?.failure?.code === "probe"))) return null;
     if (version && latest && isNewerVersion(latest, version)) {
+      if (gui && tool.guiInstall?.failure?.code === "channel") {
+        return <Button key={kind} size="compact" variant="tertiary" disabled={disabled} onClick={() => onUpdate("guide-gui")}>从原渠道更新桌面版</Button>;
+      }
       if (!external) return (
         <Button key={kind} size="compact" variant="tertiary" disabled={disabled} onClick={() => onUpdate(kind)}>
           更新{label}至 {latest}
@@ -49,12 +53,18 @@ export function ToolVersions({ tool, catalog, disabled, onUpdate, windows, detai
     const short = claude ? "Claude" : "Codex";
     if (warning) {
       if (ignored === key) return null;
-      const title = warnings.gui
+      const title = historical
+        ? "Codex 上次会话使用的版本偏低"
+        : warnings.gui
         ? `${short} 桌面版需要更新${warnings.cli ? "，命令行也需要" : ""}`
         : `${short} 命令行需要更新`;
-      const plain = warnings.gui
+      const plain = historical
+        ? "请先打开 Codex 新建会话。如果仍提示版本过低，再更新桌面版。" + (warnings.cli ? "使用当前模型的命令行也需要更新。" : "")
+        : warnings.gui
         ? `更新后，完全退出 ${short} 再打开，新建一个对话就好。`
-        : "更新命令行后就能用；也可以先在「模型与价格」里换个模型。";
+        : tool.guiInstalled
+          ? "这个提示只针对命令行，可以先打开桌面版。"
+          : "请更新命令行，或先在「模型与价格」里换个模型。";
       return (
         <div role="status" className={cn(typeClass("body"), "flex flex-col gap-1.5 rounded-lg bg-warning/8 px-3.5 py-2.5 ring-1 ring-warning/40")}>
           <span className="inline-flex items-center gap-1.5 font-semibold"><AlertCircle size={15} className="text-warning-ink" />{title}</span>

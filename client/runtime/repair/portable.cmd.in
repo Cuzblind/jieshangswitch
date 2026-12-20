@@ -1,0 +1,108 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
+set "JAI_OLDCP="
+for /f "tokens=2 delims=:" %%C in ('chcp') do set "JAI_OLDCP=%%C"
+chcp 65001 >nul
+set "PSModulePath="
+set "JAI_REG_EXPECTED="
+set "JAI_POWERSHELL=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+pushd "%USERPROFILE%" || goto homeError
+title 接上AI - Windows 启动检查
+echo.
+echo   接上AI    Windows 桌面版启动检查
+echo   首次只检查当前账户，不更改设置，不上传信息。
+echo   不需要管理员权限。无需输入任何密钥。
+echo.
+:check
+call :probe codex check Codex
+call :probe claude check Claude
+:menu
+echo.
+echo   1   打开 Codex 桌面版
+echo   2   打开 Codex 命令行（需已安装）
+echo   3   检查并修复 Codex 启动项
+echo.
+echo   4   打开 Claude 桌面版
+echo   5   检查并修复 Claude 启动项
+echo.
+echo   6   打开 Windows 应用设置
+echo   7   重新检查两个桌面版
+echo   8   查看最近的安装错误码（只读）
+echo   Q   退出
+echo.
+"%SystemRoot%\System32\choice.exe" /C 12345678Q /N /M "请选择："
+if errorlevel 9 goto done
+if errorlevel 8 goto history
+if errorlevel 7 goto check
+if errorlevel 6 goto settings
+if errorlevel 5 goto repairClaude
+if errorlevel 4 goto openClaude
+if errorlevel 3 goto repairCodex
+if errorlevel 2 goto cli
+if errorlevel 1 goto openCodex
+goto done
+
+:openCodex
+call :probe codex open Codex
+goto menu
+:openClaude
+call :probe claude open Claude
+goto menu
+
+:repairCodex
+call :repair codex Codex
+goto menu
+:repairClaude
+call :repair claude Claude
+goto menu
+:repair
+echo.
+echo   请先保存任务并完全退出 %~2。
+echo   只有确认异常时，才会为当前 Windows 账户重新注册现有版本。
+echo   不会更新或卸载应用，不会强制结束任务，也不会重置账户和设置。
+"%SystemRoot%\System32\choice.exe" /C YN /D N /T 60 /N /M "确认检查并修复 %~2 启动项？按 Y 确认，按 N 取消。"
+if not "%errorlevel%"=="1" exit /b 0
+call :probe %~1 repair %~2
+exit /b 0
+
+:probe
+set "JAI_REG_APP=%~1"
+set "JAI_REG_MODE=%~2"
+echo.
+echo   [%~3] 正在核对本机应用……
+"%JAI_POWERSHELL%" -NoLogo -NoProfile -NonInteractive -Command "@REGISTRATION@"
+set "JAI_RESULT=%errorlevel%"
+@MESSAGES@
+exit /b 0
+
+:cli
+if not exist ".jieshangai\tools\bin\codex.cmd" goto noCLI
+echo 打开现有命令行，退出后会回到这里。请勿截图发送密钥或对话内容。
+"%SystemRoot%\System32\cmd.exe" /d /v:off /c ".jieshangai\tools\bin\codex.cmd"
+if errorlevel 1 echo 命令行已退出。如未能打开，可选 8 查看桌面版安装错误。
+goto menu
+:noCLI
+echo 没有找到接上AI 安装的命令行。若您单独装过，可在自己的终端运行 codex。
+goto menu
+:settings
+echo 在应用的高级选项中优先选择“修复”，请勿选择“重置”或“卸载”。
+start "" "ms-settings:appsfeatures"
+goto menu
+:history
+echo.
+echo   当前账户最近 7 天的桌面版安装错误。过去的记录不代表现在仍有问题。
+"%JAI_POWERSHELL%" -NoLogo -NoProfile -NonInteractive -Command "@RECENT@"
+if errorlevel 1 echo   未找到相关记录，或 Windows 暂时无法读取记录。
+echo   如果仍打不开，可以只发这一段错误码给客服。不要发送其他窗口截图。
+goto menu
+:homeError
+echo 无法打开当前用户目录，请从开始菜单打开应用。
+pause
+goto finish
+:done
+popd
+:finish
+if defined JAI_OLDCP chcp %JAI_OLDCP% >nul
+endlocal
+exit /b

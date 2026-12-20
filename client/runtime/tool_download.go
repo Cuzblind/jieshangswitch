@@ -26,7 +26,7 @@ const (
 var downloadHosts = map[string]bool{
 	"registry.npmmirror.com": true, "npmmirror.com": true, "cdn.npmmirror.com": true,
 	"registry.npmjs.org": true,
-	"nodejs.org": true, "formulae.brew.sh": true, "mirrors.tuna.tsinghua.edu.cn": true,
+	"nodejs.org":         true, "formulae.brew.sh": true, "mirrors.tuna.tsinghua.edu.cn": true,
 	"downloads.claude.ai": true, "claude.ai": true, "persistent.oaistatic.com": true,
 	"store.rg-adguard.net":         true,
 	"dl.delivery.mp.microsoft.com": true, "tlu.dl.delivery.mp.microsoft.com": true,
@@ -107,18 +107,21 @@ func (d *toolDownloader) metadata(ctx context.Context, raw string, target any) e
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	r, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, raw, nil)
+	r, err := http.NewRequestWithContext(reqCtx, http.MethodGet, raw, nil)
+	if err != nil {
+		return errors.New("download source rejected")
+	}
 	r.Header.Set("User-Agent", "JieshangAI-Installer/0.2")
 	response, err := d.client.Do(r)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("%w: metadata", errInstallNetwork)
+		return transferFailure("metadata", raw, 0, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: metadata status %d", errInstallNetwork, response.StatusCode)
+		return transferFailure("metadata", raw, response.StatusCode, nil)
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(target); err != nil {
 		if ctx.Err() != nil {
@@ -178,7 +181,7 @@ func (d *toolDownloader) file(ctx context.Context, raw, checksum string, progres
 		}
 	}
 	if err := os.MkdirAll(d.cache, 0700); err != nil {
-		return "", err
+		return "", storageFailure("download", err)
 	}
 	key := sha256.Sum256([]byte(raw))
 	dest := filepath.Join(d.cache, hex.EncodeToString(key[:]))
@@ -194,7 +197,7 @@ func (d *toolDownloader) file(ctx context.Context, raw, checksum string, progres
 					hash, e = cached.SHA256, nil
 				}
 			}
-			if e != nil || hash != cached.SHA256 {
+			if e != nil || len(hash) != 64 || hash != cached.SHA256 {
 				cached.ETag = ""
 			}
 		}
@@ -218,22 +221,31 @@ func (d *toolDownloader) file(ctx context.Context, raw, checksum string, progres
 	}
 	part := dest + ".part"
 	if valid(part) {
-		if e := renameWithRetry(part, dest); e == nil {
-			return dest, nil
+		if e := renameWithRetry(part, dest); e != nil {
+			return "", storageFailure("download", e)
 		}
+		_ = os.Remove(part + ".etag")
+		return dest, nil
 	}
 	var last error
+	allowResume := true
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		offset := int64(0)
 		etag, _ := os.ReadFile(part + ".etag")
-		if st, e := os.Stat(part); e == nil && len(etag) > 0 {
-			offset = st.Size()
+		if allowResume && strongDownloadETag(string(etag)) {
+			if st, e := os.Lstat(part); e == nil && st.Mode().IsRegular() && !runtimeLink(st) {
+				offset = st.Size()
+			}
 		}
-		r, _ := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+		r, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+		if err != nil {
+			return "", errors.New("download source rejected")
+		}
 		r.Header.Set("User-Agent", "JieshangAI-Installer/0.2")
+		r.Header.Set("Accept-Encoding", "identity")
 		if offset == 0 && checksum == "" && cached.ETag != "" {
 			r.Header.Set("If-None-Match", cached.ETag)
 		}
@@ -243,98 +255,68 @@ func (d *toolDownloader) file(ctx context.Context, raw, checksum string, progres
 		}
 		res, err := d.client.Do(r)
 		if err != nil {
-			last = err
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			last = transferFailure("download", raw, 0, err)
+			var failure *InstallFailure
+			if errors.As(last, &failure) && !failure.Retryable {
+				return "", last
+			}
 			continue
 		}
-		if res.StatusCode == http.StatusNotModified && cached.ETag != "" {
+		if res.StatusCode == http.StatusNotModified && r.Header.Get("If-None-Match") != "" {
 			res.Body.Close()
 			progress("正在使用已校验的官方安装包缓存……")
 			return dest, nil
 		}
 		if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
 			res.Body.Close()
-			last = fmt.Errorf("HTTP %d", res.StatusCode)
+			last = transferFailure("download", raw, res.StatusCode, nil)
+			if offset > 0 && (res.StatusCode == http.StatusRequestedRangeNotSatisfiable || res.StatusCode == http.StatusPreconditionFailed) {
+				allowResume = false
+				_ = os.Remove(part + ".etag")
+				continue
+			}
+			// A new source can help when a signed link expires. Repeating the
+			// same URL or ignoring a rate limit only delays the switch.
+			if res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout {
+				return "", last
+			}
 			continue
 		}
+		total, end := res.ContentLength, res.ContentLength
 		if res.StatusCode == http.StatusPartialContent {
-			if !strings.HasPrefix(res.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-", offset)) {
+			var ok bool
+			total, end, ok = downloadRange(res, offset)
+			if !ok || (offset > 0 && res.Header.Get("ETag") != string(etag)) {
 				res.Body.Close()
-				return "", errors.New("invalid download range")
+				allowResume = false
+				_ = os.Remove(part + ".etag")
+				last = transferFailure("download", raw, 0, io.ErrUnexpectedEOF)
+				continue
 			}
 		} else {
 			offset = 0
 		}
-		flag := os.O_CREATE | os.O_WRONLY
-		if offset > 0 {
-			flag |= os.O_APPEND
-		} else {
-			flag |= os.O_TRUNC
-		}
-		f, err := os.OpenFile(part, flag, 0600)
-		if err != nil {
-			res.Body.Close()
-			return "", err
-		}
-		_ = os.WriteFile(part+".etag", []byte(res.Header.Get("ETag")), 0600)
-		body := watchBody(res.Body)
-		total := res.ContentLength
-		read := offset
-		started := time.Now()
-		lastUpdate := time.Time{}
-		buf := make([]byte, 128<<10)
-		for {
-			n, e := body.Read(buf)
-			if n > 0 {
-				if _, err = f.Write(buf[:n]); err != nil {
-					last = err
-					break
-				}
-				read += int64(n)
-				if lastUpdate.IsZero() || time.Since(lastUpdate) >= 300*time.Millisecond {
-					elapsed := time.Since(started).Seconds()
-					speed := 0.0
-					if elapsed > 0.05 {
-						speed = float64(read-offset) / elapsed / (1 << 20)
-					}
-					line := fmt.Sprintf("正在下载：%.1f MB", float64(read)/(1<<20))
-					if total > 0 {
-						full := total + offset
-						pct := int(float64(read) * 100 / float64(full))
-						if pct < 0 {
-							pct = 0
-						} else if pct > 100 {
-							pct = 100
-						}
-						line = fmt.Sprintf("正在下载：%.1f / %.1f MB（%d%%）", float64(read)/(1<<20), float64(full)/(1<<20), pct)
-					}
-					progress(line + " · " + strconv.FormatFloat(speed, 'f', 1, 64) + " MB/s")
-					lastUpdate = time.Now()
-				}
-			}
-			if e != nil {
-				if e == io.EOF {
-					last = nil
-				} else {
-					last = e
-				}
-				break
-			}
-		}
-		body.Close()
-		closeErr := f.Close()
-		if last == nil {
-			last = closeErr
+		last = streamDownload(ctx, res, part, offset, end, total, progress)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
 		if last != nil {
+			if localTransferFailure(last) {
+				return "", last
+			}
+			last = transferFailure("download", raw, 0, last)
 			continue
 		}
 		if checksum != "" && !valid(part) {
 			_ = os.Remove(part)
 			_ = os.Remove(part + ".etag")
-			return "", errors.New("下载文件校验失败，请重新下载")
+			return "", installFailure("integrity", "verify", "", "下载文件校验失败，请重新下载。", nil)
 		}
 		if err = renameWithRetry(part, dest); err != nil {
-			return "", err
+			return "", storageFailure("download", err)
 		}
 		if checksum == "" {
 			cached.ETag = res.Header.Get("ETag")
@@ -349,5 +331,102 @@ func (d *toolDownloader) file(ctx context.Context, raw, checksum string, progres
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	return "", fmt.Errorf("%w: transfer failed (%T)", errInstallNetwork, last)
+	return "", last
+}
+
+func strongDownloadETag(s string) bool {
+	return len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' && !strings.ContainsAny(s[1:len(s)-1], "\"\r\n")
+}
+
+// Return the whole representation size and the exclusive end of this response.
+// A valid but incomplete 206 must never be published as an installer.
+func downloadRange(res *http.Response, offset int64) (total, end int64, ok bool) {
+	value, ok := strings.CutPrefix(res.Header.Get("Content-Range"), "bytes ")
+	if !ok {
+		return 0, 0, false
+	}
+	span, size, ok := strings.Cut(value, "/")
+	first, last, dash := strings.Cut(span, "-")
+	if !ok || !dash {
+		return 0, 0, false
+	}
+	start, err1 := strconv.ParseInt(first, 10, 64)
+	lastByte, err2 := strconv.ParseInt(last, 10, 64)
+	total, err3 := strconv.ParseInt(size, 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || start != offset || lastByte < start || lastByte >= total {
+		return 0, 0, false
+	}
+	end = lastByte + 1
+	return total, end, res.ContentLength < 0 || res.ContentLength == end-start
+}
+
+func streamDownload(ctx context.Context, res *http.Response, part string, offset, end, total int64, progress func(string)) error {
+	body := watchBody(res.Body)
+	defer body.Close()
+	flag := os.O_WRONLY | os.O_APPEND
+	if offset == 0 {
+		flag = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	if st, err := os.Lstat(part); err == nil && (!st.Mode().IsRegular() || runtimeLink(st)) {
+		return storageFailure("download", os.ErrPermission)
+	}
+	f, err := os.OpenFile(part, flag, 0o600)
+	if err != nil {
+		return storageFailure("download", err)
+	}
+	defer f.Close()
+	if offset > 0 {
+		if st, err := f.Stat(); err != nil || st.Size() != offset {
+			return storageFailure("download", errors.New("partial file changed"))
+		}
+	}
+	if err = writePrivateFile(part+".etag", []byte(res.Header.Get("ETag"))); err != nil {
+		return storageFailure("download", err)
+	}
+	read := offset
+	started := time.Now()
+	lastUpdate := time.Time{}
+	buf := make([]byte, 128<<10)
+	for {
+		n, e := body.Read(buf)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if n > 0 {
+			if end >= 0 && int64(n) > end-read {
+				_ = os.Remove(part + ".etag")
+				return io.ErrUnexpectedEOF
+			}
+			if _, err = f.Write(buf[:n]); err != nil {
+				return storageFailure("download", err)
+			}
+			read += int64(n)
+			if lastUpdate.IsZero() || time.Since(lastUpdate) >= 300*time.Millisecond {
+				elapsed := time.Since(started).Seconds()
+				speed := 0.0
+				if elapsed > 0.05 {
+					speed = float64(read-offset) / elapsed / (1 << 20)
+				}
+				line := fmt.Sprintf("正在下载：%.1f MB", float64(read)/(1<<20))
+				if total > 0 {
+					pct := int(float64(read) * 100 / float64(total))
+					line = fmt.Sprintf("正在下载：%.1f / %.1f MB（%d%%）", float64(read)/(1<<20), float64(total)/(1<<20), pct)
+				}
+				progress(line + " · " + strconv.FormatFloat(speed, 'f', 1, 64) + " MB/s")
+				lastUpdate = time.Now()
+			}
+		}
+		if e != nil {
+			if err = f.Close(); err != nil {
+				return storageFailure("download", err)
+			}
+			if e != io.EOF {
+				return e
+			}
+			if read == 0 || (total >= 0 && read != total) {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}
+	}
 }

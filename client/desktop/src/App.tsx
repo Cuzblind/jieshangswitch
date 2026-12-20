@@ -46,6 +46,7 @@ import { FluidHoverHighlight } from "@/components/fluid-hover-highlight";
 import { AssistantCard, AssistantDetail, PayerPill, TierSelector, deriveAssistant, shortName, tierHint, tierLabel, type DetailTab, type StatusKind } from "@/components/AssistantCard";
 import { SetupWizard } from "@/components/SetupWizard";
 import { versionWarnings } from "@/lib/tool-versions";
+import { batchUpdates, needsDesktopReview } from "@/lib/install-feedback";
 import { defaultTrayPrefs, focusMainWindow, getTrayPrefs, onTrayLaunch, setTrayPrefs, systemNotify, type TrayPrefs } from "@/lib/tray";
 import { CommandPalette } from "@/components/CommandPalette";
 import { OperationDialog, ClientUpdateDialog } from "@/components/Dialogs";
@@ -73,7 +74,6 @@ import {
   desktopState,
   desktopUsage,
   desktopWalletIdentity,
-  formatToolUpdateTarget,
   onDesktopState,
   checkAppUpdate,
   applyAppUpdate,
@@ -314,7 +314,8 @@ function DesktopShell() {
     autoUpdate = window.setTimeout(checkTools, 3000);
     let lastRuntimeCheck = 0;
     const onReturn = () => {
-      if (Date.now() - lastRuntimeCheck < 5000 || !stateRef.current?.tools?.some(t => t.guiInstalled)) return;
+      if (Date.now() - lastRuntimeCheck < 5000 || !stateRef.current?.tools?.some(t =>
+        t.guiInstalled || needsDesktopReview(t))) return;
       lastRuntimeCheck = Date.now();
       void desktopAction("check-updates", undefined, false, "runtime")
         .then(next => { if (active) applyState(next); })
@@ -727,7 +728,7 @@ function DesktopShell() {
     }
   }
   // One button checks both assistants and this client; updates follow from it.
-  const toolUpdatesReady = (state?.tools ?? []).filter((t) => t.updateAvailable).map((t) => t.agent);
+  const { items: toolUpdatesReady, label: batchLabel } = batchUpdates(state?.tools);
   async function checkAll() {
     void checkAppUpdate()
       .then((update) => {
@@ -749,7 +750,7 @@ function DesktopShell() {
     void checkClientUpdate();
   }
   async function updateAll() {
-    for (const agent of toolUpdatesReady) await act("update-tool", agent);
+    for (const { agent, mode } of toolUpdatesReady) await act("update-tool", agent, false, mode);
   }
   async function cancelInstall(agent?: Agent) {
     if (cancelling) return;
@@ -1025,7 +1026,8 @@ function DesktopShell() {
   }, [!!state, anyConnected]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const neitherInstalled =
-    !!state?.tools?.length && state.tools.every((t) => t.inspected !== false && !t.cliInstalled && !t.guiInstalled);
+    !!state?.tools?.length && state.tools.every((t) => t.inspected !== false && !t.cliInstalled && !t.guiInstalled &&
+      (!t.guiAvailable || (t.guiInspected !== false && !t.guiProbeFailed)));
   // One row owns the page's solid button: an assistant that needs the user
   // first, otherwise the one opened last, otherwise the first one to set up.
   const actionRow = rows.find(r => r.d.status.kind === "blocked")?.agent ?? rows.find(r => r.d.status.kind === "action")?.agent;
@@ -1154,6 +1156,7 @@ function DesktopShell() {
   const alertOwnsPrimary = !!focusedAlert && focusedAlert.status !== "default" &&
     (focusedAlert.id === "balance-out" ? !blockedRow : !rowNeedsUser || focusedAlert.id !== "low-balance");
 
+  const unconfirmedDesktops = rows.filter(r => r.d.tool?.guiProbeFailed).map(r => shortName(r.agent));
   const homeHeadline = (() => {
     if (!state) return ["正在检测本机助手……", ""];
     const working = namesOf(["ready", "advisory"]);
@@ -1171,13 +1174,16 @@ function DesktopShell() {
     if (blocked.length) return [usable.length ? `${usable.join("、")} 可以使用，${blocked.join("、")} 暂时用不了` : `${blocked.join("、")} 的连接已停用`,
       "请检查账户状态，原来的设置仍然保留。"];
     if (checking.length && !usable.length) return ["正在检查助手……", ""];
+    if (unconfirmedDesktops.length) return [`暂时无法确认 ${unconfirmedDesktops.join("、")} 桌面版`, "请稍后重新检查。已保存的设置会保留，无需重复安装。"];
     if (localOnly.length && !working.length) return ["本机配置已保存，联网后可以发消息", "可以先打开助手，网络恢复后就能正常使用。"];
     if (localOnly.length) return [`${working.join("、")} 可以使用，${localOnly.join("、")} 正在确认网络`, "已保存的助手可以先打开，发消息需要联网。"];
+    if (rows.some(r => r.d.updateFailed || r.d.partialInstall)) return ["已保留原来的配置", "可以先打开已安装的版本或命令行，无需重新接上。"];
     if (working.length) return [working.length > 1 ? "两个助手都可以直接用" : `${working[0]} 可以直接用`,
       setup.length ? `需要时可以在下方接上 ${setup.join("、")}。` : "关掉接上AI 也不影响使用，需要时再回来。"];
     return ["选择要接上的助手", "接上后会自动配置推荐模型。原来的设置会备份，随时可以还原。"];
   })();
-  const allGood = !!state && !installing && balanceSeverity !== "out" && rows.length > 0 &&
+  const allGood = !!state && !installing && balanceSeverity !== "out" && rows.length > 0 && !unconfirmedDesktops.length &&
+    !rows.some(r => r.d.updateFailed || r.d.partialInstall) &&
     rows.every(r => ["ready", "advisory", "setup"].includes(r.d.status.kind)) && rows.some(r => ["ready", "advisory"].includes(r.d.status.kind));
 
   const navItems: { id: "home" | "usage" | "ext"; label: string; pages: Page[] }[] = [
@@ -1440,12 +1446,11 @@ function DesktopShell() {
                     <h2 className={cn(typeClass("body"), "m-0 text-muted-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>我的助手</h2>
                     {toolUpdatesReady.length > 0 ? (
                       <Tooltip
-                        content={(state?.tools ?? []).filter((t) => t.updateAvailable)
-                          .map((t) => `${shortName(t.agent)} → ${formatToolUpdateTarget(t) || "新版"}`).join(" · ") || "更新已安装的助手"}
+                        content={toolUpdatesReady.map(t => `${shortName(t.agent)} → ${t.target || "新版"}`).join(" · ")}
                         side="bottom"
                       >
                         <Button variant="ghost" size="compact" leadingIcon={RefreshCw} disabled={busy || unavailable || installing} onClick={() => void updateAll()}>
-                          全部更新
+                          {batchLabel}
                         </Button>
                       </Tooltip>
                     ) : (
@@ -1762,6 +1767,7 @@ function DesktopShell() {
                 onClientUpdate={() => (availableVersion ? openAvailableUpdate() : void checkClientUpdate())}
                 onToolUpdates={() => void act("check-updates")}
                 onUpdateAll={toolUpdatesReady.length ? () => void updateAll() : undefined}
+                updateAllLabel={batchLabel}
                 onCopyReport={() => void copy("copy-report", "诊断信息")}
                 onSupport={state?.support ? () => void act("support") : undefined}
                 onRestore={(agent) => void act("restore", agent)}

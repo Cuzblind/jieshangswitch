@@ -42,6 +42,7 @@ type Env struct {
 	InspectTools        func()
 	InspectToolsContext func(context.Context)
 	inspectGUIContext   func(context.Context, string)
+	registration        func(context.Context, string, string) registrationResult
 	guiRunning          func(string) bool
 	watchClaudePicker   bool
 	codexLaunchModel    func(string) (string, error)
@@ -623,108 +624,138 @@ func (a *App) writeDesktopCatalogWithPrefs(agent, secret string, cat *DesktopCat
 }
 
 type onboardingBackup struct {
-	FileExisted bool `json:"fileExisted"`
-	HadKey      bool `json:"hadKey"`
-	OldValue    any  `json:"oldValue,omitempty"`
+	// Distinguish false from an incomplete record. A missing flag must
+	// never grant permission to delete an existing profile.
+	FileExisted *bool           `json:"fileExisted"`
+	HadKey      *bool           `json:"hadKey"`
+	OldValue    json.RawMessage `json:"oldValue,omitempty"`
 }
 
 func claudeOnboardingBackupPath() string {
 	return filepath.Join(paths().Dir(), "claude-onboarding-backup.json")
 }
 
-// ensureClaudeOnboarding surgically sets hasCompletedOnboarding=true in ~/.claude.json
-// while preserving mcpServers and all existing user fields. Records original state
-// once so global restore can cleanly revert our change without losing user edits.
-func ensureClaudeOnboarding() error {
-	path := claudeJSONPath()
-	doc := map[string]any{}
-	fileExisted := false
-	if raw, err := os.ReadFile(path); err == nil {
-		fileExisted = true
-		if len(bytes.TrimSpace(raw)) > 0 {
-			if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
-				return err
-			}
-		}
-	} else if !os.IsNotExist(err) {
-		return err
+func readOnboardingBackup() (*onboardingBackup, error) {
+	path := claudeOnboardingBackupPath()
+	if !plainClaudePath(homeDir(), path, false, runtimeLink) {
+		return nil, core.ErrConfigUnreadable
 	}
-	if done, ok := doc["hasCompletedOnboarding"].(bool); ok && done {
-		return nil
-	}
-	bpath := claudeOnboardingBackupPath()
-	if _, err := os.Stat(bpath); os.IsNotExist(err) {
-		oldVal, hadKey := doc["hasCompletedOnboarding"]
-		bak := onboardingBackup{
-			FileExisted: fileExisted,
-			HadKey:      hadKey,
-			OldValue:    oldVal,
-		}
-		if err := os.MkdirAll(filepath.Dir(bpath), 0o700); err == nil {
-			if b, err := json.Marshal(bak); err == nil {
-				_ = writePrivateFile(bpath, b)
-			}
-		}
-	}
-	doc["hasCompletedOnboarding"] = true
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writePrivateFile(path, append(out, '\n'))
-}
-
-// restoreClaudeOnboarding reverts only our hasCompletedOnboarding edit when
-// a backup exists, preserving any user-added keys such as mcpServers.
-func restoreClaudeOnboarding() error {
-	bpath := claudeOnboardingBackupPath()
-	rawBak, err := os.ReadFile(bpath)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var bak onboardingBackup
-	if err := json.Unmarshal(rawBak, &bak); err != nil {
-		_ = os.Remove(bpath)
-		return nil
-	}
-	path := claudeJSONPath()
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		_ = os.Remove(bpath)
-		return nil
+		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	var bak onboardingBackup
+	if json.Unmarshal(raw, &bak) != nil || bak.FileExisted == nil || bak.HadKey == nil || *bak.HadKey && !*bak.FileExisted {
+		return nil, core.ErrConfigUnreadable
+	}
+	return &bak, nil
+}
+
+// Keep unrelated values as raw JSON. In particular, converting a large
+// account or project identifier through float64 can silently round it.
+func readOnboardingProfile() (map[string]json.RawMessage, error) {
+	path := claudeJSONPath()
+	if !plainClaudePath(homeDir(), path, false, runtimeLink) {
+		return nil, core.ErrConfigUnreadable
+	}
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return nil, core.ErrConfigUnreadable
+	}
+	return doc, nil
+}
+
+// This optional first-run hint shares ~/.claude.json with the MCP editor.
+// Never publish it if we cannot also record how to undo it.
+func ensureClaudeOnboarding() error {
+	mcpMu.Lock()
+	defer mcpMu.Unlock()
+	doc, err := readOnboardingProfile()
+	if err != nil || string(doc["hasCompletedOnboarding"]) == "true" {
+		return err
+	}
+	existed := doc != nil
+	if !existed {
+		doc = map[string]json.RawMessage{}
+	}
+	bak, err := readOnboardingBackup()
 	if err != nil {
 		return err
 	}
-	var doc map[string]any
-	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &doc) != nil || doc == nil {
-		_ = os.Remove(bpath)
-		return nil
+	bpath := claudeOnboardingBackupPath()
+	if bak == nil {
+		old, had := doc["hasCompletedOnboarding"]
+		data, err := json.Marshal(onboardingBackup{FileExisted: &existed, HadKey: &had, OldValue: old})
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(bpath), 0700); err != nil {
+			return err
+		}
+		if err := writePrivateFile(bpath, data); err != nil {
+			return err
+		}
 	}
-	// Only revert if the value is still the `true` we wrote.
-	if cur, ok := doc["hasCompletedOnboarding"].(bool); ok && cur {
-		if bak.HadKey {
+	doc["hasCompletedOnboarding"] = json.RawMessage("true")
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err == nil {
+		err = writePrivateFile(claudeJSONPath(), append(out, '\n'))
+	}
+	if err != nil && bak == nil {
+		return errors.Join(err, os.Remove(bpath))
+	}
+	return err
+}
+
+// Validate before a full restore touches other configuration files. A
+// Codex-only installation need not open an unrelated Claude profile.
+func onboardingRestoreState() (*onboardingBackup, map[string]json.RawMessage, error) {
+	bak, err := readOnboardingBackup()
+	if err != nil || bak == nil {
+		return nil, nil, err
+	}
+	doc, err := readOnboardingProfile()
+	return bak, doc, err
+}
+
+func restoreClaudeOnboarding() error {
+	mcpMu.Lock()
+	defer mcpMu.Unlock()
+	bak, doc, err := onboardingRestoreState()
+	if err != nil || bak == nil {
+		return err
+	}
+	if string(doc["hasCompletedOnboarding"]) == "true" {
+		if *bak.HadKey {
 			doc["hasCompletedOnboarding"] = bak.OldValue
 		} else {
 			delete(doc, "hasCompletedOnboarding")
 		}
-		if !bak.FileExisted && len(doc) == 0 {
-			_ = os.Remove(path)
+		if !*bak.FileExisted && len(doc) == 0 {
+			if err := os.Remove(claudeJSONPath()); err != nil {
+				return err
+			}
 		} else {
 			out, err := json.MarshalIndent(doc, "", "  ")
 			if err != nil {
 				return err
 			}
-			if err := writePrivateFile(path, append(out, '\n')); err != nil {
+			if err := writePrivateFile(claudeJSONPath(), append(out, '\n')); err != nil {
 				return err
 			}
 		}
 	}
-	_ = os.Remove(bpath)
-	return nil
+	return os.Remove(claudeOnboardingBackupPath())
 }
 
 var reCodexConfiguredModel = regexp.MustCompile(`(?m)^\s*model\s*=\s*"([^"]+)"`)
@@ -1408,7 +1439,7 @@ func (a *App) finish(agent string, write bool) {
 			a.progress(s.ticket, 3, "running", "")
 		}
 		if err := a.writeConnection(agent, s.secret); err != nil {
-			a.fail(agent, errOther, "config-write-failed", s.ticket)
+			a.fail(agent, err, "config-write-failed", s.ticket)
 			return
 		}
 	}
@@ -1452,6 +1483,8 @@ func (a *App) finish(agent string, write bool) {
 }
 
 var errCLI = errors.New("cli")
+var errCodexEnvWrite = errors.New("Windows 未能保存 Codex 的用户设置。已保留原配置，请检查当前用户的环境变量权限，无需重装。")
+var errCodexRollback = errors.New("Codex 接入未完成，部分设置未能还原。请先核对账户和文件权限，暂勿重装。")
 
 func (a *App) fail(agent string, err error, code, ticket string) {
 	kind := "other"
@@ -1477,6 +1510,14 @@ func (a *App) fail(agent string, err error, code, ticket string) {
 		kind = "network-again"
 	}
 	v := errorView(kind, agent)
+	if agent == "codex" && code == "config-write-failed" {
+		switch {
+		case errors.Is(err, errCodexEnvWrite):
+			v.Line = errCodexEnvWrite.Error()
+		case errors.Is(err, errCodexRollback):
+			v.Line = errCodexRollback.Error()
+		}
+	}
 	var failure *gatewayError
 	if a.desktop && errors.As(err, &failure) {
 		v.Extra = failure.hint()

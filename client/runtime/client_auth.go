@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"jieshangai/client/core"
 )
 
 type storedClientAuth struct {
@@ -112,4 +114,39 @@ func (a *App) clearClientAuth() error {
 	a.clientAuthCached = true
 	a.mu.Unlock()
 	return err
+}
+
+func writePrivateFile(path string, data []byte) error {
+	return writeRuntimeFile(path, data, 0o600)
+}
+
+// Publish a complete file from the same directory. Never change the parent,
+// and leave the previous file intact if replacement fails.
+func writeRuntimeFile(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	var f *os.File
+	var err error
+	if mode == 0o600 {
+		f, err = createPrivateTemp(dir)
+	} else {
+		f, err = core.CreateConfigTemp(path)
+	}
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }

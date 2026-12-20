@@ -377,13 +377,20 @@ function Split-TextLines([string]$Text) {
 function Remove-MarkedBlock([string]$Text, [string]$Start, [string]$End) {
   $lines = @(Split-TextLines $Text)
   $out = New-Object System.Collections.Generic.List[string]
-  $skip = $false
+  $pending = -1
+  $changed = $false
   foreach ($line in $lines) {
     $t = $line.TrimEnd("`r")
-    if ($t -eq $Start) { $skip = $true; continue }
-    if ($t -eq $End) { $skip = $false; continue }
-    if (-not $skip) { $out.Add($t) | Out-Null }
+    if ($t -ceq $Start) { $pending = $out.Count }
+    if ($t -ceq $End -and $pending -ge 0) {
+      $out.RemoveRange($pending, $out.Count - $pending)
+      $pending = -1
+      $changed = $true
+      continue
+    }
+    $out.Add($t)
   }
+  if (-not $changed) { return $Text }
   return ($out -join "`n")
 }
 
@@ -391,7 +398,9 @@ function Update-MarkedFile([string]$Path, [string]$Start, [string]$End) {
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
   $text = [IO.File]::ReadAllText($Path)
   if ($text.IndexOf($Start, [StringComparison]::Ordinal) -lt 0) { return }
-  $out = (Remove-MarkedBlock $text $Start $End).TrimEnd("`n") + "`n"
+  $out = Remove-MarkedBlock $text $Start $End
+  if ($out -ceq $text) { return }
+  $out = $out.TrimEnd("`n") + "`n"
   if ($out -cne $text) { Write-Utf8File $Path $out }
 }
 
@@ -445,14 +454,24 @@ function Remove-ClaudeKeys([string]$Path, [string]$RecordedOrigin) {
   Write-Utf8File $Path ($json.TrimEnd() + "`n")
 }
 
-function Clear-CodexEnv {
+function Test-CodexKeyOwner([string]$Record, [string]$Value) {
+  if ([string]::IsNullOrEmpty($Value)) { return $false }
+  $escaped = $Value.Replace("'", "'\''")
+  return $Record -ceq ('export ' + $script:CodexEnvName + "='" + $escaped + "'")
+}
+
+function Clear-CodexEnv([string]$Root) {
   if (Test-TrialHome) { return }
+  $path = Join-Path $Root '.jieshangai/codex.env'
+  if (-not [IO.File]::Exists($path)) { return }
+  $record = [IO.File]::ReadAllText($path).TrimEnd([char]13, [char]10)
   $name = $script:CodexEnvName
-  try {
+  # Another workspace or a later manual edit can own either value.
+  if (Test-CodexKeyOwner $record ([Environment]::GetEnvironmentVariable($name, 'User'))) {
     [Environment]::SetEnvironmentVariable($name, $null, 'User')
-  } catch { }
+  }
   $item = 'Env:' + $name
-  if (Test-Path -LiteralPath $item) {
+  if (Test-CodexKeyOwner $record ([Environment]::GetEnvironmentVariable($name))) {
     Remove-Item -LiteralPath $item -ErrorAction SilentlyContinue
   }
 }
@@ -460,15 +479,22 @@ function Clear-CodexEnv {
 function Remove-PersistentToolPath {
   if (Test-TrialHome) { return }
   $dir = Join-Path (Join-Path (Get-ConfRoot) '.jieshangai') 'tools\bin'
+  $key = $null
   try {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-    if ($null -eq $key) { return }
-    $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    $parts = @($raw -split ';' | Where-Object { $_.Trim().TrimEnd('\\') -ine $dir.TrimEnd('\\') -and -not [string]::IsNullOrWhiteSpace($_) })
-    if ($parts.Count -eq 0 -and $raw -ne '') { $key.SetValue('Path', '', [Microsoft.Win32.RegistryValueKind]::ExpandString) }
-    elseif ($parts.Count -lt @($raw -split ';').Count) { $key.SetValue('Path', ($parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString) }
-    $key.Close()
-  } catch { }
+    foreach ($write in $false,$true) {
+      $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $write)
+      if ($null -eq $key) { return }
+      $raw = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      if ($raw -isnot [string]) { return }
+      $parts = @($raw -split ';' | Where-Object { $_.Trim().TrimEnd('\','/') -ine $dir })
+      $next = $parts -join ';'
+      if ($next -ceq $raw) { return }
+      if (-not $write) { $key.Close(); $key = $null }
+    }
+    $key.SetValue('Path', $next, $key.GetValueKind('Path'))
+  } catch { } finally {
+    if ($null -ne $key) { $key.Close() }
+  }
 }
 
 function Remove-SiteFiles([string]$Root) {
@@ -621,8 +647,8 @@ function Invoke-RelayUninstall {
       Remove-IfLeftEmpty $p
     }
   }
+  Clear-CodexEnv $root
   Remove-SiteFiles $root
-  Clear-CodexEnv
   Remove-PersistentToolPath
   if (Test-Path -LiteralPath $manifest) { Remove-Item -LiteralPath $manifest -Force }
   foreach ($bak in $restore.Values) { Remove-Item -LiteralPath $bak -Force }

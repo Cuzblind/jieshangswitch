@@ -14,88 +14,66 @@ import (
 
 func pathSeparator() rune { return ';' }
 
-// samePathEntry compares PATH items ignoring case, spaces and trailing slashes,
-// so entries written by install.ps1 and by this runtime match each other.
-func samePathEntry(a, b string) bool {
-	clean := func(s string) string { return strings.ToLower(strings.TrimRight(strings.TrimSpace(s), `\/`)) }
-	return clean(a) == clean(b)
-}
+func ensureUserPath(dir string) error { return updateWindowsPath(dir, true) }
+func removeUserPath(dir string) error { return updateWindowsPath(dir, false) }
 
-func ensureUserPath(dir string) error {
-	key, err := registry.OpenKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
-	if err != nil {
-		key, _, err = registry.CreateKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
+// A managed PC can allow reads while denying writes. Check with query-only
+// access first. Writers re-read after opening for update in case another
+// program changed the user's PATH or credential in the meantime.
+func readUserEnvironment(name string) (string, error) {
+	key, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE)
+	if err == registry.ErrNotExist {
+		return "", nil
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer key.Close()
-	value, _, err := key.GetStringValue("Path")
-	if err != nil && err != registry.ErrNotExist {
-		return err
+	value, _, err := key.GetStringValue(name)
+	if err == registry.ErrNotExist {
+		return "", nil
 	}
-	parts := splitWindowsPath(value)
-	for _, p := range parts {
-		if samePathEntry(p, dir) {
-			return broadcastEnvironment()
-		}
-	}
-	if value != "" && !strings.HasSuffix(value, ";") {
-		value += ";"
-	}
-	value += dir
-	if err := key.SetExpandStringValue("Path", value); err != nil {
-		return err
-	}
-	return broadcastEnvironment()
+	return value, err
 }
 
-func removeUserPath(dir string) error {
-	key, err := registry.OpenKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE|registry.SET_VALUE)
-	if err != nil {
-		if err == registry.ErrNotExist {
+func updateWindowsPath(dir string, add bool) error {
+	if os.Getenv("RELAY_HOME") != "" {
+		return nil
+	}
+	current, err := readUserEnvironment("Path")
+	if err != nil || current == editWindowsPath(current, dir, legacyToolPathEntry(), add) {
+		return err
+	}
+	key, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE|registry.SET_VALUE)
+	if err == registry.ErrNotExist {
+		if !add {
 			return nil
 		}
+		key, _, err = registry.CreateKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE|registry.SET_VALUE)
+	}
+	if err != nil {
 		return err
 	}
 	defer key.Close()
 	value, typ, err := key.GetStringValue("Path")
-	if err != nil {
-		if err == registry.ErrNotExist {
-			return nil
-		}
+	if err == registry.ErrNotExist {
+		typ = registry.EXPAND_SZ
+	} else if err != nil {
 		return err
 	}
-	parts := splitWindowsPath(value)
-	out := parts[:0]
-	for _, p := range parts {
-		if !samePathEntry(p, dir) {
-			out = append(out, p)
-		}
-	}
-	if len(out) == len(parts) {
+	next := editWindowsPath(value, dir, legacyToolPathEntry(), add)
+	if next == value {
 		return nil
 	}
-	joined := strings.Join(out, ";")
-	if typ == registry.EXPAND_SZ {
-		err = key.SetExpandStringValue("Path", joined)
+	if typ == registry.SZ {
+		err = key.SetStringValue("Path", next)
 	} else {
-		err = key.SetStringValue("Path", joined)
+		err = key.SetExpandStringValue("Path", next)
 	}
 	if err != nil {
 		return err
 	}
 	return broadcastEnvironment()
-}
-
-func splitWindowsPath(value string) []string {
-	var out []string
-	for _, p := range strings.Split(value, ";") {
-		if strings.TrimSpace(p) != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 func broadcastEnvironment() error {
@@ -126,6 +104,11 @@ func removeCodexUserKey(secret string) error {
 	if secret == "" || os.Getenv("RELAY_HOME") != "" {
 		return nil
 	}
+	const name = "JIESHANGAI_CODEX_KEY"
+	current, err := readUserEnvironment(name)
+	if err != nil || current != secret {
+		return err
+	}
 	key, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE|registry.SET_VALUE)
 	if err == registry.ErrNotExist {
 		return nil
@@ -134,7 +117,6 @@ func removeCodexUserKey(secret string) error {
 		return err
 	}
 	defer key.Close()
-	const name = "JIESHANGAI_CODEX_KEY"
 	value, _, err := key.GetStringValue(name)
 	if err == registry.ErrNotExist {
 		return nil
@@ -156,12 +138,7 @@ func removeCodexUserKey(secret string) error {
 // Never silently launch under a different workspace's credential.
 func verifyCodexUserKey(env []string) error {
 	const name = "JIESHANGAI_CODEX_KEY"
-	key, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE)
-	if err != nil {
-		return errCodexUserKey
-	}
-	defer key.Close()
-	value, _, err := key.GetStringValue(name)
+	value, err := readUserEnvironment(name)
 	if err != nil || value == "" {
 		return errCodexUserKey
 	}

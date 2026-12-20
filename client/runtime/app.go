@@ -31,8 +31,9 @@ var uiFS embed.FS
 // View is what the page renders. Only user-facing copy lives here: never
 // secrets, origins, paths or raw errors.
 type View struct {
-	claudeImport  *claudeImport // private, scoped to the current import prompt
-	ClaudeLaunch  string        `json:"claudeLaunch,omitempty"`
+	registration  *registrationChallenge // one local confirmation, never a renderer-supplied path
+	claudeImport  *claudeImport          // private, scoped to the current import prompt
+	ClaudeLaunch  string                 `json:"claudeLaunch,omitempty"`
 	restoreTarget *restoreTarget
 	guiSwitch     *guiSwitchRequest // private authorization challenge, never serialized
 	Screen        string            `json:"screen"`

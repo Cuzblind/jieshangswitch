@@ -317,6 +317,14 @@ func TestToolLiveMirrorCLIInstall(t *testing.T) {
 	if os.Getenv("JIESHANGAI_LIVE_INSTALL") != "1" {
 		t.Skip("explicit network integration test")
 	}
+	home := t.TempDir()
+	for _, key := range []string{"RELAY_HOME", "HOME", "USERPROFILE"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
 	m := newToolManager()
 	m.root = t.TempDir()
 	m.isolate = true
@@ -333,9 +341,20 @@ func TestToolLiveMirrorCLIInstall(t *testing.T) {
 	if !m.cliReady(agent) {
 		t.Fatal("live package not runnable")
 	}
-	if _, e := m.readEntry(agent); !e {
+	entry, ok := m.readEntry(agent)
+	if !ok {
 		t.Fatal("no managed installation receipt")
 	}
+	// Exercise the launcher a terminal would use, independently of the
+	// cached probe and the temporary staging location.
+	launcher := m.managedCLIPath(agent)
+	if runtime.GOOS == "windows" {
+		launcher += ".cmd"
+	}
+	if err := m.verifyCLIEntry(ctx, toolEntry{Program: launcher}, agent, "launcher", entry.Version); err != nil {
+		t.Fatalf("installed launcher: %v", err)
+	}
+	t.Logf("verified %s launcher %s", agent, entry.Version)
 }
 func TestToolVersionComparison(t *testing.T) {
 	for _, pair := range [][2]string{{"2.1.311", "2.1.9"}, {"26.1021.10", "26.623.9"}} {

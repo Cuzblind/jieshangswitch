@@ -66,10 +66,14 @@ func runPS1Context(ctx context.Context, body []byte, env ...string) (string, err
 	// doubled, 5.1 decodes the second BOM as content and line 1 stops parsing,
 	// which broke every engine operation while install.ps1 shipped with a BOM.
 	body = bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
-	_, _ = f.Write([]byte{0xEF, 0xBB, 0xBF})
-	_, _ = f.Write(body)
-	f.Close()
 	defer os.Remove(f.Name())
+	// A short write (for example, disk full) must never run half a script.
+	if _, err = f.Write([]byte{0xEF, 0xBB, 0xBF}); err == nil {
+		_, err = f.Write(body)
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return "", err
+	}
 	cmd := hidden(exec.CommandContext(ctx, powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", f.Name()))
 	cmd.Env = cmdEnv(env...)
 	cmd.Cancel = func() error {
@@ -93,8 +97,18 @@ func engineWrite(agent, origin, secret string) error {
 	if (origin == defaultOrigin && strings.HasPrefix(defaultOrigin, "http://")) || (origin == TestOrigin && strings.HasPrefix(TestOrigin, "http://")) {
 		testOrigin = origin
 	}
-	_, err := runPS1(installPS1, "RELAY_AGENT="+agent, "RELAY_TOKEN="+secret, "RELAY_SECRET="+secret,
+	out, err := runPS1(installPS1, "RELAY_ENGINE=1", "RELAY_AGENT="+agent, "RELAY_TOKEN="+secret, "RELAY_SECRET="+secret,
 		"RELAY_SITE_ORIGIN="+origin, "RELAY_TEST_ORIGIN="+testOrigin, "RELAY_SKIP_CLI=1", "RELAY_CLAIM=", "RELAY_QUERY=")
+	if err != nil && agent == "codex" {
+		for line := range strings.SplitSeq(out, "\n") {
+			switch strings.TrimSpace(line) {
+			case "JAI_INSTALL user-env-failed":
+				return errCodexEnvWrite
+			case "JAI_INSTALL config-rollback-failed":
+				return errCodexRollback
+			}
+		}
+	}
 	return err
 }
 

@@ -1,4 +1,5 @@
 import { versionWarnings } from "@/lib/tool-versions";
+import { installFeedback, needsDesktopReview } from "@/lib/install-feedback";
 import { ToolVersions } from "./ToolVersions";
 import { DesktopModelPicker } from "./DesktopModelPicker";
 import { SwitchLabel, SwitchMessage } from "./SwitchFeedback";
@@ -68,7 +69,7 @@ export function missingTool(tool: Tool | undefined): boolean {
   return (
     !!tool &&
     tool.inspected !== false &&
-    (!tool.cliInstalled || (tool.guiAvailable && tool.guiInspected !== false && !tool.guiInstalled))
+    (!tool.cliInstalled || (tool.guiAvailable && !tool.guiProbeFailed && tool.guiInspected !== false && !tool.guiInstalled))
   );
 }
 
@@ -77,6 +78,8 @@ function ComponentRow({
   label,
   installed,
   version,
+  registrationIssue,
+  probeFailed,
   available = true,
   pending = false,
   installing = false,
@@ -86,6 +89,8 @@ function ComponentRow({
   label: string;
   installed: boolean;
   version?: string;
+  registrationIssue?: boolean;
+  probeFailed?: boolean;
   available?: boolean;
   pending?: boolean;
   installing?: boolean;
@@ -101,11 +106,15 @@ function ComponentRow({
         </span>
       </div>
       <div className="flex items-center">
-        {pending ? (
+        {probeFailed ? (
+          <Badge variant="ghost" color="amber" size="compact">
+            {installed && version && `${version} · `}暂未确认
+          </Badge>
+        ) : pending ? (
           <span aria-label="检测中" className="inline-block h-4 w-16 animate-pulse rounded bg-hover" />
         ) : installed ? (
-          <Badge variant="ghost" color="green" size="compact">
-            {version || "已安装"}
+          <Badge variant="ghost" color={registrationIssue ? "amber" : "green"} size="compact">
+            {version || "已安装"}{registrationIssue && " · 注册异常"}
           </Badge>
         ) : installing ? (
           <Badge variant="ghost" color="amber" size="compact">
@@ -350,7 +359,8 @@ export function deriveAssistant(props: AssistantProps) {
   const { agent, state, busy, feedback, unavailable } = props;
   const s = state?.statuses?.find((item) => item.agent === agent);
   const tool = state?.tools?.find((item) => item.agent === agent);
-  const task = state?.installTasks?.find((item) => item.agent === agent);
+  const install = installFeedback(tool, state?.installTasks?.find((item) => item.agent === agent));
+  const { task, rawError, errorCode, retryUpdate, retryMode } = install;
   const switching = switchPending(feedback);
   const recovering = feedback?.phase !== "done" && (feedback?.operation === "check-tier" || feedback?.operation === "sync-catalog");
   const currentCatalog = state?.catalogs?.[agent];
@@ -369,9 +379,9 @@ export function deriveAssistant(props: AssistantProps) {
   const checking = tool?.inspected === false;
   // The desktop-app check finishes seconds after the CLI one.
   const windowsClaude = agent === "claude" && !!state?.os?.toLowerCase().startsWith("windows");
-  const guiChecking = !tool || tool.guiInspected === false || (checking && !tool.guiInstalled);
+  const guiChecking = !tool || (!tool.guiProbeFailed && (tool.guiInspected === false || (checking && !tool.guiInstalled)));
   const needsInstall = missingTool(tool) && !tool?.cliInstalled && !tool?.guiInstalled;
-  const needsDesktop = !guiChecking && !!tool?.cliInstalled && tool.guiAvailable && !tool.guiInstalled;
+  const needsDesktop = !guiChecking && !!tool?.cliInstalled && tool.guiAvailable && !tool.guiInstalled && !tool.guiProbeFailed;
   const ready = s?.state === "ok";
   const local = hasLocalConnection(s);
   const canLaunch = ready || local;
@@ -399,6 +409,8 @@ export function deriveAssistant(props: AssistantProps) {
       ? "正在检测"
       : disabled
         ? "联系客服"
+        : tool?.guiProbeFailed && (needsInstall || missing)
+          ? "安装命令行"
         : needsInstall
           ? "安装应用"
           : canLaunch
@@ -411,7 +423,6 @@ export function deriveAssistant(props: AssistantProps) {
                   ? `接上 ${shortName(agent)}`
                   : "登录并接上";
   const running = tool?.guiInstall?.status === "running" ? tool.guiInstall : tool?.cliInstall;
-  const failure = tool?.cliInstall?.failure || tool?.guiInstall?.failure;
   const off = busy || unavailable || !!switching;
   const updatingOnlyCLI = tool?.cliInstall?.status === "running" && tool.guiInstall?.status !== "running";
   const desktopReady = canLaunch && !guiChecking && !!tool?.guiInstalled;
@@ -435,16 +446,17 @@ export function deriveAssistant(props: AssistantProps) {
   const firstInstall = action === "install-suite" && !s?.configured &&
     !task?.busy && !checking && !disabled && (missing || s?.state === "none");
   const retryConnection = firstInstall && !!state?.authorized && !!(task?.error || task?.cancelled);
-  const retryMode: UpdateMode | undefined = task?.component === "update-cli" ? "cli" : task?.component === "update-gui" ? "gui" : undefined;
-  const retryUpdate = !!retryMode || task?.component === "update";
-  const rawError = !task?.busy ? (task?.error || failure?.message || "") : "";
-  const errorCode = failure?.nativeCode || failure?.code || "";
   const summaryModel = agent === "claude" ? catalog?.desktop_model : catalog?.active_model || catalog?.default_model;
   const summaryModelName = (catalog?.models ?? []).find(m => m.id === summaryModel)?.display_name || summaryModel;
   const warnings: ReturnType<typeof versionWarnings> = tool
     ? versionWarnings(tool, catalog)
     : { gui: undefined, cli: undefined, guiOther: undefined, otherModel: undefined };
-  const offerCLI = cliReady && !!tool && !!warnings.gui;
+  const registrationIssue = !!tool?.guiRegistrationIssue;
+  const repairWindows = !!tool?.guiInstalled && !tool.guiExternal && !install.aliasDenied && (install.registration || registrationIssue) && !!state?.os?.toLowerCase().startsWith("windows");
+  const pathNotice = task && !task.busy && !task.cancelled && !task.component?.startsWith("update") && task.component !== "gui" &&
+    tool?.cliInstalled && !tool.cliExternal && tool.cliInstall?.status === "ready" &&
+    tool.cliInstall.phase === "path" && tool.cliInstall.notice;
+  const offerCLI = cliReady && desktopReady && (!!warnings.gui || needsDesktopReview(tool) || !!pathNotice) && !catalog?.needs_replacement;
   const needsPick = agent === "claude" && !!catalog && !catalog.desktop_model && !blockDesktop;
   const canPick = ready && needsPick && desktopModels.length > 0 && !!props.onSelectModel;
   const noCompatible = needsPick && desktopModels.length === 0;
@@ -454,7 +466,9 @@ export function deriveAssistant(props: AssistantProps) {
   const workspaceBlocked = windowsClaude && !!tool?.guiInstalled && !!tool?.workspace && tool.workspace.state !== "ready";
   const showErrorCode = !!errorCode && !rawError.toUpperCase().includes(errorCode.toUpperCase());
 
-  const updateFailed = !!rawError && retryUpdate && canLaunch;
+  const updateFailed = !!rawError && retryUpdate && (desktopReady || cliReady);
+  const partialInstall = !!rawError && !retryUpdate &&
+    ((install.failedPart === "gui" && cliReady) || (install.failedPart === "cli" && desktopReady));
   const replacing = ready && agent === "codex" && !!catalog?.needs_replacement;
   const status: { tone: Tone; text: string; kind: StatusKind } = (() => {
     // The steps below carry the detailed progress line.
@@ -465,9 +479,9 @@ export function deriveAssistant(props: AssistantProps) {
     if (stopped) return { tone: "bad", kind: "blocked", text: "这台设备的连接已停用，原配置仍保留" };
     if (expired) return { tone: "warn", kind: "action", text: "授权已过期，请重新登录" };
     if (verify) return { tone: "warn", kind: "action", text: "账户权限有变化，请重新检查" };
-    // A failed update leaves the installed version working.
-    if (rawError && !updateFailed) return { tone: "bad", kind: "action", text: retryUpdate ? "上次更新没有完成" : "上次安装没有完成" };
+    if (rawError && !registrationIssue && !updateFailed && !partialInstall) return { tone: "bad", kind: "action", text: retryUpdate ? "上次更新没有完成" : "上次安装没有完成" };
     if (needsRepair) return { tone: "warn", kind: "action", text: s.state === "conflict" ? "本机的官方账号和接上AI 冲突" : s.note || "连接需要修复" };
+    if (tool?.guiProbeFailed && (missing || needsInstall)) return { tone: "warn", kind: "action", text: "暂时查不到桌面版 · 命令行未安装" };
     // Missing apps come first: a saved connection cannot open an app that is gone.
     if (missing || needsInstall) return s.configured
       ? { tone: "warn", kind: "action", text: "本机配置还在，应用需要重新安装" }
@@ -490,9 +504,13 @@ export function deriveAssistant(props: AssistantProps) {
     if (launch === "unknown") return { tone: "warn", kind: "action", text: "暂未确认模型加载，请在 Claude 中查看模型列表" };
     if (noCompatible) return { tone: "warn", kind: "action", text: "当前档位暂无桌面可用模型" };
     if (canPick) return { tone: "warn", kind: "action", text: "先选一个桌面默认模型就能用" };
-    if (warnings.gui) return { tone: "warn", kind: "action", text: "桌面版需要更新才能用当前模型" };
-    if (warnings.cli) return { tone: "warn", kind: "action", text: "命令行需要更新才能用当前模型" };
-    if (updateFailed) return { tone: "ok", kind: "advisory", text: "可以继续使用 · 上次更新没有完成" };
+    if (registrationIssue) return { tone: "warn", kind: "action", text: cliReady ? "桌面版注册异常 · 可以先用命令行" : "Windows 报告桌面版注册异常" };
+    if (tool?.guiProbeFailed) return { tone: "warn", kind: "advisory", text: cliReady ? "桌面版状态待确认 · 可以先用命令行" : "桌面版状态待确认" };
+    if (warnings.gui && !(agent === "codex" && tool?.runtimeAt)) return { tone: "warn", kind: "action", text: "桌面版需要更新才能用当前模型" };
+    if (warnings.cli && !desktopReady) return { tone: "warn", kind: "action", text: "命令行需要更新才能用当前模型" };
+    if (partialInstall) return { tone: "warn", kind: "advisory", text: install.failedPart === "gui" ? "命令行可以使用 · 桌面版未装好" : "桌面版可以打开 · 命令行未装好" };
+    if (updateFailed) return { tone: "idle", kind: "advisory", text: "已检测到原版本 · 上次更新未完成" };
+    if (desktopReady && (warnings.gui || warnings.cli)) return { tone: "idle", kind: "advisory", text: "可以先打开桌面版" };
     const model = summaryModelName ? (agent === "claude" ? `桌面版用 ${summaryModelName}` : summaryModelName) : "";
     const usable = ["可以使用", model].filter(Boolean).join(" · ");
     if (warnings.guiOther) return { tone: "ok", kind: "advisory", text: usable };
@@ -510,8 +528,8 @@ export function deriveAssistant(props: AssistantProps) {
     needsDesktop, ready, local, canLaunch, missing, cliReady, verify, disabled, expired, stopped, needsRepair, action,
     cliUsableWhileGuiInstalls, label, running, off, updatingOnlyCLI, desktopReady, desktopInstallPrimary, pending,
     showCheck, primaryBusy, primaryLeadingIcon, firstInstall, retryConnection, retryMode, retryUpdate, rawError,
-    errorCode, showErrorCode, summaryModel, summaryModelName, warnings, offerCLI, canPick, noCompatible, pendingSync,
-    workspaceBlocked, updateFailed, replacing, status, syncPrompt, launch,
+    errorCode, showErrorCode, summaryModel, summaryModelName, warnings, offerCLI, pathNotice, canPick, noCompatible, pendingSync,
+    workspaceBlocked, updateFailed, partialInstall, repairWindows, registrationIssue, install, replacing, status, syncPrompt, launch,
   };
 }
 
@@ -556,31 +574,34 @@ export function PayerPill({ s, state, detail = false }: {
 }
 
 function ErrorBox({ m }: { m: AssistantModel }) {
-  if (!m.rawError) return null;
-  if (m.updateFailed) {
-    return (
-      <div role="status" className={cn(typeClass("caption"), "flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground")}>
-        <span>上次更新没有完成，已保留当前版本：{m.rawError}{m.showErrorCode ? `（${m.errorCode}）` : ""}</span>
-        <Button variant="ghost" size="compact" disabled={m.off} onClick={() => m.act("update-tool", m.agent, m.retryMode)}>重试更新</Button>
-        <Button variant="ghost" size="compact" disabled={m.off} onClick={() => m.act("support")}>联系客服</Button>
-      </div>
-    );
-  }
+  const localIssue = m.registrationIssue || m.tool?.guiProbeFailed;
+  if (!m.rawError && !(localIssue && !m.task?.busy)) return null;
+  const advisory = m.updateFailed || m.partialInstall || (localIssue && (m.cliReady || m.desktopReady));
   return (
-    <div role="alert" className="flex flex-col gap-2 rounded-lg bg-destructive-light px-3 py-2.5 ring-1 ring-destructive/20">
-      <div className="flex items-start gap-2 text-destructive">
+    <div role={advisory ? "status" : "alert"} className={cn("flex flex-col gap-2 rounded-lg px-3 py-2.5 ring-1",
+      advisory ? "bg-surface-2 text-muted-foreground ring-border/70" : "bg-destructive-light text-destructive ring-destructive/20")}>
+      <div className="flex items-start gap-2">
         <AlertCircle size={15} strokeWidth={1.75} className="mt-0.5 shrink-0" aria-hidden="true" />
         <div className="min-w-0 flex-1">
-          <p className={cn(typeClass("body"), "m-0 text-destructive")} style={{ fontVariationSettings: fontWeights.semibold }}>
-            {m.rawError}
+          <p className={cn(typeClass(advisory ? "caption" : "body"), "m-0")}>
+            {m.rawError || (m.tool?.guiProbeFailed ? "暂时无法确认桌面版的安装状态，请稍后重新检查，无需重复安装。" : "Windows 报告桌面版注册异常。")}
           </p>
-          {m.task?.line && <p className={cn(typeClass("caption"), "mt-0.5 mb-0 text-destructive/80")}>{m.task.line}</p>}
+          {!advisory && m.task?.line && <p className={cn(typeClass("caption"), "mt-0.5 mb-0")}>{m.task.line}</p>}
+          {m.repairWindows && <p className={cn(typeClass("caption"), "mt-0.5 mb-0")}>
+            如果打不开，先检查启动项。也可以
+            <button type="button" className="mx-0.5 cursor-pointer underline underline-offset-2 disabled:opacity-50"
+              disabled={m.off} onClick={() => m.act("open-app-repair", m.agent)}>打开 Windows 应用设置</button>
+            选择「修复」，请勿重置。
+          </p>}
           {m.showErrorCode && (
-            <p className={cn(typeClass("caption"), "mt-0.5 mb-0 font-mono text-destructive/80")}>错误码：{m.errorCode}</p>
+            <p className={cn(typeClass("caption"), "mt-0.5 mb-0 font-mono")}>错误码：{m.errorCode}</p>
           )}
         </div>
       </div>
-      <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-destructive/15 pt-2">
+      <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/60 pt-2">
+        {m.repairWindows && (
+          <Button variant="secondary" size="compact" disabled={m.off || !!m.task?.busy} onClick={() => m.act("check-registration", m.agent)}>检查启动项</Button>
+        )}
         <Button variant="ghost" size="compact" disabled={m.off} onClick={() => m.act("support")}>
           联系客服
         </Button>
@@ -589,9 +610,13 @@ function ErrorBox({ m }: { m: AssistantModel }) {
             复制问题报告
           </Button>
         )}
-        {!m.retryConnection && (
-          <Button variant={m.emphasize ? "primary" : "secondary"} size="compact" disabled={m.off} onClick={() => m.act(m.retryUpdate ? "update-tool" : "install-suite", m.agent, m.retryMode)}>
-            {m.retryUpdate ? "重试更新" : "重试安装"}
+        {m.install.originalChannel ? (
+          <Button variant="ghost" size="compact" disabled={m.off} onClick={() => m.act("update-tool", m.agent, "guide-gui")}>查看官方更新方式</Button>
+        ) : m.install.checkFirst ? (
+          <Button variant="ghost" size="compact" disabled={m.off || m.state?.toolUpdates?.checking} onClick={() => m.act("check-updates")}>重新检查更新</Button>
+        ) : m.rawError && !m.retryConnection && (
+          <Button variant={advisory ? "ghost" : m.emphasize ? "primary" : "secondary"} size="compact" disabled={m.off} onClick={() => m.act(m.retryUpdate ? "update-tool" : "install-suite", m.agent, m.retryMode)}>
+            {m.install.aliasDenied ? "权限处理后重试" : m.retryUpdate ? "重试更新" : "重试安装"}
           </Button>
         )}
       </div>
@@ -609,9 +634,12 @@ function TaskStatus({ m }: { m: AssistantModel }) {
     >
       <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
         {!task.cancelled && <CheckCircle2 size={14} className="shrink-0 text-success-ink" aria-hidden="true" />}
-        <span className="min-w-0">{task.line}</span>
+        <span className="min-w-0">
+          {task.line}
+          {m.pathNotice && <span className="block text-warning-ink">{m.pathNotice}</span>}
+        </span>
       </span>
-      {task.cancelled && !m.retryConnection && (
+      {task.cancelled && !m.retryConnection && !m.install.checkFirst && (
         <Button variant={m.canLaunch ? "ghost" : m.emphasize ? "primary" : "secondary"} size="compact" disabled={m.off} onClick={() => m.act(m.retryUpdate ? "update-tool" : "install-suite", m.agent, m.retryMode)}>
           {m.retryUpdate ? "重试更新" : "重试安装"}
         </Button>
@@ -761,6 +789,9 @@ export function AssistantCard(props: AssistantProps) {
     menuItems.push({ label: "测试模型回复（按量计费）", icon: MessageSquare, run: () => m.act("test-chat", agent), disabled: m.off || (!!m.task?.busy && !m.cliUsableWhileGuiInstalls) });
   }
   if (m.onOpenDetail && m.tool && (m.tool.cliInstalled || m.tool.guiInstalled)) menuItems.push({ label: "版本与组件", icon: RefreshCw, run: () => openDetail("versions") });
+  if (m.tool?.guiInstalled && !m.tool.guiExternal && m.state?.os?.toLowerCase().startsWith("windows") && !m.repairWindows) {
+    menuItems.push({ label: "检查桌面版启动项", icon: Wrench, run: () => m.act("check-registration", agent), disabled: m.off || !!m.task?.busy });
+  }
   if (s?.configured) menuItems.push({ sep: true, label: `仅还原 ${short} 的设置…`, icon: RotateCcw, run: () => m.act("restore", agent), disabled: m.off || !!m.task?.busy, destructive: true });
 
   // The page has one solid button; its class lets tests and styles find it.
@@ -835,7 +866,7 @@ export function AssistantCard(props: AssistantProps) {
               <span className="sr-only"> · {name}</span>
             </Button>
           ))}
-          {m.desktopInstallPrimary && !m.task?.error && (
+          {m.desktopInstallPrimary && !m.rawError && (
             <Button {...solid(!!m.emphasize)} leadingIcon={Download} disabled={m.off || !!m.task?.busy} onClick={() => m.act("install-suite", agent)}>
               安装桌面版<span className="sr-only"> · {name}</span>
             </Button>
@@ -1063,10 +1094,12 @@ export function AssistantDetail(props: AssistantProps & { tab: DetailTab; onSwit
               label="桌面版"
               installed={!!tool?.guiInstalled}
               version={tool?.guiVersion}
+              registrationIssue={tool?.guiRegistrationIssue}
+              probeFailed={tool?.guiProbeFailed}
               available={tool?.guiAvailable ?? true}
               pending={!tool || m.guiChecking}
               installing={!!m.task?.busy && !tool?.guiInstalled}
-              install={m.needsDesktop && !m.task?.busy ? { name, disabled: m.off, onClick: () => m.act("install-suite", agent) } : undefined}
+              install={m.needsDesktop && !m.task?.busy && !m.rawError ? { name, disabled: m.off, onClick: () => m.act("install-suite", agent) } : undefined}
             />
             <ComponentRow
               icon={SquareTerminal}

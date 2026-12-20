@@ -13,90 +13,54 @@ const pathBlockEnd = "# jieshangai-path-end"
 
 func pathSeparator() rune { return os.PathSeparator }
 
-func ensureUserPath(dir string) error {
-	home := homeDir()
-	block := pathBlockStart + "\nexport PATH=" + shellQuote(dir) + ":$PATH\n" + pathBlockEnd
+func ensureUserPath(dir string) error { return updateShellPath(dir, true) }
+func removeUserPath(dir string) error { return updateShellPath(dir, false) }
+
+func updateShellPath(dir string, add bool) error {
 	for _, name := range []string{".zprofile", ".bash_profile"} {
-		path := filepath.Join(home, name)
+		path := filepath.Join(homeDir(), name)
 		data, err := os.ReadFile(path)
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		text := strings.ReplaceAll(string(data), "\r\n", "\n")
-		if strings.Contains(text, block) {
-			continue
-		}
-		// An older block may point at a different directory; replace it.
-		text = stripPathBlock(text)
-		if text != "" && !strings.HasSuffix(text, "\n") {
-			text += "\n"
-		}
-		mode := os.FileMode(0600)
-		if info, statErr := os.Stat(path); statErr == nil {
-			mode = info.Mode().Perm()
-		}
-		if err := os.WriteFile(path, []byte(text+block+"\n"), mode); err != nil {
-			return err
+		text := string(data)
+		next := editShellPath(text, dir, add)
+		if next != text {
+			if err := writeUserFile(path, []byte(next)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func removeUserPath(dir string) error {
-	for _, name := range []string{".zprofile", ".bash_profile"} {
-		path := filepath.Join(homeDir(), name)
-		data, err := os.ReadFile(path)
-		if os.IsNotExist(err) {
+// Only remove an intact block written by this client. An unmatched marker
+// must not consume the rest of a user's startup file.
+func editShellPath(text, dir string, add bool) string {
+	export := func(p string) string { return "export PATH=" + shellQuote(p) + ":$PATH" }
+	current, legacy := export(dir), export(legacyToolPathEntry())
+	lines := strings.SplitAfter(text, "\n")
+	line := func(i int) string { return strings.TrimSuffix(strings.TrimSuffix(lines[i], "\n"), "\r") }
+	var out strings.Builder
+	kept := false
+	for i := 0; i < len(lines); i++ {
+		if i+2 < len(lines) && line(i) == pathBlockStart && line(i+2) == pathBlockEnd && (line(i+1) == current || line(i+1) == legacy) {
+			if add && !kept && line(i+1) == current {
+				out.WriteString(lines[i] + lines[i+1] + lines[i+2])
+				kept = true
+			}
+			i += 2
 			continue
 		}
-		if err != nil {
-			return err
-		}
-		lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-		out := lines[:0]
-		skip := false
-		for _, line := range lines {
-			if line == pathBlockStart {
-				skip = true
-				continue
-			}
-			if line == pathBlockEnd {
-				skip = false
-				continue
-			}
-			if !skip {
-				out = append(out, line)
-			}
-		}
-		mode := os.FileMode(0600)
-		if info, statErr := os.Stat(path); statErr == nil {
-			mode = info.Mode().Perm()
-		}
-		if err := os.WriteFile(path, []byte(strings.Join(out, "\n")), mode); err != nil {
-			return err
-		}
+		out.WriteString(lines[i])
 	}
-	return nil
-}
-
-func stripPathBlock(text string) string {
-	lines := strings.Split(text, "\n")
-	out := lines[:0]
-	skip := false
-	for _, line := range lines {
-		if line == pathBlockStart {
-			skip = true
-			continue
+	if add && !kept {
+		if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
+			out.WriteByte('\n')
 		}
-		if line == pathBlockEnd {
-			skip = false
-			continue
-		}
-		if !skip {
-			out = append(out, line)
-		}
+		out.WriteString(pathBlockStart + "\n" + current + "\n" + pathBlockEnd + "\n")
 	}
-	return strings.Join(out, "\n")
+	return out.String()
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }

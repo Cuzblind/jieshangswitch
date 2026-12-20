@@ -180,12 +180,14 @@ func TestClaudeImportRejectsBrokenCLIConfigBeforeClaim(t *testing.T) {
 }
 
 func TestClaudeImportUnknownDesktopStatusKeepsConnection(t *testing.T) {
-	f := newImportFixture(t)
-	f.app.env.ToolSnapshot = func() []ToolStatus {
-		return []ToolStatus{{Agent: "claude", GUIAvailable: true, GUIInspected: false, CLIInstalled: true}}
-	}
-	if v := f.act(t, claudeTicket); v.Action != "connect" || f.claims.Load() != 0 || !strings.Contains(v.Line, "安装状态") {
-		t.Fatal("an inconclusive Windows probe was treated as a CLI-only installation")
+	for _, cached := range []bool{false, true} {
+		f := newImportFixture(t)
+		f.app.env.ToolSnapshot = func() []ToolStatus {
+			return []ToolStatus{{Agent: "claude", GUIAvailable: true, GUIInspected: cached, GUIProbeFailed: cached, CLIInstalled: true}}
+		}
+		if v := f.act(t, claudeTicket); v.Action != "connect" || f.claims.Load() != 0 || !strings.Contains(v.Line, "安装状态") {
+			t.Fatal("an inconclusive Windows probe was treated as a CLI-only installation", cached)
+		}
 	}
 }
 

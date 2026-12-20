@@ -611,6 +611,10 @@ record_write() {
   rel=$(resolve_managed_path "${f#"$CONF_ROOT"/}") || return 1
   line=$(manifest_get "$rel") || return 1
   IFS=$'\t' read -r rel had orig written <<<"$line" || return 1
+  # Syncing the model does not make earlier user edits safe to discard.
+  if [ -n "${3:-}" ] && [ "$written" != - ] && [ "$3" != "$written" ] && [ "$3" != "$orig" ]; then
+    return 0
+  fi
   written=$(file_sha "$f") || return 1
   manifest_put "$rel" "$had" "$orig" "$written" "${2:-}"
 }
@@ -947,7 +951,8 @@ except Exception:
 }
 
 write_codex_config() {
-  local path=$1 base=$2 model=$3 tmp mode quoted='' cat_path cat_tmp
+  local path=$1 base=$2 model=$3 tmp mode quoted='' cat_path cat_tmp previous=-
+  if [ -f "$path" ]; then previous=$(file_sha "$path") || return 1; fi
   cat_path="$CONF_ROOT/.jieshangai/codex-catalog.json"
   if [ -n "${CATALOG_CODEX_JSON:-}" ]; then
     quoted=$(json_quote "$cat_path") || return 1
@@ -977,7 +982,7 @@ except Exception:
     fi
   fi
   publish_tmp "$tmp" "$path" || return 1
-  record_write "$path" || return 1
+  record_write "$path" '' "$previous" || return 1
   if [ "${CATALOG_STATUS:-}" = 'withdrawn' ]; then
     remove_unused_catalog "$CONF_ROOT" || return 1
   fi
@@ -1000,14 +1005,18 @@ pick_rc() {
 }
 
 write_shell_rc() {
-  local rc=$1 text='' mode
+  local rc=$1 text='' mode previous=-
   backup_once "$rc" || return 1
   if [ -f "$rc" ]; then
+    previous=$(file_sha "$rc") || return 1
     text=$(cat "$rc") || return 1
     text=$(printf '%s\n' "$text" | awk -v start="$RC_START" -v end="$RC_END" '
-      $0 == start { skip = 1; next }
-      $0 == end { skip = 0; next }
-      skip != 1 { print }
+      { marker=$0; sub(/\r$/, "", marker) }
+      marker == start { printf "%s", pending; pending=$0 ORS; next }
+      marker == end && pending != "" { pending=""; next }
+      pending != "" { pending=pending $0 ORS; next }
+      { print }
+      END { printf "%s", pending }
     ') || return 1
   fi
   mode=$(file_mode "$rc" 644) || return 1
@@ -1022,7 +1031,7 @@ write_shell_rc() {
     printf '%s\n' 'fi'
     printf '%s\n' "$RC_END"
   } | write_file "$rc" "$mode" || return 1
-  record_write "$rc"
+  record_write "$rc" '' "$previous"
 }
 
 write_stamp() {

@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
@@ -38,21 +37,6 @@ const (
 	keyDirectObject      = 0x2d2d2d2d // '----'
 )
 
-func goString(p uintptr) string {
-	if p == 0 {
-		return ""
-	}
-	var b []byte
-	for i := uintptr(0); ; i++ {
-		c := *(*byte)(unsafe.Pointer(p + i))
-		if c == 0 {
-			break
-		}
-		b = append(b, c)
-	}
-	return string(b)
-}
-
 func platformRun(app *App, uiURL string) {
 	if _, err := purego.Dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", purego.RTLD_GLOBAL|purego.RTLD_NOW); err != nil {
 		openTarget(uiURL)
@@ -66,7 +50,7 @@ func platformRun(app *App, uiURL string) {
 		{Cmd: sel("handleURL:withReply:"), Fn: func(self objc.ID, _ objc.SEL, ev objc.ID, reply objc.ID) {
 			desc := ev.Send(sel("paramDescriptorForKeyword:"), uint32(keyDirectObject))
 			str := desc.Send(sel("stringValue"))
-			u := goString(objc.Send[uintptr](str, sel("UTF8String")))
+			u := objc.Send[string](str, sel("UTF8String"))
 			go func() { app.HandleURL(u); open() }()
 		}},
 		{Cmd: sel("handleReopen:withReply:"), Fn: func(self objc.ID, _ objc.SEL, ev objc.ID, reply objc.ID) {

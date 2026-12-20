@@ -13,20 +13,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
 // InstallFailure crosses the desktop boundary; Cause and raw process output never do.
 type InstallFailure struct {
-	Code       string `json:"code"`
-	Stage      string `json:"stage"`
-	Source     string `json:"source,omitempty"`
-	NativeCode string `json:"nativeCode,omitempty"`
-	Message    string `json:"message"`
-	Detail     string `json:"detail,omitempty"`
-	Retryable  bool   `json:"retryable"`
-	Cause      error  `json:"-"`
+	Code              string   `json:"code"`
+	Stage             string   `json:"stage"`
+	Source            string   `json:"source,omitempty"`
+	NativeCode        string   `json:"nativeCode,omitempty"`
+	AppxCodes         []string `json:"appxCodes,omitempty"`
+	AppxExtension     string   `json:"appxExtension,omitempty"`
+	AppxAliasDenied   bool     `json:"appxAliasDenied,omitempty"`
+	AppxParentAccess  string   `json:"appxParentAccess,omitempty"`
+	AppxProfileAccess string   `json:"appxProfileAccess,omitempty"`
+	AppxAliasAccess   string   `json:"appxAliasAccess,omitempty"`
+	Message           string   `json:"message"`
+	Detail            string   `json:"detail,omitempty"`
+	Retryable         bool     `json:"retryable"`
+	Cause             error    `json:"-"`
 }
 
 func (e *InstallFailure) Error() string { return e.Message }
@@ -57,13 +65,21 @@ func processFailure(stage, source, output string, err error) *InstallFailure {
 	// actual problem was a full system disk.
 	elevatedCode := ""
 	if loc := appxErrorMarker.FindStringIndex(output); loc != nil {
-		if after := nativeCodePattern.FindString(output[loc[0]:]); after != "" {
+		output = output[loc[0]:]
+		if after := nativeCodePattern.FindString(output); after != "" {
 			elevatedCode = strings.ToUpper(after)
 			native = elevatedCode
 		}
 	}
 	code, message := "installation", "安装未完成，请复制安装诊断查看具体原因。"
 	lower := strings.ToLower(output)
+	// Some localized messages print the inner cause before the outer HRESULT.
+	// Only apply this to our own deployment record after discarding any earlier
+	// unelevated attempt. Keep independent signature/trust failures intact.
+	if stage == "install" && (elevatedCode != "" || strings.Contains(lower, "jieshangai_appx_user:")) &&
+		strings.Contains(lower, "0x80073cf6") && native != "0X800B0109" && native != "0X800B0100" {
+		native = "0X80073CF6"
+	}
 	if strings.Contains(lower, "jieshangai_elevation_failed") && elevatedCode == "" {
 		// Dismissed UAC prompt (or the elevation host died before
 		// Add-AppxPackage could run): the retry hint is the useful message.
@@ -79,7 +95,9 @@ func processFailure(stage, source, output string, err error) *InstallFailure {
 	// more specific than any marker — when nothing more specific was detected.
 	if code == "installation" || elevatedCode != "" {
 		switch native {
-		case "0X80070005", "0X80073D28", "0X8A150019":
+		case "0X80070005":
+			code, message = "permission", "Windows 拒绝访问。请复制问题报告，核对安装目录权限和系统策略。"
+		case "0X80073D28", "0X8A150019":
 			code, message = "permission", "桌面版需要 Windows 管理员授权。"
 		case "0X800704C7", "0X8A150005", "0X8A150077":
 			code, message = "cancelled", "系统授权或安装已取消，已完成的组件会保留。"
@@ -125,16 +143,55 @@ func processFailure(stage, source, output string, err error) *InstallFailure {
 	}
 	f := installFailure(code, stage, source, message, err)
 	f.NativeCode = native
+	if stage == "install" && native == "0X80073CF6" && code == "installation" {
+		f.registrationFailure(output)
+	}
+	if stage == "install" && (native == "0X80073CF6" || native == "0X80070005") && aliasAccessDenied(output) {
+		f.Code, f.Retryable = "permission", false
+		f.AppxExtension, f.AppxAliasDenied = "windows.appexecutionalias", true
+		f.Message = "Windows 拒绝创建应用的命令行别名。请复制问题报告给客服，核对目录权限后再试。"
+	}
 	// Start-Process -Verb RunAs returns exit code 1 when the user dismisses
 	// the elevation prompt. A later retry can legitimately succeed.
-	if strings.Contains(lower, "jieshangai_elevation_failed") {
+	if strings.Contains(lower, "jieshangai_elevation_failed") && !f.AppxAliasDenied {
 		f.Retryable = true
 	}
 	return f
 }
+
+// Switching CDNs or starting a second installer cannot fix a local write.
+func localTransferFailure(err error) bool {
+	var f *InstallFailure
+	return errors.As(err, &f) && (f.Code == "disk" || f.Code == "filesystem" || f.Code == "permission")
+}
+
+func storageFailure(stage string, err error) *InstallFailure {
+	const source = "local"
+	switch {
+	case errors.Is(err, syscall.ENOSPC), runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(112)) || errors.Is(err, syscall.Errno(39))):
+		return installFailure("disk", stage, source, "磁盘空间不足，请释放空间后重试。", err)
+	case runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(32)) || errors.Is(err, syscall.Errno(33))):
+		return installFailure("filesystem", stage, source, "安装文件正被占用。请关闭正在使用文件的程序，稍后重试。", err)
+	case errors.Is(err, os.ErrPermission):
+		return installFailure("permission", stage, source, "无法写入本机安装目录，请检查当前账户的文件夹权限。", err)
+	default:
+		return installFailure("filesystem", stage, source, "本机无法保存安装文件，请检查文件夹权限和可用空间。", err)
+	}
+}
+
 func transferFailure(stage, raw string, status int, err error) error {
 	if errors.Is(err, context.Canceled) {
 		return context.Canceled
+	}
+	var known *InstallFailure
+	if errors.As(err, &known) {
+		return known
+	}
+	var pathErr *os.PathError
+	var linkErr *os.LinkError
+	var requestErr *url.Error
+	if !errors.As(err, &requestErr) && (errors.As(err, &pathErr) || errors.As(err, &linkErr) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, os.ErrPermission)) {
+		return storageFailure(stage, err)
 	}
 	u, _ := url.Parse(raw)
 	host := ""
@@ -151,9 +208,14 @@ func transferFailure(stage, raw string, status int, err error) error {
 		var dns *net.DNSError
 		if errors.As(err, &dns) {
 			f.Code = "dns"
+			f.Retryable = !dns.IsNotFound
 			f.Message = "无法解析下载域名：" + host
 		}
-		if strings.Contains(strings.ToLower(err.Error()), "certificate") {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			f.Code, f.Message = "incomplete", "下载中断，安装包不完整。请稍后重试。"
+		}
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "certificate") || strings.Contains(lower, "tls:") || strings.Contains(lower, "tls handshake") {
 			f.Code = "tls"
 			f.Message = "下载证书验证失败，请检查系统时间与网络证书。"
 			f.Retryable = false
@@ -163,24 +225,42 @@ func transferFailure(stage, raw string, status int, err error) error {
 }
 
 type ComponentStatus struct {
-	Status    string          `json:"status"`
-	Source    string          `json:"source,omitempty"`
-	Phase     string          `json:"phase"`
-	Message   string          `json:"message"`
-	Notice    string          `json:"notice,omitempty"`
-	Failure   *InstallFailure `json:"failure,omitempty"`
-	UpdatedAt string          `json:"updatedAt"`
+	Status        string          `json:"status"`
+	Operation     string          `json:"operation,omitempty"`
+	TargetVersion string          `json:"targetVersion,omitempty"`
+	Source        string          `json:"source,omitempty"`
+	Phase         string          `json:"phase"`
+	Message       string          `json:"message"`
+	Notice        string          `json:"notice,omitempty"`
+	Failure       *InstallFailure `json:"failure,omitempty"`
+	UpdatedAt     string          `json:"updatedAt"`
 }
 
 func (m *toolManager) component(agent, kind, status, line string, failure *InstallFailure) {
+	m.setComponent(agent, kind, ComponentStatus{Status: status, Message: line, Failure: failure})
+}
+
+// A task ends with the process, but the failed operation and its original
+// target must travel with the component through restarts and later probes.
+func (m *toolManager) beginComponent(agent, kind, target string) {
+	op := "install"
+	if target != "" {
+		op = "update"
+	}
+	m.setComponent(agent, kind, ComponentStatus{Status: "running", Message: "正在准备安装", Operation: op, TargetVersion: target})
+}
+
+func (m *toolManager) setComponent(agent, kind string, c ComponentStatus) {
+	line, failure := c.Message, c.Failure
 	m.mu.Lock()
 	s := m.states[agent]
 	old := s.CLIInstall
 	if kind == "gui" {
 		old = s.GUIInstall
 	}
-	c := ComponentStatus{Status: status, Message: line, Phase: "prepare", UpdatedAt: time.Now().UTC().Format(time.RFC3339)}
-	if old != nil && old.Status == "running" {
+	c.Phase, c.UpdatedAt = "prepare", time.Now().UTC().Format(time.RFC3339)
+	if old != nil && old.Status == "running" && c.Operation == "" {
+		c.Operation, c.TargetVersion = old.Operation, old.TargetVersion
 		c.Source = old.Source
 		c.Phase = old.Phase
 		c.Notice = old.Notice
@@ -189,6 +269,8 @@ func (m *toolManager) component(agent, kind, status, line string, failure *Insta
 		c.Source = "npmmirror"
 	}
 	switch {
+	case line == cliPathNotice:
+		c.Notice = line
 	case strings.Contains(line, "离线"):
 		c.Source = "offline"
 		c.Notice = ""
@@ -219,7 +301,9 @@ func (m *toolManager) component(agent, kind, status, line string, failure *Insta
 	case strings.Contains(line, "安装"):
 		c.Phase = "install"
 	}
-	c.Failure = failure
+	if c.Status == "ready" && c.Notice == cliPathNotice {
+		c.Phase = "path"
+	}
 	if failure != nil {
 		c.Phase = failure.Stage
 		// Trust the structured record over keyword inference: the generic
@@ -237,11 +321,57 @@ func (m *toolManager) component(agent, kind, status, line string, failure *Insta
 	}
 	m.states[agent] = s
 	m.mu.Unlock()
-	if status != "running" {
-		_ = os.MkdirAll(filepath.Join(m.root, agent), 0700)
-		data, _ := json.Marshal(c)
-		_ = writePrivateFile(filepath.Join(m.root, agent, kind+"-status.json"), data)
+	if c.Status != "running" {
+		// Serialize with successful probes retiring stale failures. Never
+		// overwrite a newer result with a delayed write.
+		m.inspectionMu.Lock()
+		defer m.inspectionMu.Unlock()
+		st := m.state(agent)
+		if kind == "cli" && st.CLIInstall == &c || kind == "gui" && st.GUIInstall == &c {
+			m.saveComponent(agent, kind, &c)
+		}
 	}
+}
+
+func (m *toolManager) saveComponent(agent, kind string, c *ComponentStatus) {
+	_ = os.MkdirAll(filepath.Join(m.root, agent), 0700)
+	data, _ := json.Marshal(c)
+	_ = writePrivateFile(filepath.Join(m.root, agent, kind+"-status.json"), data)
+}
+
+// Only a positive probe of this component can resolve its failure. For
+// beta.26 and earlier there is no operation field. An installed component
+// with a newer managed release can only be updated, never installed again.
+func (s *ToolStatus) reconcileInstall(kind string) *ComponentStatus {
+	slot, installed, version, latest := &s.GUIInstall, s.GUIInstalled, s.GUIVersion, s.LatestGUI
+	if kind == "cli" {
+		slot, installed, version, latest = &s.CLIInstall, s.CLIInstalled, s.CLIVersion, s.LatestCLI
+	}
+	old := *slot
+	if old == nil || old.Status != "failed" || old.Failure == nil || kind == "gui" && s.GUIRegistrationIssue {
+		return nil
+	}
+	next := *old // prior snapshots can still reference the old status
+	if old.Failure.Code == "probe" {
+		// A completed local check settles a query failure even if it
+		// confirms the component is missing. Don't claim it was installed.
+		status := "ready"
+		if !installed {
+			status = "missing"
+		}
+		next = ComponentStatus{Status: status, Phase: "rechecked", Message: "已重新检测本机安装状态", UpdatedAt: time.Now().UTC().Format(time.RFC3339)}
+	} else if !installed {
+		return nil
+	} else if old.Operation == "" && s.updatable(kind) {
+		next.Operation, next.TargetVersion = "update", latest
+	} else {
+		if old.Operation == "update" && (old.TargetVersion == "" || !versionMeetsTarget(version, old.TargetVersion)) {
+			return nil
+		}
+		next = ComponentStatus{Status: "ready", Phase: "rechecked", Message: "已重新检测到当前版本", UpdatedAt: time.Now().UTC().Format(time.RFC3339)}
+	}
+	*slot = &next
+	return &next
 }
 func (m *toolManager) componentError(agent, kind string, err error) {
 	if err == nil {
@@ -253,7 +383,11 @@ func (m *toolManager) componentError(agent, kind string, err error) {
 		return
 	}
 	var f *InstallFailure
-	if !errors.As(err, &f) {
+	if errors.Is(err, errGUIProbe) {
+		f = installFailure("probe", "probe", "local", errGUIProbe.Error(), err)
+	} else if !errors.As(err, &f) && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOSPC)) {
+		f = storageFailure("install", err)
+	} else if f == nil {
 		// The friendly text stays generic for the UI, but the persisted status
 		// keeps the underlying error (redacted) so support diagnostics show the
 		// actual cause instead of a dead-end wrapper message.

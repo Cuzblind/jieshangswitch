@@ -49,6 +49,10 @@ func openDir(which string) error {
 // any command line — it travels through process env or the ACL-protected
 // wrapper that the Windows Terminal tier uses.
 func launch(agent, secret string) error {
+	return launchWindowsCLI(agent, secret, toolEntry{})
+}
+
+func launchWindowsCLI(agent, secret string, entry toolEntry) error {
 	if !validAgent(agent) {
 		return errors.New("invalid assistant")
 	}
@@ -58,15 +62,36 @@ func launch(agent, secret string) error {
 	}
 	workDir := resolveLaunchWorkDir()
 	extra = append(extra, "JIESHANGAI_WORKDIR="+workDir)
-	if wt := windowsTerminalPath(); wt != "" && cmdSafeEnvValue(secret) {
+	// A successful wt.exe exit only means the tab was created. Its wrapper
+	// calls our .cmd shim, which does not exist for an external CLI. Older
+	// shims also embed UTF-8 paths which cmd may decode in a legacy code page.
+	shim := filepath.Join(toolRoot(), "bin", agent+".cmd")
+	st, err := os.Stat(shim)
+	managed := entry.Program == "" || pathInside(toolRoot(), entry.Program)
+	if wt := windowsTerminalPath(); wt != "" && managed && err == nil && st.Mode().IsRegular() &&
+		cmdSafeEnvValue(secret) && cmdSafeEnvValue(shim) && !strings.Contains(workDir, ";") {
 		if err := launchWindowsTerminal(wt, agent, secret, workDir); err == nil {
 			return nil
 		}
 	}
-	if err := launchPowerShellTerminal(agent, extra); err == nil {
+	command, extra := windowsCLICommand(agent, entry, extra)
+	if err := launchPowerShellTerminal(command, extra); err == nil {
 		return nil
 	}
 	return launchCmdTerminal(agent, extra)
+}
+
+// Prefer the entry already verified by the version probe if the shim is
+// unavailable. Paths travel as data, never as PowerShell source.
+func windowsCLICommand(agent string, entry toolEntry, extra []string) (string, []string) {
+	if !filepath.IsAbs(entry.Program) || len(entry.Args) > 1 || len(entry.Args) == 1 && !filepath.IsAbs(entry.Args[0]) {
+		return agent, extra
+	}
+	extra = append(extra, "JIESHANGAI_CLI_FILE="+entry.Program)
+	if len(entry.Args) == 1 {
+		return "& $env:JIESHANGAI_CLI_FILE $env:JIESHANGAI_CLI_ENTRY", append(extra, "JIESHANGAI_CLI_ENTRY="+entry.Args[0])
+	}
+	return "& $env:JIESHANGAI_CLI_FILE", extra
 }
 
 // windowsTerminalPath prefers Windows Terminal (Windows 11 default; Windows 10
@@ -128,11 +153,15 @@ func terminalWrapperScript(agent, secret string) string {
 }
 
 // cmdSafeEnvValue reports whether a value survives batch-file parsing: cmd
-// expands %...% sequences and decodes batch files in the console codepage, so
-// anything non-ASCII or containing % must use the PowerShell tier instead.
+// expands %...% sequences and decodes batch files in the console codepage.
+// The wrapper path is also passed to cmd /k as a command. Use PowerShell
+// for special characters, even in home directories without spaces.
 func cmdSafeEnvValue(v string) bool {
+	if strings.ContainsAny(v, "%\"!&|<>^();") {
+		return false
+	}
 	for i := 0; i < len(v); i++ {
-		if v[i] < 0x20 || v[i] > 0x7e || v[i] == '%' {
+		if v[i] < 0x20 || v[i] > 0x7e {
 			return false
 		}
 	}
@@ -147,7 +176,7 @@ func shortPath(p string) string {
 	}
 	buf := make([]uint16, 1024)
 	n, err := windows.GetShortPathName(p16, &buf[0], uint32(len(buf)))
-	if err != nil || n == 0 {
+	if err != nil || n == 0 || n >= uint32(len(buf)) {
 		return ""
 	}
 	s := windows.UTF16ToString(buf[:n])
@@ -157,8 +186,10 @@ func shortPath(p string) string {
 	return s
 }
 
-func launchPowerShellTerminal(agent string, extra []string) error {
-	script := "$wd = if ($env:JIESHANGAI_WORKDIR) { $env:JIESHANGAI_WORKDIR } else { $env:USERPROFILE }; Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WorkingDirectory $wd -ArgumentList @('-NoExit','-NoProfile','-Command','Set-Location -LiteralPath (if ($env:JIESHANGAI_WORKDIR) { $env:JIESHANGAI_WORKDIR } else { $env:USERPROFILE }); " + agent + "') -ErrorAction Stop"
+func launchPowerShellTerminal(command string, extra []string) error {
+	// Start-Process already sets the directory. "(if ...)" in the nested
+	// command was parsed as an attempt to run a program named "if".
+	script := "$wd = if ($env:JIESHANGAI_WORKDIR) { $env:JIESHANGAI_WORKDIR } else { $env:USERPROFILE }; Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WorkingDirectory $wd -ArgumentList @('-NoExit','-NoProfile','-Command','" + command + "') -ErrorAction Stop"
 	cmd := hidden(exec.Command(powershell(), "-NoProfile", "-NonInteractive", "-Command", script))
 	cmd.Env = cmdEnv(extra...)
 	return cmd.Run()

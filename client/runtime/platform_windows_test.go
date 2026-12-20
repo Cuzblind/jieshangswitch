@@ -34,15 +34,48 @@ func TestTerminalWrapperScriptStaysASCIIRelativeAndScoped(t *testing.T) {
 	}
 }
 
+func TestWindowsVersionProbeWithBatchLauncher(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "中文 profile & 100% !")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"codex.cmd", "claude.bat"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("@echo off\r\nif not \"%~1\"==\"--version\" exit /b 3\r\necho 1.2.3\r\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runToolCommand(t.Context(), path, []string{"--version"}, cmdEnv(), false)
+		if err != nil || strings.TrimSpace(out) != "1.2.3" {
+			t.Fatal(name, err, out)
+		}
+	}
+}
+
 func TestCmdSafeEnvValue(t *testing.T) {
 	for _, v := range []string{"", "ascii-key-123", "aB+/=~"} {
 		if !cmdSafeEnvValue(v) {
 			t.Fatalf("batch-safe value rejected: %q", v)
 		}
 	}
-	for _, v := range []string{"a%PATH%", "密码", "tab\tchar", "nl\nchar"} {
+	for _, v := range []string{"a%PATH%", "密码", "tab\tchar", "nl\nchar", "a!b", "a\"b", "A&B", "a^b", "a;b", "a(b)"} {
 		if cmdSafeEnvValue(v) {
 			t.Fatalf("batch-unsafe value accepted: %q", v)
+		}
+	}
+}
+
+func TestWindowsCLIUsesProbedEntryWithoutInterpolatingPaths(t *testing.T) {
+	for _, entry := range []toolEntry{
+		{Program: `C:\Users\中文目录\tools & helpers\codex.cmd`},
+		{Program: `C:\Users\O'Brien\node.exe`, Args: []string{`C:\Users\O'Brien\接上AI\codex.js`}},
+	} {
+		command, env := windowsCLICommand("codex", entry, nil)
+		if command != "& $env:JIESHANGAI_CLI_FILE" && command != "& $env:JIESHANGAI_CLI_FILE $env:JIESHANGAI_CLI_ENTRY" {
+			t.Fatal("interpolated shell command", command)
+		}
+		if len(env) != 1+len(entry.Args) || env[0] != "JIESHANGAI_CLI_FILE="+entry.Program ||
+			len(entry.Args) == 1 && (env[1] != "JIESHANGAI_CLI_ENTRY="+entry.Args[0] || !strings.Contains(command, "CLI_ENTRY")) {
+			t.Fatal("verified entry lost", env)
 		}
 	}
 }

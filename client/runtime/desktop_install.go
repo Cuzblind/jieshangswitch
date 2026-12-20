@@ -56,7 +56,9 @@ func (a *App) startUpdateCheck() {
 		defer a.updateMu.Unlock()
 		a.toolUpdates.Checking = false
 		a.toolUpdates.CheckedAt = time.Now().UTC().Format(time.RFC3339)
-		if err != nil {
+		if errors.Is(err, errGUIProbe) {
+			a.toolUpdates.Error = errGUIProbe.Error()
+		} else if err != nil {
 			a.toolUpdates.Error = "部分更新源暂时无法访问，已保留上次检查结果。"
 		}
 	}()
@@ -174,7 +176,7 @@ func (a *App) shouldAutoInstallGUI(agent string) bool {
 		}
 		st = snapshot()
 	}
-	return st.GUIAvailable && st.GUIInspected && !st.GUIInstalled
+	return st.GUIAvailable && st.GUIInspected && !st.GUIInstalled && !st.needsGUIRecheck()
 }
 func (a *App) startDesktopInstall(agent, component string) error {
 	return a.startDesktopInstallForConnection(agent, component, nil)
@@ -287,6 +289,8 @@ func installErrorMessage(err error) string {
 		return failure.Message
 	}
 	switch {
+	case errors.Is(err, errGUIProbe), errors.Is(err, errGUIRegistration):
+		return err.Error()
 	case errors.Is(err, context.DeadlineExceeded):
 		return "安装已超时并停止，可以稍后重试。"
 	case errors.Is(err, errInstallNetwork):

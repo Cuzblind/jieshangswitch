@@ -19,6 +19,7 @@ pub enum Action {
     CheckUpdates,
     LaunchGui,
     OpenAppRepair,
+    CheckRegistration,
     CheckWorkspace,
     EnableWorkspace,
     CancelInstall,
@@ -81,6 +82,7 @@ impl Action {
             Self::CheckWorkspace => "check-workspace",
             Self::EnableWorkspace => "enable-workspace",
             Self::OpenAppRepair => "open-app-repair",
+            Self::CheckRegistration => "check-registration",
             Self::LaunchGui => "launch-gui",
             Self::CancelInstall => "cancel-install",
             Self::Launch => "launch",
@@ -140,6 +142,7 @@ impl Action {
                 | Self::InstallSuite
                 | Self::UpdateTool
                 | Self::OpenAppRepair
+                | Self::CheckRegistration
                 | Self::LaunchGui
                 | Self::CheckWorkspace
                 | Self::EnableWorkspace

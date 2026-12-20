@@ -33,6 +33,7 @@ $script:ClaudeOriginPrefix = '# jieshangai Claude origin: '
 $script:ReportToken = ''
 $script:ReportOrigin = ''
 $script:RelayPositional = @()
+$script:CodexWrites = $null
 if ($PSCommandPath -and $args.Count -gt 0) {
   $script:RelayPositional = @($args)
 }
@@ -56,6 +57,9 @@ function Test-TrialHome {
 }
 
 function Write-EngineCode([string]$Code) {
+  # The desktop reads a fixed ASCII marker from this invocation only. A
+  # previous install-error.log may be stale, locked, or absent.
+  if ($env:RELAY_ENGINE -eq '1') { Write-Host ('JAI_INSTALL ' + $Code) }
   try {
     $root = [IO.Path]::GetFullPath((Get-ConfRoot))
     Assert-ContainedFile $root '.jieshangai/install-error.log'
@@ -408,11 +412,55 @@ function Read-Manifest([string]$Root) {
 }
 
 function Publish-TempFile([string]$Temp, [string]$Path) {
-  if ([IO.File]::Exists($Path)) {
+  # Keep the previous file only until the Windows user key is verified.
+  # File.Replace keeps the original metadata, including its permissions.
+  $exists = [IO.File]::Exists($Path)
+  $backup = $null
+  if ($null -ne $script:CodexWrites) {
+    $hash = Get-FileSha $Temp
+    if ($exists) { $backup = $Temp + '.previous' }
+  }
+  if ($backup) {
+    try { [IO.File]::Replace($Temp, $Path, $backup) } catch {
+      if ([IO.File]::Exists($backup) -and -not [IO.File]::Exists($Path)) {
+        [IO.File]::Move($backup, $Path)
+      }
+      throw
+    }
+  } elseif ($exists) {
     [IO.File]::Replace($Temp, $Path, [NullString]::Value)
   } else {
     [IO.File]::Move($Temp, $Path)
   }
+  if ($null -ne $script:CodexWrites) {
+    $script:CodexWrites.Add(@{Path=$Path; Backup=$backup; Hash=$hash})
+  }
+}
+
+function Complete-CodexWrites([bool]$Commit) {
+  $writes = $script:CodexWrites
+  $script:CodexWrites = $null
+  $failed = $false
+  # The manifest can be published more than once. Undo in reverse order
+  # and never overwrite a concurrent edit or a replacement link.
+  for ($i = $writes.Count - 1; $i -ge 0; $i--) {
+    $item = $writes[$i]
+    try {
+      if ($Commit) {
+        if ($item.Backup) { [IO.File]::Delete($item.Backup) }
+        continue
+      }
+      $root = [IO.Path]::GetFullPath((Get-ConfRoot)).TrimEnd('\','/')
+      Assert-ContainedFile $root ($item.Path.Substring($root.Length + 1).Replace('\','/'))
+      if ((Get-FileSha $item.Path) -ne $item.Hash) { throw 'config-changed' }
+      if ($item.Backup) {
+        [IO.File]::Replace($item.Backup, $item.Path, [NullString]::Value)
+      } else {
+        [IO.File]::Delete($item.Path)
+      }
+    } catch { $failed = $true }
+  }
+  if ($failed -and -not $Commit) { throw 'config-rollback-failed' }
 }
 
 function Copy-AtomicFile([string]$Source, [string]$Path, [string]$Expected = '') {
@@ -487,12 +535,14 @@ function Backup-Once([string]$Path) {
   Save-Manifest $map
 }
 
-function Write-RecordedWrite([string]$Path, [string]$ClaudeOrigin) {
+function Write-RecordedWrite([string]$Path, [string]$ClaudeOrigin, [string]$Previous) {
   $root = Get-ConfRoot
   $map = Read-Manifest $root
   $key = Resolve-ManagedPath $root $Path
   if (-not $map.ContainsKey($key)) { return }
   $e = $map[$key]
+  # Preserve the warning for edits made by the user or by Codex itself.
+  if ($Previous -and $e[3] -ne '-' -and $Previous -ne $e[3] -and $Previous -ne $e[2]) { return }
   $map[$key] = @($key, $e[1], $e[2], (Get-FileSha $Path))
   Save-Manifest $map $ClaudeOrigin
 }
@@ -779,6 +829,7 @@ function Remove-UnusedCatalog([string]$Root) {
 }
 
 function Write-CodexConfig([string]$Path, [string]$Base, [string]$Model, [string]$CatalogPath = '', [string]$CatalogJson = '', [bool]$ClearCatalog = $false) {
+  $previous = if ([IO.File]::Exists($Path)) { Get-FileSha $Path } else { '-' }
   $text = if (Test-Path -LiteralPath $Path) { [IO.File]::ReadAllText($Path) } else { '' }
   $out = Edit-CodexText $text -Base $Base -Model $Model -CatalogPath $CatalogPath -ClearCatalog $ClearCatalog
   # Re-scan rendered output before publishing either artifact.
@@ -790,26 +841,40 @@ function Write-CodexConfig([string]$Path, [string]$Base, [string]$Model, [string
     Write-Utf8File $CatalogPath ($CatalogJson.TrimEnd() + "`n")
   }
   Write-Utf8File $Path $out
-  Write-RecordedWrite $Path
+  Write-RecordedWrite $Path -Previous $previous
 }
 
 function Write-CodexEnvFile([string]$Path, [string]$Secret) {
   $escaped = $Secret.Replace("'", "'\''")
   $line = 'export ' + $script:CodexEnvName + "='" + $escaped + "'"
-  Write-Utf8File $Path ($line + "`n")
+  Write-Utf8File $Path ($line + "`n") -Private
 }
 
 function Set-CodexProcessEnv([string]$Secret) {
   if (Test-TrialHome) { return }
+  $name = $script:CodexEnvName
+  $attempted = $false
   try {
-    [Environment]::SetEnvironmentVariable($script:CodexEnvName, $Secret, 'User')
-    if ([Environment]::GetEnvironmentVariable($script:CodexEnvName, 'User') -cne $Secret) {
-      throw 'user-env-failed'
+    $old = [Environment]::GetEnvironmentVariable($name, 'User')
+    if ($old -cne $Secret) {
+      $attempted = $true
+      [Environment]::SetEnvironmentVariable($name, $Secret, 'User')
+      if ([Environment]::GetEnvironmentVariable($name, 'User') -cne $Secret) { throw 'user-env-failed' }
     }
+    Set-Item -Path ('Env:' + $name) -Value $Secret
   } catch {
+    # A failure can also happen after the registry write. Do not roll
+    # another process's newer credential back to ours.
+    if ($attempted) {
+      try {
+        if ([Environment]::GetEnvironmentVariable($name, 'User') -ceq $Secret) {
+          [Environment]::SetEnvironmentVariable($name, $old, 'User')
+          if ([Environment]::GetEnvironmentVariable($name, 'User') -cne $old) { throw 'config-rollback-failed' }
+        }
+      } catch { throw 'config-rollback-failed' }
+    }
     throw 'user-env-failed'
   }
-  Set-Item -Path ('Env:' + $script:CodexEnvName) -Value $Secret
 }
 
 function Write-Stamp([string]$Assistant, [string]$Cli) {
@@ -840,19 +905,28 @@ function Update-ToolPath {
   }
 }
 
-function Ensure-PersistentToolPath {
+function Ensure-PersistentToolPath([string]$Agent) {
   if (Test-TrialHome) { return }
   $dir = Join-Path (Join-Path (Get-ConfRoot) '.jieshangai') 'tools\bin'
+  if (-not [IO.File]::Exists((Join-Path $dir ($Agent + '.cmd')))) { return }
+  $key = $null
   try {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-    if ($null -eq $key) { $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }
-    $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    $parts = @($raw -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    if (-not ($parts | Where-Object { $_.Trim().TrimEnd('\\') -ieq $dir.TrimEnd('\\') })) {
-      $parts += $dir
-      $key.SetValue('Path', ($parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    # Only request write access when needed. Read again after reopening
+    # so we keep changes from another installer.
+    foreach ($write in $false,$true) {
+      $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $write)
+      if ($null -eq $key) {
+        if (-not $write) { continue }
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+      }
+      $raw = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      if ($null -ne $raw -and $raw -isnot [string]) { return }
+      if (@($raw -split ';' | Where-Object { $_.Trim().TrimEnd('\','/') -ieq $dir }).Count) { return }
+      if (-not $write) { $key.Close(); $key = $null }
     }
-    $key.Close()
+    $kind = if ($null -eq $raw) { [Microsoft.Win32.RegistryValueKind]::ExpandString } else { $key.GetValueKind('Path') }
+    $next = if ($raw) { $raw + ';' + $dir } else { $dir }
+    $key.SetValue('Path', $next, $kind)
     $type = @"
 using System;
 using System.Runtime.InteropServices;
@@ -864,7 +938,9 @@ public static class JieshangaiEnvBroadcast {
     Add-Type -TypeDefinition $type -ErrorAction SilentlyContinue | Out-Null
     $result = [UIntPtr]::Zero
     [JieshangaiEnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result) | Out-Null
-  } catch { Write-EngineCode 'user-path-failed' }
+  } catch { Write-EngineCode 'user-path-failed' } finally {
+    if ($null -ne $key) { $key.Close() }
+  }
 }
 
 function Test-Tool([string]$Name) {
@@ -1002,7 +1078,7 @@ function Invoke-RelayInstall {
     }
   }
 
-  if ($cliState -ne 'failed' -and $cliState -ne 'skipped') { Ensure-PersistentToolPath }
+  if ($cliState -ne 'failed' -and -not (Test-SkipCli)) { Ensure-PersistentToolPath $agent }
 
   Send-RelayProgress -Beat 3
   Say '正在把连接写好……'
@@ -1025,14 +1101,24 @@ function Invoke-RelayInstall {
       if ($catalog.CodexPath -or $catalog.Status -eq 'withdrawn') {
         Assert-ContainedFile $root '.jieshangai/codex-catalog.json'
       }
-      Write-CodexConfig (Join-Path (Join-Path $root '.codex') 'config.toml') ($origin + '/v1') $model ([string]$catalog.CodexPath) ([string]$catalog.CodexJson) ([string]$catalog.Status -eq 'withdrawn')
+      $script:CodexWrites = [Collections.Generic.List[object]]::new()
+      $commit = $false
+      try {
+        Write-CodexConfig (Join-Path (Join-Path $root '.codex') 'config.toml') ($origin + '/v1') $model ([string]$catalog.CodexPath) ([string]$catalog.CodexJson) ([string]$catalog.Status -eq 'withdrawn')
+        Write-CodexEnvFile (Join-Path (Join-Path $root '.jieshangai') 'codex.env') $secret
+        Set-CodexProcessEnv $secret
+        $commit = $true
+      } finally { Complete-CodexWrites $commit }
       if ([string]$catalog.Status -eq 'withdrawn') {
         Remove-UnusedCatalog $root
       }
-      Write-CodexEnvFile (Join-Path (Join-Path $root '.jieshangai') 'codex.env') $secret
-      Set-CodexProcessEnv $secret
     }
   } catch {
+    if ($_.Exception.Message -eq 'config-rollback-failed') {
+      Write-EngineCode 'config-rollback-failed'
+      Say '接入未完成，部分设置未能还原。请先核对 Codex 的账户和文件权限，暂勿重装。'
+      return 1
+    }
     if ($_.Exception.Message -eq 'user-env-failed') {
       Write-EngineCode 'user-env-failed'
       Say '未能保存 Windows 用户设置。请检查本机权限后再试，无需重装。'
