@@ -46,7 +46,7 @@ import { FluidHoverHighlight } from "@/components/fluid-hover-highlight";
 import { AssistantCard, AssistantDetail, PayerPill, TierSelector, deriveAssistant, shortName, tierHint, tierLabel, type DetailTab, type StatusKind } from "@/components/AssistantCard";
 import { SetupWizard } from "@/components/SetupWizard";
 import { versionWarnings } from "@/lib/tool-versions";
-import { batchUpdates, needsDesktopReview } from "@/lib/install-feedback";
+import { batchUpdates, needsDesktopReview, needsSetupRecheck } from "@/lib/install-feedback";
 import { defaultTrayPrefs, focusMainWindow, getTrayPrefs, onTrayLaunch, setTrayPrefs, systemNotify, type TrayPrefs } from "@/lib/tray";
 import { CommandPalette } from "@/components/CommandPalette";
 import { OperationDialog, ClientUpdateDialog } from "@/components/Dialogs";
@@ -1026,7 +1026,7 @@ function DesktopShell() {
   }, [!!state, anyConnected]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const neitherInstalled =
-    !!state?.tools?.length && state.tools.every((t) => t.inspected !== false && !t.cliInstalled && !t.guiInstalled &&
+    !!state?.tools?.length && state.tools.every((t) => t.inspected !== false && !t.cliProbeFailed && !t.cliInstalled && !t.guiInstalled &&
       (!t.guiAvailable || (t.guiInspected !== false && !t.guiProbeFailed)));
   // One row owns the page's solid button: an assistant that needs the user
   // first, otherwise the one opened last, otherwise the first one to set up.
@@ -1082,6 +1082,7 @@ function DesktopShell() {
   const picked = [setupFirst, setupNext].filter((a): a is Agent => !!a);
   const firstReady = !!setupFirst && ["ready", "advisory"].includes(kindOf(setupFirst) ?? "");
   const nextPending = !!setupNext && !configured.some(s => s.agent === setupNext);
+  const nextNeedsRecheck = needsSetupRecheck(state?.tools?.find(t => t.agent === setupNext));
   if (picked.length && !(firstReady && !nextPending)) {
     const endSetup = () => { setSetupFirst(undefined); setSetupNext(undefined); };
     homeAlerts.push({ id: "setup-progress", label: "正在装好助手", status: "info", node: (
@@ -1095,9 +1096,11 @@ function DesktopShell() {
           </span>
         </BannerDescription>
         <BannerActions>
-          {firstReady && setupNext && nextPending && state?.authorized && (
+          {firstReady && setupNext && nextPending && state?.authorized && (nextNeedsRecheck ? (
+            <BannerAction variant="primary" disabled={busy || installing || state.toolUpdates?.checking} onClick={() => void act("check-updates")}>重新检查 {shortName(setupNext)}</BannerAction>
+          ) : (
             <BannerAction variant="primary" disabled={busy || installing} onClick={() => { endSetup(); void act("connect", setupNext); }}>继续接上 {shortName(setupNext)}</BannerAction>
-          )}
+          ))}
           <BannerAction onClick={endSetup}>{firstReady ? "以后再说" : "收起"}</BannerAction>
         </BannerActions>
       </>
@@ -1386,6 +1389,7 @@ function DesktopShell() {
             <SetupWizard
               state={state}
               busy={busy || unavailable}
+              onRecheck={() => void act("check-updates")}
               awaitingLogin={awaitingLogin}
               onBack={() => {
                 setAwaitingLogin(false);

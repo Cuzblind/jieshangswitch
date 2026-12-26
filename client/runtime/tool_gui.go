@@ -418,33 +418,40 @@ func (m *toolManager) refreshGUI(ctx context.Context, agent string) {
 		}
 		m.mu.Unlock()
 		select {
-		case <-wait:
+		case <-wait.done:
+			// An inconclusive lookup is still the result for this group.
+			// Do not retry once per waiter or cache the failure for a later click.
+			if wait.applied {
+				return
+			}
 			m.mu.Lock()
 		case <-ctx.Done():
 			return
 		}
 	}
 	if m.guiProbing == nil {
-		m.guiProbing = make(map[string]chan struct{})
+		m.guiProbing = make(map[string]*toolProbe)
 	}
-	done := make(chan struct{})
-	m.guiProbing[agent] = done
+	probe := &toolProbe{done: make(chan struct{})}
+	m.guiProbing[agent] = probe
 	installed := m.states[agent].GUIInstalled
 	m.mu.Unlock()
-	defer close(done)
+	defer close(probe.done)
 
 	started := time.Now()
 	info, err := m.probeDesktop(ctx, agent, installed)
 	m.mu.Lock()
-	if m.guiProbing[agent] != done {
+	if m.guiProbing[agent] != probe {
 		m.mu.Unlock()
 		return
 	}
 	delete(m.guiProbing, agent)
 	if err == nil && ctx.Err() == nil {
 		m.recordGUILocked(agent, info)
+		probe.applied = true
 	} else if !errors.Is(ctx.Err(), context.Canceled) {
 		m.markGUIProbeFailedLocked(agent)
+		probe.applied = true
 	}
 	m.mu.Unlock()
 	m.diagnostic(agent, "gui", "probe", "local", fmt.Sprintf("elapsed_ms=%d", time.Since(started).Milliseconds()), err)
@@ -529,7 +536,7 @@ func isToolUpdate(component string) bool {
 
 func (s ToolStatus) updatable(kind string) bool {
 	if kind == "cli" {
-		return s.CLIInstalled && !s.CLIExternal && s.CLIVersion != "" && newerVersion(s.LatestCLI, s.CLIVersion)
+		return s.CLIInstalled && !s.CLIExternal && !s.CLIProbeFailed && s.CLIVersion != "" && newerVersion(s.LatestCLI, s.CLIVersion)
 	}
 	return kind == "gui" && s.GUIInstalled && !s.GUIExternal && !s.GUIProbeFailed && !s.GUIRegistrationIssue &&
 		s.GUIVersion != "" && newerVersion(s.LatestGUI, s.GUIVersion)
@@ -611,7 +618,12 @@ func (m *toolManager) checkUpdates(ctx context.Context) error {
 	var failures [4]error
 	for i, agent := range []string{"claude", "codex"} {
 		wg.Go(func() {
-			if !m.inspectCLI(ctx, agent, true) {
+			installed := m.inspectCLI(ctx, agent, true)
+			if m.state(agent).CLIProbeFailed {
+				failures[2*i] = errCLIProbe
+				return
+			}
+			if !installed {
 				return
 			}
 			r, err := m.latest(ctx, agent)

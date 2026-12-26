@@ -32,7 +32,7 @@ export function ToolVersions({ tool, catalog, disabled, onUpdate, windows, detai
     const version = gui ? tool.guiVersion : tool.cliVersion;
     const latest = gui ? tool.latestGui : tool.latestCli;
     const label = gui ? "桌面版" : "命令行";
-    if (!installed || (gui && (tool.guiProbeFailed || tool.guiRegistrationIssue || tool.guiInstall?.failure?.code === "probe"))) return null;
+    if (!installed || (!gui && tool.cliProbeFailed) || (gui && (tool.guiProbeFailed || tool.guiRegistrationIssue || tool.guiInstall?.failure?.code === "probe"))) return null;
     if (version && latest && isNewerVersion(latest, version)) {
       if (gui && tool.guiInstall?.failure?.code === "channel") {
         return <Button key={kind} size="compact" variant="tertiary" disabled={disabled} onClick={() => onUpdate("guide-gui")}>从原渠道更新桌面版</Button>;

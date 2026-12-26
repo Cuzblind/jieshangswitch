@@ -35,6 +35,8 @@ func buildTestSkillZipBytes(t *testing.T, slug, markdown string) ([]byte, string
 
 func TestDesktopRemoteSkillsCatalogAndInstall(t *testing.T) {
 	home := t.TempDir()
+	// homeDir prefers the explicit override even when HOME is a fixture.
+	t.Setenv("RELAY_HOME", home)
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 

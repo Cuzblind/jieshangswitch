@@ -3,6 +3,12 @@ import type { ComponentKind, Tool } from "./tool-versions";
 
 type Task = NonNullable<DesktopState["installTasks"]>[number];
 
+// A confirmed desktop is sufficient for first use. A missing CLI alone
+// must not send someone back through installation or block setup.
+export function needsSetupRecheck(tool?: Tool) {
+  return !!tool?.cliProbeFailed && !tool.cliInstalled && !tool.guiInstalled;
+}
+
 export function needsDesktopReview(tool?: Tool) {
   const failure = tool?.guiInstall?.failure;
   return !!tool?.guiProbeFailed || !!tool?.guiRegistrationIssue || failure?.nativeCode?.toUpperCase() === "0X80073CF6" ||
@@ -18,9 +24,9 @@ export function batchUpdates(tools: Tool[] = []) {
   let deferred = false;
   for (const tool of tools) {
     if (!tool.updateAvailable) continue;
-    if (needsDesktopReview(tool) && tool.guiInstalled && !tool.guiExternal && tool.guiVersion && isNewerVersion(tool.latestGui, tool.guiVersion)) {
+    if (needsDesktopReview(tool)) {
       deferred = true;
-      if (tool.cliInstalled && !tool.cliExternal && tool.cliVersion && isNewerVersion(tool.latestCli, tool.cliVersion)) {
+      if (tool.cliInstalled && !tool.cliProbeFailed && !tool.cliExternal && tool.cliVersion && isNewerVersion(tool.latestCli, tool.cliVersion)) {
         items.push({ agent: tool.agent, mode: "cli", target: `命令行 ${tool.latestCli}` });
       }
     } else {
@@ -28,6 +34,23 @@ export function batchUpdates(tools: Tool[] = []) {
     }
   }
   return { items, label: deferred ? "更新其他组件" : "全部更新" };
+}
+
+// The home card and the diagnostic report must retire the same old failures.
+// A failed lookup is not evidence that a previous problem has been resolved.
+export function componentRecovery(tool: Tool | undefined, part: ComponentKind, liveError = false) {
+  const gui = part === "gui";
+  const record = gui ? tool?.guiInstall : tool?.cliInstall;
+  const installed = gui ? tool?.guiInstalled : tool?.cliInstalled;
+  const version = gui ? tool?.guiVersion : tool?.cliVersion;
+  const latest = gui ? tool?.latestGui : tool?.latestCli;
+  const external = gui ? tool?.guiExternal : tool?.cliExternal;
+  const updatable = installed && !external && version && isNewerVersion(latest, version);
+  const failed = record?.failure && record.status === "failed";
+  const resolved = installed && record?.failure?.code !== "probe" && !(gui ? tool?.guiRegistrationIssue || tool?.guiProbeFailed : tool?.cliProbeFailed) &&
+    (record?.operation === "install" || (!record?.operation && !updatable) ||
+      (version && record?.targetVersion && !isNewerVersion(record.targetVersion, version)));
+  return { part, record, installed, updatable, failed: failed && (!resolved || liveError) };
 }
 
 // Tasks are process-local. After a restart, use the component record instead.
@@ -43,20 +66,7 @@ export function installFeedback(tool?: Tool, task?: Task) {
   const scoped = task?.error || task?.cancelled ? task.component : undefined;
   const kind = scoped ? part : undefined;
   const parts: ComponentKind[] = kind ? [kind] : ["gui", "cli"];
-  const components = parts.map(part => {
-    const gui = part === "gui";
-    const record = gui ? tool?.guiInstall : tool?.cliInstall;
-    const installed = gui ? tool?.guiInstalled : tool?.cliInstalled;
-    const version = gui ? tool?.guiVersion : tool?.cliVersion;
-    const latest = gui ? tool?.latestGui : tool?.latestCli;
-    const external = gui ? tool?.guiExternal : tool?.cliExternal;
-    const updatable = installed && !external && version && isNewerVersion(latest, version);
-    const failed = record?.failure && record.status === "failed";
-    const resolved = installed && record?.failure?.code !== "probe" && !(gui && tool?.guiRegistrationIssue) &&
-      (record?.operation === "install" || (!record?.operation && !updatable) ||
-        (version && record?.targetVersion && !isNewerVersion(record.targetVersion, version)));
-    return { part, record, installed, updatable, failed: failed && (!resolved || !!task?.error) };
-  });
+  const components = parts.map(part => componentRecovery(tool, part, !!task?.error));
   // A live task already describes its own failure. Never attach an unrelated
   // historical error code or retry a component which succeeded in a batch.
   const failed = components.filter(c => c.failed);
@@ -87,7 +97,7 @@ export function installFeedback(tool?: Tool, task?: Task) {
     registration, aliasDenied, failedPart: current?.part,
     // Never turn an inconclusive query or an unhealthy but present package
     // into another suite installation.
-    checkFirst: failure?.code === "probe" || (current?.part !== "cli" && kind !== "cli" && !!(tool?.guiRegistrationIssue || tool?.guiProbeFailed)) || !!(current && (
+    checkFirst: failure?.code === "probe" || ((current?.part ?? kind) === "cli" && !!tool?.cliProbeFailed) || (current?.part !== "cli" && kind !== "cli" && !!(tool?.guiRegistrationIssue || tool?.guiProbeFailed)) || !!(current && (
       (current.installed && !current.updatable) ||
       (current.part === "gui" ? tool?.guiInspected === false : tool?.inspected === false)
     )),

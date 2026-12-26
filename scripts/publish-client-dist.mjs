@@ -28,6 +28,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeVersion } from "./bump-client-version.mjs";
+import { fileSha256, verifyUpdater } from "./verify-client-dist.mjs";
 
 const SPECS = [
   { os: "mac", arch: "arm64", key: "darwin-aarch64", env: "CLIENT_DL_MAC" },
@@ -260,6 +261,21 @@ async function main() {
   const { installers, updaters, offlineInstallers } = selectArtifacts(inDir, version, {
     allowPartial: Boolean(args["allow-partial"]),
   });
+  if (args["verify-signatures"]) {
+    // The Windows offline EXE is signed separately and its signature is not
+    // part of latest.json. Verify it while the original artifact is present.
+    const signed = new Set([...updaters, ...installers.filter(i => i.spec.os === "win")].map(i => i.src));
+    for (const file of signed) await verifyUpdater(file, fs.readFileSync(file + ".sig", "utf8"), version);
+    // The macOS updater signature covers the app archive, not the DMG.
+    // Verify the collector's digest before producing a new inventory.
+    for (const { src } of installers.filter(i => i.spec.os === "mac")) {
+      const expected = (await fileSha256(src)) + "  " + path.basename(src) + "\n";
+      const sums = path.join(path.dirname(src), "SHA256SUMS.txt");
+      if (!fs.existsSync(sums) || fs.readFileSync(sums, "utf8") !== expected) {
+        throw new Error("Installer does not match collector checksum: " + src);
+      }
+    }
+  }
   const envLines = [];
   const publishedFiles = [];
   for (const { spec, src, fileName, offline } of installers) {

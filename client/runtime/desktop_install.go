@@ -58,6 +58,8 @@ func (a *App) startUpdateCheck() {
 		a.toolUpdates.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 		if errors.Is(err, errGUIProbe) {
 			a.toolUpdates.Error = errGUIProbe.Error()
+		} else if errors.Is(err, errCLIProbe) {
+			a.toolUpdates.Error = errCLIProbe.Error()
 		} else if err != nil {
 			a.toolUpdates.Error = "部分更新源暂时无法访问，已保留上次检查结果。"
 		}

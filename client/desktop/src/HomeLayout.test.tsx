@@ -60,6 +60,84 @@ beforeEach(() => {
 });
 
 describe("home layout", () => {
+  it("offers a new check instead of installing when the first CLI check failed", async () => {
+    const state = fixture({ tools: [tool({ cliInstalled: false, cliVersion: undefined, inspected: false,
+      cliProbeFailed: true, guiInstalled: false, guiVersion: undefined })] });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Claude Code" }));
+    expect(card.getByText(/暂时查不到命令行版本/)).toBeVisible();
+    expect(card.queryByRole("button", { name: /安装|一键修复/ })).toBeNull();
+    await userEvent.click(card.getByRole("button", { name: "重新检查 · Claude Code" }));
+    expect(api.action).toHaveBeenCalledWith("check-updates", "claude", false);
+  });
+
+  it("keeps the verified desktop usable when the CLI has not answered", async () => {
+    const state = fixture({ tools: [tool({ cliInstalled: false, cliVersion: undefined, inspected: false, cliProbeFailed: true })] });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Claude Code" }));
+    expect(card.getByText(/可以先打开桌面版/)).toBeVisible();
+    await userEvent.click(card.getByRole("button", { name: "打开 Claude · Claude Code" }));
+    expect(api.action).toHaveBeenLastCalledWith("launch-gui", "claude", false);
+    const menu = await openMenu("Claude Code");
+    expect(within(menu).queryByRole("menuitem", { name: "安装命令行" })).toBeNull();
+    const retry = within(menu).getByRole("menuitem", { name: "重新检查版本" });
+    // The portal is mounted before Radix finishes positioning the menu.
+    await waitFor(() => expect(retry).toBeVisible());
+    api.action.mockClear();
+    await userEvent.click(retry);
+    await waitFor(() => expect(api.action).toHaveBeenCalledWith("check-updates", undefined, false));
+    expect(api.action).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a user connect a second installed desktop even when CLI detection failed", async () => {
+    const state = fixture({
+      statuses: [{ agent: "claude", name: "Claude Code", state: "none", badge: "还没接上", configured: false },
+        { agent: "codex", name: "Codex", state: "ok", badge: "能用了", configured: true }],
+      tools: [tool({ cliInstalled: false, cliVersion: undefined, inspected: false, cliProbeFailed: true }), tool({ agent: "codex" })],
+    });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const card = within(await screen.findByRole("article", { name: "Claude Code" }));
+    expect(card.queryByRole("button", { name: /安装|一键修复/ })).toBeNull();
+    await userEvent.click(await card.findByRole("button", { name: "接上 Claude · Claude Code" }));
+    expect(api.action).toHaveBeenLastCalledWith("connect", "claude", false);
+  });
+
+  it("uses a verified desktop on first run without offering another install", async () => {
+    const state = fixture({
+      statuses: [{ agent: "claude", name: "Claude Code", state: "none", badge: "还没接上" }],
+      tools: [tool({ cliInstalled: false, cliVersion: undefined, inspected: false, cliProbeFailed: true })],
+    });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const wizard = within(await screen.findByRole("region", { name: "首次使用" }));
+    expect(wizard.getByText(/本机已有桌面版，不会重装/)).toBeVisible();
+    expect(wizard.queryByRole("button", { name: /安装/ })).toBeNull();
+    await userEvent.click(wizard.getByRole("button", { name: "直接接上" }));
+    expect(api.action).toHaveBeenLastCalledWith("connect", "claude", false);
+  });
+
+  it("rechecks an unknown first install before account or installation actions", async () => {
+    const state = fixture({
+      authorized: false, statuses: [{ agent: "claude", name: "Claude Code", state: "nocli", badge: "待检查" }],
+      tools: [tool({ cliInstalled: false, cliVersion: undefined, inspected: false, cliProbeFailed: true,
+        guiInstalled: false, guiVersion: undefined })],
+    });
+    api.state.mockResolvedValue(state);
+    api.action.mockResolvedValue(state);
+    render(<App />);
+    const wizard = within(await screen.findByRole("region", { name: "首次使用" }));
+    expect(wizard.queryByRole("button", { name: /安装|登录/ })).toBeNull();
+    await userEvent.click(wizard.getByRole("button", { name: "重新检查" }));
+    expect(api.action).toHaveBeenLastCalledWith("check-updates", undefined, false);
+  });
+
   it("keeps configured assistants launchable during a gateway timeout and rechecks on wallet refresh", async () => {
     const saved = fixture({
       statuses: fixture().statuses.map(s => ({ ...s, state: "offline", badge: "连接待确认", installed: true, configured: true })),

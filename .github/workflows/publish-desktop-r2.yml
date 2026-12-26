@@ -33,14 +33,23 @@ jobs:
           SOURCE_RUN: ${{ inputs.run_id }}
         run: |
           set -euo pipefail
-          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          [[ "$SOURCE_RUN" =~ ^[1-9][0-9]*$ ]] || exit 2
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
-          jq -e --arg repo "$GITHUB_REPOSITORY" '
-            .head_repository.full_name == $repo and .path == ".github/workflows/desktop.yml"
+          version=$(node -p 'require("./client/desktop/package.json").version')
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg tag "client-v$version" '
+            .head_repository.full_name == $repo and .repository.full_name == $repo and .head_sha == $sha
+            and .path == ".github/workflows/desktop.yml"
             and ((.head_branch == "main" and .event == "workflow_dispatch") or
-                 (.event == "push" and (.head_branch | startswith("client-v"))))' <<< "$run"
-          echo "version=$(node -p 'require("./client/desktop/package.json").version')" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+                 (.event == "push" and .head_branch == $tag))' <<< "$run"
+          # The calling workflow already depends on package-release. A manual
+          # retry may use an earlier signed assembly after an upload failed,
+          # never the downloadable output of a rejected assembly.
+          if [[ "$SOURCE_RUN" != "$GITHUB_RUN_ID" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/jobs?per_page=100" |
+              jq -e 'any(.jobs[]; .name == "package-release" and .conclusion == "success")'
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.run_id }}

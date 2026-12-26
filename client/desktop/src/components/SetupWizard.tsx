@@ -8,8 +8,9 @@ import { fontWeights } from "@/lib/font-weight";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
 import type { Agent, DesktopState } from "@/lib/desktop";
+import { needsSetupRecheck } from "@/lib/install-feedback";
 
-const steps = ["选择助手", "登录并确认付费账户", "自动装好"];
+const steps = ["选择助手", "登录并确认付费账户", "完成接入"];
 
 function Steps({ current }: { current: number }) {
   return (
@@ -49,6 +50,7 @@ export function SetupWizard({
   awaitingLogin,
   onStart,
   onInstallOnly,
+  onRecheck,
   onBack,
   onReopenLogin,
   payer,
@@ -62,6 +64,7 @@ export function SetupWizard({
   awaitingLogin: boolean;
   onStart: (picked: Agent[]) => void;
   onInstallOnly: (picked: Agent[]) => void;
+  onRecheck: () => void;
   onBack: () => void;
   onReopenLogin: () => void;
 }) {
@@ -94,6 +97,20 @@ export function SetupWizard({
   }
 
   const authorized = !!state?.authorized;
+  const toolFor = (agent: Agent) => state?.tools?.find(t => t.agent === agent);
+  const waiting = picked.filter(agent => needsSetupRecheck(toolFor(agent)));
+  const ready = picked.filter(agent => !waiting.includes(agent));
+  const order = [...ready, ...waiting];
+  const checkFirst = waiting.length > 0 && !ready.length;
+  const installed = ready.length > 0 && ready.every(agent => {
+    const tool = toolFor(agent);
+    return tool?.guiInstalled || tool?.cliInstalled;
+  });
+  const missing = ready.filter(agent => {
+    const tool = toolFor(agent);
+    return tool && ((!tool.cliInstalled && !tool.cliProbeFailed && tool.inspected !== false) ||
+      (tool.guiAvailable && !tool.guiInstalled && !tool.guiProbeFailed && tool.guiInspected !== false));
+  });
   return (
     <section aria-label="首次使用" className="flex flex-col gap-5 py-2">
       <Steps current={0} />
@@ -106,8 +123,8 @@ export function SetupWizard({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2" role="group" aria-label="选择助手">
         {agentsInfo.map(item => {
           const on = picked.includes(item.agent);
-          const tool = state?.tools?.find(t => t.agent === item.agent);
-          const have = tool?.inspected === false ? "" : tool?.guiInstalled && tool.cliInstalled ? "本机已有桌面版和命令行，不会重装"
+          const tool = toolFor(item.agent);
+          const have = tool?.guiInstalled && tool.cliInstalled ? "本机已有桌面版和命令行，不会重装"
             : tool?.guiInstalled ? "本机已有桌面版，不会重装" : tool?.cliInstalled ? "本机已有命令行，不会重装" : "";
           return (
             <button
@@ -131,6 +148,7 @@ export function SetupWizard({
               </span>
               <span className={cn(typeClass("body"), "text-muted-foreground")}>{item.description}</span>
               {have && <span className={cn(typeClass("caption"), "text-success-ink")}>✓ {have}</span>}
+              {needsSetupRecheck(tool) && <span className={cn(typeClass("caption"), "text-muted-foreground")}>安装状态待确认，请重新检查</span>}
             </button>
           );
         })}
@@ -139,17 +157,28 @@ export function SetupWizard({
         <p className={cn(typeClass("body"), "m-0 flex flex-wrap items-center justify-center gap-2 text-muted-foreground")}>
           将由 <strong className="text-foreground">{payer}</strong> 付费
           {onSwitchPayer && (
-            <Button variant="ghost" size="compact" disabled={busy || !picked.length} onClick={() => onSwitchPayer(picked)}>换一个账户</Button>
+            <Button variant="ghost" size="compact" disabled={busy || !picked.length} onClick={() => onSwitchPayer(order)}>换一个账户</Button>
           )}
         </p>
       )}
       <div className="flex flex-col items-center gap-2">
-        <Button className="primary min-w-56" variant="primary" leadingIcon={authorized ? Download : ArrowUpRight} disabled={busy || !picked.length} onClick={() => onStart(picked)}>
-          {authorized ? "安装并接上" : "下一步：登录账号"}
-        </Button>
-        <Button variant="ghost" leadingIcon={Download} disabled={busy || !picked.length} onClick={() => onInstallOnly(picked)}>
-          只安装应用，稍后再接
-        </Button>
+        {waiting.length > 0 && ready.length > 0 && (
+          <p className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>先接上已确认的助手，另一项稍后再检查。</p>
+        )}
+        {checkFirst ? (
+          <Button className="primary min-w-56" variant="primary" disabled={busy || state?.toolUpdates?.checking} onClick={onRecheck}>
+            {state?.toolUpdates?.checking ? "正在检查…" : "重新检查"}
+          </Button>
+        ) : (
+          <Button className="primary min-w-56" variant="primary" leadingIcon={authorized && !installed ? Download : ArrowUpRight} disabled={busy || !picked.length} onClick={() => onStart(order)}>
+            {authorized ? installed ? "直接接上" : "安装并接上" : "下一步：登录账号"}
+          </Button>
+        )}
+        {!!missing.length && (
+          <Button variant="ghost" leadingIcon={Download} disabled={busy} onClick={() => onInstallOnly(missing)}>
+            只安装应用，稍后再接
+          </Button>
+        )}
       </div>
       <p className={cn(typeClass("caption"), "m-0 flex flex-wrap justify-center gap-x-4 gap-y-1 text-muted-foreground")}>
         <span>✓ 原来的设置会自动备份</span>

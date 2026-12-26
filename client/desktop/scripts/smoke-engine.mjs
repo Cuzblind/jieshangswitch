@@ -356,9 +356,9 @@ function sandboxEnvironment(origin) {
     executable(join(binDir, "pgrep"), "#!/bin/sh\nexit 1\n");
   }
   if (isMac) {
-    for (const app of ["Claude.app", "ChatGPT.app"]) {
+    for (const [app, id] of [["Claude.app", "com.anthropic.claudefordesktop"], ["ChatGPT.app", "com.openai.codex"]]) {
       fixture(join(sandbox, "Applications", app, "Contents", "Info.plist"),
-        `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>${fixtureVersion}</string></dict></plist>`);
+        `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${id}</string><key>CFBundleShortVersionString</key><string>${fixtureVersion}</string></dict></plist>`);
     }
   }
   return env;
@@ -587,7 +587,7 @@ async function main() {
     assert.equal(writtenClaude.env.ANTHROPIC_AUTH_TOKEN, "sk-smoke-claude");
     const claudeJson = JSON.parse(readFileSync(join(sandbox, ".claude.json"), "utf8"));
     assert.equal(claudeJson.hasCompletedOnboarding, true, "must mark Claude onboarding complete");
-    console.log("[smoke] PASS 1/13: Claude Code connected, onboarding bypassed, balance & 3 tiers loaded");
+    console.log("[smoke] PASS 1/14: Claude Code connected, onboarding bypassed, balance & 3 tiers loaded");
 
     const stCodex = await connect("codex");
     const codexStatus = stCodex.statuses.find((s) => s.agent === "codex");
@@ -597,7 +597,7 @@ async function main() {
     assert.ok(writtenCodex.includes("[profiles.work]"), "must preserve existing Codex profiles");
     assert.ok(writtenCodex.includes(`${origin}/v1`), "must write gateway base_url");
     assert.ok(writtenCodex.includes("model_catalog_json"), "must sync Codex catalog on connect");
-    console.log("[smoke] PASS 2/13: Codex connected, catalog synced & existing [profiles.work] preserved");
+    console.log("[smoke] PASS 2/14: Codex connected, catalog synced & existing [profiles.work] preserved");
 
     // Switch Claude tier inline -> economy; Codex must remain balanced
     const stSwitched = await request({ action: "switch-tier", agent: "claude", tier: "economy" });
@@ -616,7 +616,7 @@ async function main() {
     assert.equal(synced.view.switchStatus, "done");
     assert.equal(synced.catalogs.claude.tier, "balanced");
     assert.equal(state.tierSwitches, 2, "neither recovery action may repeat the tier PUT");
-    console.log("[smoke] PASS 3/13: Tier change and lost reply recovered without repeating PUT");
+    console.log("[smoke] PASS 3/14: Tier change and lost reply recovered without repeating PUT");
 
     // Strict /v1/models check + real test-chat message probe
     const stCheck = await request({ action: "check", agent: "claude" });
@@ -627,17 +627,23 @@ async function main() {
     const codexChat = await call("test-chat", "codex");
     assert.match(codexChat.view?.notice ?? "", /对话已通/);
     assert.deepEqual(state.chatCalls, { claude: 1, codex: 1 });
+    for (const path of ["/v1/messages", "/v1/responses"]) {
+      const check = codexChat.gatewayChecks?.find(sample => sample.endpoint === path);
+      assert.equal(check?.outcome, "HTTP 200");
+      assert.equal(check.attempts, 1);
+    }
+    assert.doesNotMatch(JSON.stringify(codexChat.gatewayChecks), /sk-smoke|smoke-client-auth|127\.0\.0\.1/);
     const stUsage = await request({ action: "usage-load", range: "7d" });
     assert.equal(stUsage.usage?.range, "7d");
     assert.equal(stUsage.usage?.requests, 9);
     assert.equal(stUsage.usage?.logs?.length, 1);
     const stCatalog = await request({ action: "catalog-load", agent: "claude" });
     assert.equal(stCatalog.catalogs?.claude?.models?.length, 3);
-    console.log("[smoke] PASS 4/13: /v1/models check, real test-chat probe, usage-load & catalog-load passed");
+    console.log("[smoke] PASS 4/14: /v1/models check, real test-chat probe, usage-load & catalog-load passed");
 
     await restore();
     assert.equal(existsSync(claudeJSONPath), false, "connection-only restore must remove the onboarding file");
-    console.log("[smoke] PASS 5/13: Full restore reverted both assistants and onboarding state");
+    console.log("[smoke] PASS 5/14: Full restore reverted both assistants and onboarding state");
 
     for (const agent of agents) await connect(agent);
     const native = await call("select-model", "claude", { mode: "native" });
@@ -657,6 +663,16 @@ async function main() {
     assert.ok(catalog.models.some(model => model.slug === models.codexAlternative));
     const catalogBytes = readFileSync(codexCatalogPath);
     await engine.stop();
+    const { checks, claims } = state;
+    await new Promise((done, fail) => {
+      const script = join(desktopRoot, "scripts", "smoke-standalone.mjs");
+      const child = spawn(process.execPath, [script, origin], { cwd: sandbox, env, stdio: "inherit", timeout: 15000 });
+      child.once("error", fail);
+      child.once("close", code => code === 0 ? done() : fail(new Error("standalone configuration check failed")));
+    });
+    assert.equal(state.checks, checks + 2);
+    assert.equal(state.claims, claims);
+    console.log("[smoke] PASS 6/14: Fresh process read both saved configurations and reached the mock gateway with the engine stopped");
     state.catalogOffline = true;
     engine = startEngine(engineBin, env);
     const startup = await request({ action: "state" });
@@ -670,19 +686,23 @@ async function main() {
         : [models.codex, models.codexAlternative];
       assert.deepEqual(cached.models.map(model => model.id).sort(), expected.sort());
     }
-    assertInstallIsolation(await request({ action: "refresh" }));
+    const offline = await request({ action: "refresh" });
+    assertInstallIsolation(offline);
+    const catalogResult = status => status.gatewayChecks?.find(s => s.endpoint === "/api/install/catalog")?.outcome;
+    assert.equal(catalogResult(offline), "HTTP 503");
     assert.deepEqual([...state.offlineCatalogKeys].sort(), ["sk-smoke-claude", "sk-smoke-codex"]);
     state.catalogOffline = false;
-    console.log("[smoke] PASS 6/13: Startup hydrated both authorized model catalogs while the catalog API returned HTTP 503");
+    console.log("[smoke] PASS 7/14: Startup hydrated both authorized model catalogs while the catalog API returned HTTP 503");
 
     const persistedClaude = await call("catalog-load", "claude");
+    assert.equal(catalogResult(persistedClaude), "HTTP 200");
     assert.equal(persistedClaude.catalogs.claude.claude_mode, "cn");
     assert.equal(persistedClaude.catalogs.claude.active_model, models.cn);
     const persistedCodex = await call("catalog-load", "codex");
     assert.equal(persistedCodex.catalogs.codex.default_model, models.codex);
     assert.equal(persistedCodex.catalogs.codex.active_model, models.codexAlternative);
     assert.deepEqual(readFileSync(codexCatalogPath), catalogBytes);
-    console.log("[smoke] PASS 7/13: Claude native/CN modes and Codex model persisted across engine restart");
+    console.log("[smoke] PASS 8/14: Claude native/CN modes and Codex model persisted across engine restart");
 
     const mcpInputs = [
       { name: "smoke_stdio", type: "stdio", command: "smoke-mcp", args: ["--test"], cwd: sandbox, env: { MCP_TOKEN: "stdio-secret" } },
@@ -739,7 +759,7 @@ async function main() {
         assert.ok(!afterDelete.mcp?.[agent]?.some(item => item.id === id));
       }
     }
-    console.log("[smoke] PASS 8/13: stdio, HTTP and SSE MCP lifecycles passed for both assistants");
+    console.log("[smoke] PASS 9/14: stdio, HTTP and SSE MCP lifecycles passed for both assistants");
 
     const largeMcp = {
       name: "smoke_large", type: "stdio", command: "smoke-mcp", cwd: sandbox,
@@ -764,7 +784,7 @@ async function main() {
     await call("mcp-enable", "claude", { promptId: largeId });
     assertMcpProjection("claude", largeMcp);
     await call("mcp-disable", "claude", { promptId: largeId });
-    console.log(`[smoke] PASS 9/13: Saved and retrieved a ${largeSize}-byte MCP configuration over the engine pipe`);
+    console.log(`[smoke] PASS 10/14: Saved and retrieved a ${largeSize}-byte MCP configuration over the engine pipe`);
 
     const oversizedMcp = { ...largeMcp, name: "smoke_oversized", args: Array(64).fill("\\".repeat(2048)) };
     assert.ok(frameSize(oversizedMcp) > 256 * 1024);
@@ -775,7 +795,7 @@ async function main() {
     assertLargeMcp(recovered);
     assert.ok(!recovered.mcp.claude.some(item => item.name === oversizedMcp.name));
     await call("mcp-delete", "claude", { promptId: largeId });
-    console.log("[smoke] PASS 10/13: Oversized request received its error and the immediately following request succeeded");
+    console.log("[smoke] PASS 11/14: Oversized request received its error and the immediately following request succeeded");
 
     const promptFiles = {
       claude: join(sandbox, ".claude", "CLAUDE.md"),
@@ -800,7 +820,7 @@ async function main() {
       const listed = await call("prompts-list", agent);
       assert.ok(!listed.prompts?.[agent]?.some(item => item.id === id));
     }
-    console.log("[smoke] PASS 11/13: Both prompt projections track save, enable, edit, deactivate and delete");
+    console.log("[smoke] PASS 12/14: Both prompt projections track save, enable, edit, deactivate and delete");
 
     const workDir = join(sandbox, "project");
     mkdirSync(workDir);
@@ -836,7 +856,7 @@ async function main() {
     const deleted = await skillAction("skill-delete", "claude");
     assert.equal(skillState(deleted, "claude"), undefined);
     assert.equal(existsSync(join(sandbox, ".jieshangai", "skills", "files", "smoke-skill")), false);
-    console.log("[smoke] PASS 12/13: Work directory updates, rejection and reset plus local skill lifecycle passed");
+    console.log("[smoke] PASS 13/14: Work directory updates, rejection and reset plus local skill lifecycle passed");
 
     // Leave managed projections in place so restore must actually remove them.
     for (const agent of agents) {
@@ -865,7 +885,7 @@ async function main() {
     assert.equal(readText(skillFile("claude")), skillSource, "restore must preserve the pre-existing skill");
     assert.equal(existsSync(join(sandbox, ".jieshangai", "desktop-gui-backup.json")), false);
     assert.deepEqual(blockedRequests, [], "engine must never attempt an external request or GUI install");
-    console.log("[smoke] PASS 13/13: Full restore cleared active projections and preserved original config bytes");
+    console.log("[smoke] PASS 14/14: Full restore cleared active projections and preserved original config bytes");
   }, () => engine.stop());
 }
 
@@ -874,4 +894,4 @@ await withCleanup(main, () => {
   server.closeAllConnections();
   rmSync(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
-console.log("[smoke] ALL 13 REAL-ENGINE E2E CHECKS PASSED");
+console.log("[smoke] ALL 14 REAL-ENGINE E2E CHECKS PASSED");

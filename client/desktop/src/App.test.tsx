@@ -723,6 +723,50 @@ describe("desktop assistant flow", () => {
     expect(api.action).toHaveBeenCalledWith("copy-report");
   });
 
+  it("separates a previous gateway failure from the current local state without making a request", async () => {
+    api.state.mockResolvedValue({ ...fixture(),
+      gatewayChecks: [
+        { endpoint: "/v1/responses", outcome: "HTTP 503", elapsedMs: 800, attempts: 1, at: "2026-12-01T10:00:00Z" },
+        { endpoint: "/api/install/balance", outcome: "HTTP 200", elapsedMs: 500, attempts: 2, at: "2026-12-01T10:00:00Z" },
+        { endpoint: "/v1/messages?key=PRIVATE", outcome: "HTTP 401", elapsedMs: 1, attempts: 1, at: "2026-12-01T10:00:00Z" },
+      ],
+    });
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "设置" }));
+    const region = within(await screen.findByRole("region", { name: "诊断与排障" }));
+    await userEvent.click(region.getByRole("button", { name: "查看详细诊断" }));
+    const events = region.getByRole("list", { name: "上次请求未成功的项目" });
+    expect(events).toHaveTextContent(/Codex 测试对话.*HTTP 503.*网关或上游.*800 ms/);
+    expect(events).not.toHaveTextContent(/余额|安装失败/);
+    expect(region.queryByRole("list", { name: "建议操作" })).toBeNull();
+    expect(region.getByRole("button", { name: "收起详细诊断" }).closest("[role=region]")).not.toHaveTextContent("PRIVATE");
+    expect(api.action).not.toHaveBeenCalled();
+  });
+
+  it("spots a failed Windows update even with a connected account and keeps diagnosis local", async () => {
+    const base = fixture();
+    api.state.mockResolvedValue({
+      ...base, statuses: base.statuses.map(s => ({ ...s, state: "ok", configured: true })),
+      tools: [{
+        agent: "codex", cliInstalled: true, cliVersion: "0.178.0", guiAvailable: true,
+        guiInstalled: true, guiVersion: "26.1209.5187.0", latestGui: "26.1215.5372.0",
+        guiInstall: { status: "failed", operation: "update", targetVersion: "26.1215.5372.0",
+          failure: { code: "permission", nativeCode: "0X80073CF6", appxAliasDenied: true, message: "PRIVATE" } },
+      }],
+    });
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "设置" }));
+    const region = within(await screen.findByRole("region", { name: "诊断与排障" }));
+    expect(region.queryByText(/未发现异常/)).toBeNull();
+    expect(region.getByText(/1 项需要处理/)).toBeVisible();
+    await userEvent.click(region.getByRole("button", { name: "查看详细诊断" }));
+    const guidance = region.getByRole("list", { name: "建议操作" });
+    expect(guidance).toHaveTextContent(/Codex.*启动别名.*权限/);
+    expect(guidance).toHaveTextContent(/先尝试打开原版本/);
+    expect(guidance).not.toHaveTextContent(/PRIVATE|重新安装/);
+    expect(api.action).not.toHaveBeenCalled();
+  });
+
   it("previews and copies the same structured, redacted JSON diagnostics while retaining the native copy action", async () => {
     const user = userEvent.setup();
     const base = fixture();
@@ -758,7 +802,7 @@ describe("desktop assistant flow", () => {
     render(<App />);
     await screen.findByText("余额 ¥12.30");
     await user.click(screen.getByRole("button", { name: "设置" }));
-    expect(screen.getByText(/未发现异常|项需要处理/)).toBeVisible();
+    expect(await screen.findByText(/未发现异常|项需要处理/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "查看详细诊断" }));
     const health = screen.getByRole("region", { name: "系统健康" });
     for (const value of ["0.2.0-beta.1", "Windows", "已连接", "已安装 · 2.1.234", "已安装 · 1.2.3", "已配置",

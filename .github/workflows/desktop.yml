@@ -24,6 +24,12 @@ on:
       - 'scripts/publish-client-dist.mjs'
       - 'scripts/sync-gui-mirrors.mjs'
       - 'scripts/release-scripts.test.mjs'
+      - 'scripts/release-safety.test.mjs'
+      - 'scripts/desktop-build-source.mjs'
+      - 'scripts/verify-client-dist.mjs'
+      - 'scripts/upload-client-dist-r2.sh'
+      - '.github/workflows/publish-desktop-r2.yml'
+      - '.github/workflows/sync-gui-mirrors.yml'
       - '.github/workflows/desktop.yml'
   push:
     branches: [main]
@@ -36,14 +42,27 @@ on:
       - 'scripts/publish-client-dist.mjs'
       - 'scripts/sync-gui-mirrors.mjs'
       - 'scripts/release-scripts.test.mjs'
+      - 'scripts/release-safety.test.mjs'
+      - 'scripts/desktop-build-source.mjs'
+      - 'scripts/verify-client-dist.mjs'
+      - 'scripts/upload-client-dist-r2.sh'
+      - '.github/workflows/publish-desktop-r2.yml'
+      - '.github/workflows/sync-gui-mirrors.yml'
       - '.github/workflows/desktop.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.ref }}
-  cancel-in-progress: true
+  # A main push and its tag may arrive in either order. Queue the second
+  # without occupying a runner, then check the completed run's artifacts.
+  group: desktop-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # One native ARM worker runs this group while the other runs its exact
+  # complement, the bridge and packaging. New tests always land in one group.
+  ARM_RUNTIME_GROUP: '^Test(Desktop|Connect|Restore|SingleRestore|EngineRestore|Balance|Wallet|UsedTicket|ScopedRestore)'
 
 jobs:
   renderer:
@@ -52,6 +71,12 @@ jobs:
     if: github.event_name != 'push' || github.ref_type == 'tag' || github.repository != 'Cuzblind/jieshangai'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      source: ${{ steps.build-source.outputs.source }}
+      ids: ${{ steps.build-source.outputs.ids }}
     defaults:
       run:
         working-directory: client/desktop
@@ -71,10 +96,10 @@ jobs:
           if [ -f scripts/bump-client-version.mjs ]; then
             node scripts/bump-client-version.mjs --check
           fi
-          if [ "${{ github.ref_type }}" = "tag" ]; then
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             ver=$(node -p "require('./client/desktop/package.json').version")
-            if [ "${{ github.ref_name }}" != "client-v${ver}" ]; then
-              echo "Tag ${{ github.ref_name }} does not match client version client-v${ver}" >&2
+            if [ "$GITHUB_REF_NAME" != "client-v${ver}" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match client version client-v${ver}" >&2
               exit 1
             fi
           fi
@@ -85,8 +110,41 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
 
+      - name: Check for an identical verified desktop build
+        id: build-source
+        if: github.event_name == 'push' && github.repository == 'Cuzblind/jieshangswitch'
+        working-directory: .
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/desktop-build-source.mjs
+
+  windows-arm-runtime:
+    needs: renderer
+    if: needs.renderer.outputs.source == ''
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    concurrency:
+      group: arm-runtime-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: client/runtime/go.mod
+          cache-dependency-path: |
+            client/runtime/go.sum
+            client/app/go.sum
+      - name: Native Windows ARM connection and restore tests
+        working-directory: client/runtime
+        shell: bash
+        run: go test -v -timeout 35m -run "$ARM_RUNTIME_GROUP" ./...
+
   desktop:
     needs: renderer
+    if: needs.renderer.outputs.source == ''
+    concurrency:
+      group: native-${{ github.event_name }}-${{ github.ref }}-${{ matrix.target }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
@@ -146,7 +204,12 @@ jobs:
         # Windows ARM runs the embedded PowerShell installer and restore tests natively.
         env:
           RUNTIME_TEST_TIMEOUT: ${{ matrix.os == 'windows-11-arm' && '35m' || '25m' }}
-        run: go test -v -timeout "$RUNTIME_TEST_TIMEOUT" ./...
+        run: |
+          extra=()
+          if [[ "$CARGO_BUILD_TARGET" == "aarch64-pc-windows-msvc" ]]; then
+            extra=(-skip "$ARM_RUNTIME_GROUP")
+          fi
+          go test -v -timeout "$RUNTIME_TEST_TIMEOUT" "${extra[@]}" ./...
       - name: End-to-end real engine smoke test
         run: pnpm smoke:engine
       - name: Build sidecar
@@ -199,8 +262,16 @@ jobs:
           if-no-files-found: error
 
   package-release:
-    needs: desktop
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: [renderer, desktop, windows-arm-runtime]
+    if: >-
+      !cancelled() && needs.renderer.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') &&
+      ((needs.desktop.result == 'success' && needs.windows-arm-runtime.result == 'success') ||
+       (needs.renderer.outputs.source != '' && needs.renderer.outputs.ids != '' &&
+        needs.desktop.result == 'skipped' && needs.windows-arm-runtime.result == 'skipped'))
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -208,9 +279,17 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: needs.renderer.outputs.source == ''
         with:
           pattern: jieshangai-*
+          path: release-artifacts
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: needs.renderer.outputs.source != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.renderer.outputs.source }}
+          artifact-ids: ${{ needs.renderer.outputs.ids }}
           path: release-artifacts
       - name: Assemble client-dist and latest.json
         id: assemble
@@ -223,11 +302,13 @@ jobs:
           if [ "$SIG_COUNT" -ge 4 ]; then
             NOTES="${RELEASE_NOTES:-接上AI v${VERSION} 功能与稳定性更新}"
             node scripts/publish-client-dist.mjs \
+              --verify-signatures \
               --version "$VERSION" \
               --origin https://jieshangai.com \
               --in ./release-artifacts \
               --out ./client-dist \
               --notes "$NOTES"
+            VERSION="$VERSION" bash scripts/upload-client-dist-r2.sh --check-only
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
@@ -241,12 +322,14 @@ jobs:
           path: client-dist/
           if-no-files-found: error
       - name: Require signed artifacts for production
-        if: (inputs.publish_to_server == true || github.ref_type == 'tag') && steps.assemble.outputs.signed != 'true'
+        if: (inputs.publish_to_server == true || (github.event_name == 'push' && github.ref_type == 'tag')) && steps.assemble.outputs.signed != 'true'
         run: exit 1
 
   publish:
     needs: package-release
-    if: inputs.publish_to_server == true || github.ref_type == 'tag'
+    if: >-
+      !cancelled() && needs.package-release.result == 'success' &&
+      (inputs.publish_to_server == true || (github.event_name == 'push' && github.ref_type == 'tag'))
     permissions:
       actions: read
       contents: read

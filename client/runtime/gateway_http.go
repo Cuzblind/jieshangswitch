@@ -292,6 +292,33 @@ func (a *App) recordGatewayHealth(label string, start time.Time, result gatewayR
 	}
 }
 
+// Retain one result per known service. This is request history for support,
+// never a reason to disable an installed app or infer account ownership.
+var diagnosticEndpoints = []string{"/v1/models", "/v1/messages", "/v1/responses", "/api/status", "/api/install/balance", "/api/install/usage", "/api/install/catalog"}
+
+type GatewayCheck struct {
+	Endpoint  string `json:"endpoint"`
+	At        string `json:"at"`
+	Outcome   string `json:"outcome"`
+	ElapsedMS int64  `json:"elapsedMs"`
+	Attempts  int    `json:"attempts"`
+}
+
+func (a *App) gatewayChecks() []GatewayCheck {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var checks []GatewayCheck
+	for _, endpoint := range diagnosticEndpoints {
+		if h, ok := a.gatewayHealth[endpoint]; ok {
+			checks = append(checks, GatewayCheck{
+				Endpoint: endpoint, At: h.started.Add(h.elapsed).UTC().Format(time.RFC3339),
+				Outcome: h.outcome, ElapsedMS: h.elapsed.Milliseconds(), Attempts: h.attempts,
+			})
+		}
+	}
+	return checks
+}
+
 func (h gatewayHealth) String() string {
 	details := []string{h.outcome, fmt.Sprintf("总耗时 %dms", h.elapsed.Milliseconds())}
 	if h.attempts > 1 {

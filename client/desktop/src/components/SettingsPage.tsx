@@ -13,7 +13,7 @@ import { Elevated } from "@/lib/elevated";
 import { fontWeights } from "@/lib/font-weight";
 import { useShape } from "@/lib/shape-context";
 import { typeClass } from "@/lib/size-context";
-import { buildDiagnosticJsonBundle, workDirKind } from "@/lib/diagnostics";
+import { buildDiagnosticJsonBundle, gatewayFailureRows, workDirKind } from "@/lib/diagnostics";
 import type { Agent, DesktopState } from "@/lib/desktop";
 import type { ThemeMode } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -98,6 +98,7 @@ function DiagnosticsInspector({
   const [exportMessage, setExportMessage] = useState("");
   const [open, setOpen] = useState(initialOpen);
   const diagnostic = buildDiagnosticJsonBundle(state);
+  const previousFailures = gatewayFailureRows(diagnostic.gatewayChecks);
   const json = JSON.stringify(diagnostic, null, 2);
   const workspace = diagnostic.workspace === "team" ? "团队工作区" : diagnostic.workspace === "personal" ? "个人工作区" : "等待读取";
   const toolVersion = ({ state, version }: (typeof diagnostic.assistants)[number]["cli"]) =>
@@ -131,15 +132,18 @@ function DiagnosticsInspector({
   }
 
   // A one-line verdict first; the tiles are for support conversations.
-  const issues = (diagnostic.engine !== "ready" ? 1 : 0) +
-    diagnostic.assistants.filter(a => a.configured && a.connection !== "ok").length;
+  const issues = diagnostic.advice.length;
+  const pending = diagnostic.engine !== "ready" || diagnostic.toolUpdates.status === "checking" ||
+    diagnostic.assistants.some(a => a.installing || a.connection === "checking" || a.connection === "unknown" ||
+      a.cli.state === "checking" || a.gui.state === "checking");
   return (
     <div id="diagnostics" role="region" aria-label="诊断与排障" className="flex flex-col gap-2 border-t border-border/70 py-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <p className={cn(typeClass("body"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>详细诊断</p>
           <p className={cn(typeClass("caption"), "m-0 mt-0.5", issues ? "text-warning-ink" : "text-muted-foreground")}>
-            {!state ? "等待读取" : issues ? `有 ${issues} 项需要处理` : "未发现异常"}
+            {!state ? "等待读取" : issues ? `有 ${issues} 项需要处理` : pending ? "部分状态待确认" :
+              previousFailures.length ? "有未成功的请求记录" : "本机检查未发现异常"}
           </p>
         </div>
         <Button variant="ghost" size="compact" aria-expanded={open} onClick={() => setOpen(v => !v)}>
@@ -147,6 +151,24 @@ function DiagnosticsInspector({
         </Button>
       </div>
       {open && (<>
+        {issues > 0 && (
+          <ul aria-label="建议操作" className={cn(typeClass("caption"), "m-0 space-y-1 rounded-lg bg-surface-2 py-2 pl-6 pr-3 text-foreground")}>
+            {diagnostic.advice.map(item => <li key={item}>{item}</li>)}
+          </ul>
+        )}
+        {previousFailures.length > 0 && (
+          <div className="mt-1">
+            <h4 className={cn(typeClass("caption"), "m-0 text-foreground")}>上次请求未成功的项目</h4>
+            <p className={cn(typeClass("caption"), "my-1 text-muted-foreground")}>只记录接上AI发出的请求。当前连接可能已经恢复，无需因此重装助手。</p>
+            <ul aria-label="上次请求未成功的项目" className={cn(typeClass("caption"), "m-0 list-none space-y-1 p-0")}>
+              {previousFailures.map(({ endpoint, at, text }) => (
+                <li key={endpoint} className="break-words">
+                  {text} · <time dateTime={at} className="text-muted-foreground">{new Date(at).toLocaleString()}</time>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <section aria-labelledby="system-health-heading" className="mt-1">
           <h3 id="system-health-heading" className={cn(typeClass("caption"), "mb-2 mt-0 text-muted-foreground")}>系统健康</h3>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -167,6 +189,7 @@ function DiagnosticsInspector({
                 ["配置", assistant.configured === undefined ? "待检测" : assistant.configured ? "已配置" : "未配置"],
                 ["连接", connectionLabels[assistant.connection]],
               ];
+              if (assistant.runtimeVersion) rows.push([assistant.runtimeAt ? "近期桌面会话" : "桌面运行版本", assistant.runtimeVersion]);
               if (assistant.workspace) rows.push(["桌面工作区", workspaceLabels[assistant.workspace]]);
               return <HealthTile key={assistant.agent} title={assistant.agent === "claude" ? "Claude" : "Codex"} rows={rows} />;
             })}

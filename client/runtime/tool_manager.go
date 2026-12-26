@@ -25,6 +25,7 @@ type ToolStatus struct {
 	Workspace            *workspaceStatus `json:"workspace,omitempty"`
 	Agent                string           `json:"agent"`
 	CLIInstalled         bool             `json:"cliInstalled"`
+	CLIProbeFailed       bool             `json:"cliProbeFailed,omitempty"` // Transient, never a negative installation receipt.
 	GUIInstalled         bool             `json:"guiInstalled"`
 	GUIRegistrationIssue bool             `json:"guiRegistrationIssue,omitempty"`
 	GUIProbeFailed       bool             `json:"guiProbeFailed,omitempty"` // Transient. Never persist as a missing installation.
@@ -43,6 +44,14 @@ type ToolStatus struct {
 	GUIInspected         bool             `json:"guiInspected"` // false until the first desktop-app check finished
 	CLIInstall           *ComponentStatus `json:"cliInstall,omitempty"`
 	GUIInstall           *ComponentStatus `json:"guiInstall,omitempty"`
+}
+
+// Only callers already waiting on this probe share its result. Closing done
+// publishes applied. A cancelled or invalidated probe lets a waiter take over.
+type toolProbe struct {
+	done    chan struct{}
+	forced  bool
+	applied bool
 }
 
 type toolManager struct {
@@ -67,9 +76,9 @@ type toolManager struct {
 	entries            map[string]toolEntry
 	probed             map[string]time.Time
 	guiProbed          map[string]time.Time
-	guiProbing         map[string]chan struct{}
+	guiProbing         map[string]*toolProbe
 	probeGUI           func(context.Context, string) (guiInfo, error)
-	probing            map[string]chan struct{} // closed when the running CLI probe ends
+	probing            map[string]*toolProbe
 	storeUnavailable   map[string]time.Time
 	node               string
 	isolate            bool                                     // Offline preparation never adopts the build machine's installs.
@@ -181,19 +190,26 @@ func (m *toolManager) receipt(agent string) string {
 	return filepath.Join(m.root, agent, "active.json")
 }
 func (m *toolManager) readEntry(agent string) (toolEntry, bool) {
+	e, result := m.readCLIReceipt(agent)
+	return e, result == cliFound
+}
+func (m *toolManager) readCLIReceipt(agent string) (toolEntry, cliProbe) {
 	var e toolEntry
 	b, err := os.ReadFile(m.receipt(agent))
+	if err != nil && !os.IsNotExist(err) {
+		return toolEntry{}, cliUnknown
+	}
 	// The external CLI lookup reuses the returned entry. Never pass a
 	// partial receipt's program or arguments on to a different executable.
 	if err != nil || json.Unmarshal(b, &e) != nil || !pathInside(m.root, e.Program) {
-		return toolEntry{}, false
+		return toolEntry{}, cliMissing
 	}
 	for _, a := range e.Args {
 		if filepath.IsAbs(a) && !pathInside(m.root, a) {
-			return toolEntry{}, false
+			return toolEntry{}, cliMissing
 		}
 	}
-	return e, true
+	return e, cliFound
 }
 func pathInside(root, p string) bool {
 	rel, e := filepath.Rel(root, p)
@@ -215,12 +231,14 @@ const cliRetryAfter = 5 * time.Second
 // old 4s; giving up early turned an installed CLI into "待安装".
 const cliVersionTimeout = 20 * time.Second
 
+var errCLIProbe = errors.New("暂时无法确认命令行版本。请稍后重新检查，无需重复安装。")
+
 type cliProbe int
 
 const (
 	cliMissing cliProbe = iota
 	cliFound
-	cliUnknown // timed out: keep the last result
+	cliUnknown // inconclusive: keep the last result
 )
 
 func (p cliProbe) String() string {
@@ -274,17 +292,21 @@ func (m *toolManager) inspectCLI(ctx context.Context, agent string, force bool) 
 		}
 		m.mu.Unlock()
 		select {
-		case <-wait:
+		case <-wait.done:
+			// A receipt-only check cannot replace a requested --version.
+			if wait.applied && (!force || wait.forced) {
+				return m.state(agent).CLIInstalled
+			}
 			m.mu.Lock()
 		case <-ctx.Done():
 			return s.CLIInstalled
 		}
 	}
 	if m.probing == nil {
-		m.probing = map[string]chan struct{}{}
+		m.probing = make(map[string]*toolProbe)
 	}
-	done := make(chan struct{})
-	m.probing[agent] = done
+	probe := &toolProbe{done: make(chan struct{}), forced: force}
+	m.probing[agent] = probe
 	m.mu.Unlock()
 
 	started := time.Now()
@@ -298,9 +320,9 @@ func (m *toolManager) inspectCLI(ctx context.Context, agent string, force bool) 
 	elapsed := time.Since(started)
 
 	m.mu.Lock()
-	defer close(done)
+	defer close(probe.done)
 	s := m.states[agent]
-	if m.probing[agent] != done {
+	if m.probing[agent] != probe {
 		m.mu.Unlock()
 		return s.CLIInstalled
 	}
@@ -309,6 +331,7 @@ func (m *toolManager) inspectCLI(ctx context.Context, agent string, force bool) 
 		m.mu.Unlock()
 		return s.CLIInstalled
 	}
+	s.CLIProbeFailed = result == cliUnknown
 	if result == cliUnknown {
 		m.probed[agent] = time.Now().Add(cliRetryAfter - toolProbeTTL)
 	} else {
@@ -325,6 +348,7 @@ func (m *toolManager) inspectCLI(ctx context.Context, agent string, force bool) 
 		}
 	}
 	m.states[agent] = s
+	probe.applied = true
 	installed := s.CLIInstalled
 	m.mu.Unlock()
 	m.diagnostic(agent, "cli", "probe", "local", fmt.Sprintf("elapsed_ms=%d result=%s", elapsed.Milliseconds(), result), nil)
@@ -417,7 +441,11 @@ func (m *toolManager) forgetGUIProbe(agent string) {
 var cliVersionPattern = regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?`)
 
 func (m *toolManager) readCLIVersion(ctx context.Context, agent string, force bool) (toolEntry, cliProbe) {
-	e, ok := m.readEntry(agent)
+	e, receipt := m.readCLIReceipt(agent)
+	if receipt == cliUnknown {
+		return e, cliUnknown
+	}
+	ok := receipt == cliFound
 	if ok {
 		if result := managedEntryPresence(e); result != cliFound {
 			return e, result
@@ -427,8 +455,14 @@ func (m *toolManager) readCLIVersion(ctx context.Context, agent string, force bo
 			// --version check of the same managed executable and arguments.
 			m.mu.Lock()
 			cached := m.entries[agent]
+			unconfirmed := m.states[agent].CLIProbeFailed
 			m.mu.Unlock()
 			if cached.Program == e.Program && slices.Equal(cached.Args, e.Args) && cached.Version != "" {
+				// Launch stays local and fast. Only a live check, a new
+				// installation or a confirmed removal can settle this failure.
+				if unconfirmed {
+					return e, cliUnknown
+				}
 				e.Version = cached.Version
 			}
 			return e, cliFound
@@ -441,35 +475,47 @@ func (m *toolManager) readCLIVersion(ctx context.Context, agent string, force bo
 		if p, err := exec.LookPath(agent); err == nil {
 			e.Program = p
 		} else {
+			denied := false
 			for _, d := range cliDirs() {
 				for _, x := range []string{"", ".exe", ".cmd"} {
 					p := filepath.Join(d, agent+x)
 					if st, err := os.Stat(p); err == nil && !st.IsDir() {
 						e.Program = p
 						break
+					} else if errors.Is(err, os.ErrPermission) {
+						denied = true
 					}
 				}
 				if e.Program != "" {
 					break
 				}
 			}
+			if e.Program == "" && denied {
+				return e, cliUnknown
+			}
 		}
 	}
 	if e.Program == "" {
 		return e, cliMissing
 	}
+	// A known executable can temporarily return an error or non-version text
+	// while an external updater is replacing it. Do not remove its launch entry.
+	m.mu.Lock()
+	last, known := m.entries[agent]
+	m.mu.Unlock()
+	sameProgram := known && last.Program == e.Program && slices.Equal(last.Args, e.Args)
 	ctx, cancel := context.WithTimeout(ctx, cliVersionTimeout)
 	defer cancel()
 	out, err := runToolCommand(ctx, e.Program, append(append([]string{}, e.Args...), "--version"), m.environment(), false)
 	if err != nil {
-		if ctx.Err() != nil || force && !errors.Is(err, os.ErrNotExist) {
+		if ctx.Err() != nil || errors.Is(err, os.ErrPermission) || (force || sameProgram) && !errors.Is(err, os.ErrNotExist) {
 			return e, cliUnknown
 		}
 		return e, cliMissing
 	}
 	v := cliVersionPattern.FindString(out)
 	if v == "" {
-		if force {
+		if force || sameProgram {
 			return e, cliUnknown
 		}
 		return e, cliMissing
@@ -811,7 +857,16 @@ func (m *toolManager) configureCLIPath(agent string, progress func(string)) {
 func (m *toolManager) installCLI(ctx context.Context, agent string, update bool, progress func(string)) error {
 	// The user may have installed or removed the CLI elsewhere since the last probe.
 	m.forgetCLIProbe(agent)
-	if !update && m.cliReadyContext(ctx, agent) {
+	ready := !update && m.cliReadyContext(ctx, agent)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// A cached launch entry is still useful to the user. It cannot certify
+	// a successful installation or authorize a persistent PATH change.
+	if m.state(agent).CLIProbeFailed {
+		return installFailure("probe", "probe", "local", errCLIProbe.Error(), errCLIProbe)
+	}
+	if ready {
 		m.configureCLIPath(agent, progress)
 		progress("命令行版本已安装，正在检查桌面版……")
 		return nil
@@ -940,6 +995,7 @@ func (m *toolManager) installCLI(ctx context.Context, agent string, update bool,
 	m.entries[agent] = entry
 	s := m.states[agent]
 	s.CLIInstalled = true
+	s.CLIProbeFailed = false
 	s.CLIExternal = false
 	s.CLIVersion = release.Version
 	s.Inspected = true

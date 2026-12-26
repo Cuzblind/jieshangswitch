@@ -9,6 +9,7 @@ const release = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/;
 export function versionGap(tool: Tool | undefined, model: CatalogModel | undefined, kind: ComponentKind) {
   if (!tool || !model) return;
   const desktop = kind === "gui";
+  if (desktop ? tool.guiProbeFailed : tool.cliProbeFailed) return;
   const actual = desktop ? tool.runtimeVersion : tool.cliVersion;
   if (!(desktop ? tool.guiInstalled : tool.cliInstalled) || !actual || !release.test(actual)) return;
   const declared = desktop ? model.min_runtime_version : model.min_cli_version;

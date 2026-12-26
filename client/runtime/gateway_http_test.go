@@ -261,3 +261,25 @@ func TestGatewayGetRecoversFromAttemptTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestGatewayChecksTrackOnlyLatestSafeEndpointResults(t *testing.T) {
+	gw := httptest.NewServer(http.NotFoundHandler())
+	defer gw.Close()
+	app, _ := testDesktopApp(t, gw)
+	now := time.Now().UTC().Add(-7 * time.Second)
+	app.recordGatewayHealth("/v1/responses", now, gatewayResult{}, &gatewayError{kind: gatewayStatus, status: 503, cause: errors.New("PRIVATE")}, 1)
+	app.recordGatewayHealth("/api/install/catalog?secret=PRIVATE", now, gatewayResult{status: 401}, nil, 1)
+	app.recordGatewayHealth("/private", now, gatewayResult{status: 500}, nil, 1)
+	app.recordGatewayHealth("/v1/responses", now.Add(-time.Second), gatewayResult{status: 200}, nil, 1)
+	samples := app.DesktopState().GatewayChecks
+	if len(samples) != 1 || samples[0].Endpoint != "/v1/responses" || samples[0].Outcome != "HTTP 503" || samples[0].Attempts != 1 || samples[0].ElapsedMS < 7000 {
+		t.Fatalf("wrong latest request: %+v", samples)
+	}
+	if _, err := time.Parse(time.RFC3339, samples[0].At); err != nil {
+		t.Fatal(err)
+	}
+	app.recordGatewayHealth("/v1/responses", time.Now(), gatewayResult{status: 200}, nil, 1)
+	if next := app.DesktopState().GatewayChecks; len(next) != 1 || next[0].Outcome != "HTTP 200" || samples[0].Outcome != "HTTP 503" {
+		t.Fatalf("stale service failure after recovery or mutated old snapshot: %+v", next)
+	}
+}

@@ -181,13 +181,45 @@ describe("first run", () => {
     const wizard = within(await screen.findByRole("region", { name: "首次使用" }));
     expect(wizard.getAllByText(/本机已有桌面版和命令行，不会重装/)).toHaveLength(2);
     await userEvent.click(wizard.getByRole("checkbox", { name: /Codex/ }));
-    await userEvent.click(wizard.getByRole("button", { name: "安装并接上" }));
+    expect(wizard.queryByRole("button", { name: /安装/ })).toBeNull();
+    await userEvent.click(wizard.getByRole("button", { name: "直接接上" }));
     expect(api.action).toHaveBeenLastCalledWith("connect", "claude", false);
 
     act(() => publish({ ...fresh, revision: 5, statuses: [ok().statuses[0], fresh.statuses[1]] }));
     await userEvent.click(await screen.findByRole("button", { name: "继续接上 Codex" }));
     expect(api.action).toHaveBeenLastCalledWith("connect", "codex", false);
     expect(api.action).not.toHaveBeenCalledWith("switch-account", expect.anything(), expect.anything());
+  });
+});
+
+describe("first run with one unconfirmed installation", () => {
+  it("connects the healthy selection first and continues only after the other one is confirmed", async () => {
+    const fresh = ok({
+      statuses: [
+        { agent: "claude", name: "Claude Code", state: "none", badge: "还没接" },
+        { agent: "codex", name: "Codex", state: "none", badge: "还没接" },
+      ],
+      tools: [tool({ cliInstalled: false, guiInstalled: false, cliProbeFailed: true, inspected: false }),
+        tool({ agent: "codex" })],
+    });
+    let publish!: (next: DesktopState) => void;
+    api.subscribe.mockImplementation(async callback => { publish = callback; return () => {}; });
+    api.state.mockResolvedValue(fresh);
+    api.action.mockResolvedValue(fresh);
+    render(<App />);
+    const wizard = within(await screen.findByRole("region", { name: "首次使用" }));
+    await userEvent.click(wizard.getByRole("checkbox", { name: /Codex/ }));
+    await userEvent.click(wizard.getByRole("button", { name: "直接接上" }));
+    expect(api.action).toHaveBeenLastCalledWith("connect", "codex", false);
+    const partial = { ...fresh, revision: 5, statuses: [fresh.statuses[0], ok().statuses[1]] };
+    act(() => publish(partial));
+    expect(screen.queryByRole("button", { name: "继续接上 Claude" })).toBeNull();
+    api.action.mockResolvedValue({ ...partial, tools: ok().tools, revision: 6 });
+    await userEvent.click(await screen.findByRole("button", { name: "重新检查 Claude" }));
+    expect(api.action).toHaveBeenLastCalledWith("check-updates", undefined, false);
+    await userEvent.click(await screen.findByRole("button", { name: "继续接上 Claude" }));
+    expect(api.action).toHaveBeenLastCalledWith("connect", "claude", false);
+    expect(api.action.mock.calls.some(([command]) => command === "install-suite")).toBe(false);
   });
 });
 

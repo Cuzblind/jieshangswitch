@@ -291,6 +291,13 @@ export interface ComponentStatus {
   };
 }
 
+export interface GatewayCheck {
+  endpoint: string;
+  at: string;
+  outcome: string;
+  elapsedMs: number;
+  attempts: number;
+}
 export interface DesktopState {
   view: View;
   statuses: Assistant[];
@@ -301,6 +308,7 @@ export interface DesktopState {
   qq?: string;
   email?: string;
   report?: string;
+  gatewayChecks?: GatewayCheck[];
   balance?: { text: string; low: boolean; hint?: string; red?: boolean };
   accountLabel?: string;
   workspace?: WorkspaceInfo;
@@ -317,6 +325,7 @@ export interface DesktopState {
   tools?: Array<{
     agent: Agent;
     cliInstalled: boolean;
+    cliProbeFailed?: boolean;
     guiInstalled: boolean;
     guiRegistrationIssue?: boolean;
     guiProbeFailed?: boolean;
@@ -455,6 +464,7 @@ export function isNewerVersion(latest?: string, current?: string): boolean {
 
 export function formatToolUpdateTarget(tool: {
   cliVersion?: string;
+  cliProbeFailed?: boolean;
   guiVersion?: string;
   guiProbeFailed?: boolean;
   guiRegistrationIssue?: boolean;
@@ -463,7 +473,7 @@ export function formatToolUpdateTarget(tool: {
   latestCli?: string;
   latestGui?: string;
 }): string {
-  const cliUpdatable = Boolean(tool.cliVersion && !tool.cliExternal && isNewerVersion(tool.latestCli, tool.cliVersion));
+  const cliUpdatable = Boolean(tool.cliVersion && !tool.cliExternal && !tool.cliProbeFailed && isNewerVersion(tool.latestCli, tool.cliVersion));
   const guiUpdatable = Boolean(tool.guiVersion && !tool.guiExternal && !tool.guiProbeFailed && !tool.guiRegistrationIssue &&
     isNewerVersion(tool.latestGui, tool.guiVersion));
   if (cliUpdatable && guiUpdatable) {

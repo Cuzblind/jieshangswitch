@@ -72,6 +72,7 @@ type DesktopState struct {
 	QQ              string                            `json:"qq,omitempty"`
 	Email           string                            `json:"email,omitempty"`
 	Report          string                            `json:"report,omitempty"`
+	GatewayChecks   []GatewayCheck                    `json:"gatewayChecks,omitempty"`
 	Tools           []ToolStatus                      `json:"tools,omitempty"`
 	InstallTasks    []InstallTask                     `json:"installTasks,omitempty"`
 	ToolUpdates     UpdateCheckState                  `json:"toolUpdates"`
@@ -244,7 +245,7 @@ func (a *App) desktopState(p desktopProgress) DesktopState {
 		AccountLabel: p.accountLabel, Workspace: p.workspace, WorkDir: p.workDir, RecentDirs: p.recentDirs, Today: p.today,
 		Usage: p.usage, WalletEpoch: p.walletEpoch, ConnectionEpoch: p.connectionEpoch, Catalogs: catalogs,
 		Version: a.appVersion, OS: a.env.OSLabel, Authorized: a.hasClientAuth(), Support: hasSupport(),
-		QQ: supportQQ(), Email: p.email, Report: a.supportReport(), Tools: p.tools, InstallTasks: p.tasks,
+		QQ: supportQQ(), Email: p.email, Report: a.supportReport(), GatewayChecks: a.gatewayChecks(), Tools: p.tools, InstallTasks: p.tasks,
 		ToolUpdates: p.updates, Prompts: promptSnapshot(), MCP: mcpSnapshot(), Skills: skillSnapshot(), SkillCatalog: p.skillCatalog,
 	}
 }
@@ -651,6 +652,9 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 					a.setView(View{Screen: "home", Agent: r.Agent, Notice: "已检测到桌面版和命令行，无需重复安装。请先尝试打开，或单独检查桌面版。"})
 					return nil
 				}
+				if tool.CLIProbeFailed && !tool.CLIInstalled {
+					return errCLIProbe
+				}
 				if tool.GUIProbeFailed {
 					if tool.CLIInstalled {
 						return errGUIProbe
@@ -696,6 +700,9 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if a.env.ToolSnapshot != nil {
 			for _, tool := range a.env.ToolSnapshot() {
 				if tool.Agent == r.Agent {
+					if tool.CLIProbeFailed && r.Mode == "cli" {
+						return errCLIProbe
+					}
 					if tool.GUIProbeFailed && r.Mode == "gui" {
 						return errGUIProbe
 					}

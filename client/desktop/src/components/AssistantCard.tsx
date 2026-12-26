@@ -1,5 +1,5 @@
 import { versionWarnings } from "@/lib/tool-versions";
-import { installFeedback, needsDesktopReview } from "@/lib/install-feedback";
+import { installFeedback, needsDesktopReview, needsSetupRecheck } from "@/lib/install-feedback";
 import { ToolVersions } from "./ToolVersions";
 import { DesktopModelPicker } from "./DesktopModelPicker";
 import { SwitchLabel, SwitchMessage } from "./SwitchFeedback";
@@ -69,7 +69,7 @@ export function missingTool(tool: Tool | undefined): boolean {
   return (
     !!tool &&
     tool.inspected !== false &&
-    (!tool.cliInstalled || (tool.guiAvailable && !tool.guiProbeFailed && tool.guiInspected !== false && !tool.guiInstalled))
+    ((!tool.cliInstalled && !tool.cliProbeFailed) || (tool.guiAvailable && !tool.guiProbeFailed && tool.guiInspected !== false && !tool.guiInstalled))
   );
 }
 
@@ -376,16 +376,18 @@ export function deriveAssistant(props: AssistantProps) {
   const modelFeedback = desktopFeedback ? undefined : appliedModel;
   const modelChoice = modelFeedback?.choice.kind === "model" ? modelFeedback.choice : undefined;
   const retryDisabled = busy || unavailable || !!task?.busy;
-  const checking = tool?.inspected === false;
+  const cliUnconfirmed = !!tool?.cliProbeFailed && !tool.cliInstalled;
+  const checking = tool?.inspected === false && !tool.cliProbeFailed;
   // The desktop-app check finishes seconds after the CLI one.
   const windowsClaude = agent === "claude" && !!state?.os?.toLowerCase().startsWith("windows");
   const guiChecking = !tool || (!tool.guiProbeFailed && (tool.guiInspected === false || (checking && !tool.guiInstalled)));
-  const needsInstall = missingTool(tool) && !tool?.cliInstalled && !tool?.guiInstalled;
+  const needsInstall = !cliUnconfirmed && missingTool(tool) && !tool?.cliInstalled && !tool?.guiInstalled;
   const needsDesktop = !guiChecking && !!tool?.cliInstalled && tool.guiAvailable && !tool.guiInstalled && !tool.guiProbeFailed;
   const ready = s?.state === "ok";
   const local = hasLocalConnection(s);
   const canLaunch = ready || local;
-  const missing = s?.state === "nocli" && !local && !tool?.guiInstalled;
+  const checkFirst = needsSetupRecheck(tool) || (cliUnconfirmed && canLaunch);
+  const missing = !cliUnconfirmed && s?.state === "nocli" && !local && !tool?.guiInstalled;
   const cliReady = canLaunch && !checking && (tool?.cliInstalled ?? s?.installed ?? ready);
   const verify = s?.state === "withdrawn";
   const disabled = s?.state === "disabled";
@@ -393,7 +395,7 @@ export function deriveAssistant(props: AssistantProps) {
   const stopped = s?.state === "stopped";
   const needsRepair = !local && ["broken", "offline", "conflict"].includes(s?.state ?? "");
   const action: Action =
-    expired ? "switch-account" : stopped ? "open-web" : verify ? "refresh" : disabled ? "support" : needsInstall || missing || (canLaunch && !cliReady)
+    expired ? "switch-account" : stopped ? "open-web" : verify ? "refresh" : disabled ? "support" : checkFirst ? "check-updates" : needsInstall || missing || (canLaunch && !cliReady)
       ? "install-suite"
       : canLaunch
         ? "launch"
@@ -409,6 +411,7 @@ export function deriveAssistant(props: AssistantProps) {
       ? "正在检测"
       : disabled
         ? "联系客服"
+        : checkFirst ? "重新检查"
         : tool?.guiProbeFailed && (needsInstall || missing)
           ? "安装命令行"
         : needsInstall
@@ -430,7 +433,7 @@ export function deriveAssistant(props: AssistantProps) {
   const pending = !tool || checking;
   const showCheck = !verify && !!s && !missing && !needsInstall && s.state !== "none";
   const primaryBusy = !!task?.busy && !cliUsableWhileGuiInstalls;
-  const primaryLeadingIcon = primaryBusy || checking
+  const primaryLeadingIcon = action === "check-updates" ? RefreshCw : primaryBusy || checking
     ? SpinningLoader
     : canLaunch
       ? SquareTerminal
@@ -479,6 +482,9 @@ export function deriveAssistant(props: AssistantProps) {
     if (stopped) return { tone: "bad", kind: "blocked", text: "这台设备的连接已停用，原配置仍保留" };
     if (expired) return { tone: "warn", kind: "action", text: "授权已过期，请重新登录" };
     if (verify) return { tone: "warn", kind: "action", text: "账户权限有变化，请重新检查" };
+    if (checkFirst && !rawError) return desktopReady
+      ? { tone: "warn", kind: "advisory", text: "命令行状态待确认 · 可以先打开桌面版" }
+      : { tone: "warn", kind: "action", text: "暂时查不到命令行版本，请重新检查" };
     if (rawError && !registrationIssue && !updateFailed && !partialInstall) return { tone: "bad", kind: "action", text: retryUpdate ? "上次更新没有完成" : "上次安装没有完成" };
     if (needsRepair) return { tone: "warn", kind: "action", text: s.state === "conflict" ? "本机的官方账号和接上AI 冲突" : s.note || "连接需要修复" };
     if (tool?.guiProbeFailed && (missing || needsInstall)) return { tone: "warn", kind: "action", text: "暂时查不到桌面版 · 命令行未安装" };
@@ -505,6 +511,7 @@ export function deriveAssistant(props: AssistantProps) {
     if (noCompatible) return { tone: "warn", kind: "action", text: "当前档位暂无桌面可用模型" };
     if (canPick) return { tone: "warn", kind: "action", text: "先选一个桌面默认模型就能用" };
     if (registrationIssue) return { tone: "warn", kind: "action", text: cliReady ? "桌面版注册异常 · 可以先用命令行" : "Windows 报告桌面版注册异常" };
+    if (tool?.cliProbeFailed && !tool.guiProbeFailed && !rawError) return { tone: "warn", kind: "advisory", text: "命令行版本待确认 · 原来的入口已保留" };
     if (tool?.guiProbeFailed) return { tone: "warn", kind: "advisory", text: cliReady ? "桌面版状态待确认 · 可以先用命令行" : "桌面版状态待确认" };
     if (warnings.gui && !(agent === "codex" && tool?.runtimeAt)) return { tone: "warn", kind: "action", text: "桌面版需要更新才能用当前模型" };
     if (warnings.cli && !desktopReady) return { tone: "warn", kind: "action", text: "命令行需要更新才能用当前模型" };
@@ -779,6 +786,8 @@ export function AssistantCard(props: AssistantProps) {
   }
   if (m.cliReady && !(actionCta && m.action === "launch") && !m.offerCLI) {
     menuItems.push({ label: "在命令行中打开", icon: SquareTerminal, run: () => m.act("launch", agent), disabled: m.off || m.checking || (m.primaryBusy && !m.cliUsableWhileGuiInstalls) || replacing });
+  } else if (m.tool?.cliProbeFailed && !actionCta) {
+    menuItems.push({ label: "重新检查版本", icon: RefreshCw, run: () => m.act("check-updates"), disabled: m.off || !!m.task?.busy });
   } else if (m.canLaunch && !m.cliReady && !m.checking && !actionCta) {
     menuItems.push({ label: "安装命令行", icon: Download, run: () => m.act("install-suite", agent), disabled: m.off || !!m.task?.busy });
   }
@@ -1106,9 +1115,10 @@ export function AssistantDetail(props: AssistantProps & { tab: DetailTab; onSwit
               label="命令行"
               installed={!!tool?.cliInstalled}
               version={tool?.cliVersion}
+              probeFailed={tool?.cliProbeFailed}
               pending={m.pending}
               installing={!!m.task?.busy && !tool?.cliInstalled}
-              install={m.canLaunch && !m.cliReady && !m.checking && !m.task?.busy ? { name, disabled: m.off, onClick: () => m.act("install-suite", agent) } : undefined}
+              install={m.canLaunch && !m.cliReady && !tool?.cliProbeFailed && !m.checking && !m.task?.busy ? { name, disabled: m.off, onClick: () => m.act("install-suite", agent) } : undefined}
             />
           </ul>
           {tool?.updateAvailable && (

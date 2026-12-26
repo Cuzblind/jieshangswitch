@@ -227,22 +227,60 @@ async function probeUpstream(target) {
   return { finalUrl, size, etag, fingerprint };
 }
 
-function awsArgs(config, args) {
-  const out = ["s3", ...args];
-  if (config.endpoint) out.push("--endpoint-url", config.endpoint);
-  return out;
+function s3(config, operation, key, args = []) {
+  const argv = ["s3api", operation, "--bucket", config.bucket, "--key", key, "--output", "json"];
+  if (config.endpoint) argv.push("--endpoint-url", config.endpoint);
+  return execFileSync("aws", [...argv, ...args], {
+    encoding: "utf8", stdio: "pipe",
+    env: { ...process.env, AWS_PAGER: "", AWS_RETRY_MODE: "standard", AWS_MAX_ATTEMPTS: "3",
+      AWS_REQUEST_CHECKSUM_CALCULATION: "WHEN_REQUIRED", AWS_RESPONSE_CHECKSUM_VALIDATION: "WHEN_REQUIRED" },
+  });
 }
 
-function readRemoteState(config, workDir) {
+function missingObject(error) {
+  return /\((404|NoSuchKey)\)/.test(String(error.stderr));
+}
+
+export function readRemoteState(config, workDir) {
   if (config.dryRun) return {};
+  const localFile = path.join(workDir, "previous-state.json");
   try {
-    const localFile = path.join(workDir, "previous-state.json");
-    execFileSync("aws", awsArgs(config, ["cp", `s3://${config.bucket}/${config.prefix}/sync-state.json`, localFile]), { stdio: "pipe" });
-    const data = JSON.parse(fs.readFileSync(localFile, "utf8"));
-    return data && typeof data === "object" ? data : {};
-  } catch {
-    return {};
+    s3(config, "get-object", config.prefix + "/sync-state.json", [localFile]);
+  } catch (error) {
+    // A new bucket has no state. Auth and connectivity errors must not cause
+    // a full download of every desktop installer.
+    if (missingObject(error)) return {};
+    throw error;
   }
+  const data = JSON.parse(fs.readFileSync(localFile, "utf8"));
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid mirror state");
+  return data;
+}
+
+function storedPackage(config, key, expected, requireDigest) {
+  try {
+    const head = JSON.parse(s3(config, "head-object", key));
+    // Older objects have a verified size but no hash metadata yet.
+    const digest = head.Metadata?.sha256;
+    return head.ContentLength === expected.size && ((!requireDigest && !digest) || digest === expected.sha256);
+  } catch (error) {
+    if (missingObject(error)) return false;
+    throw error;
+  }
+}
+
+export async function putMirrorPackage(config, { localFile, objectKey, verified }) {
+  // downloadAndVerify bounds installer sizes to 2 GiB, within a single PUT.
+  // Avoid multipart completion failures and recheck storage before advertising.
+  packageSize(verified.size, objectKey);
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(localFile)) hash.update(chunk);
+  if (hash.digest("hex") !== verified.sha256 || fs.statSync(localFile).size !== verified.size) {
+    throw new Error("Installer changed before upload: " + objectKey);
+  }
+  s3(config, "put-object", objectKey, ["--body", localFile, "--metadata", "sha256=" + verified.sha256,
+    "--content-type", "application/octet-stream", "--cache-control", "public, max-age=3600"]);
+  if (!storedPackage(config, objectKey, verified, true)) throw new Error("Uploaded installer metadata mismatch: " + objectKey);
 }
 
 export async function downloadAndVerify(target, probe, destPath, fetchImpl = fetch) {
@@ -464,7 +502,8 @@ async function main(argv, env) {
       const stateKey = `${target.agent}/${target.key}`;
       const previous = prevState[stateKey];
       if (probe.fingerprint && previous?.fingerprint === probe.fingerprint && previous.objectKey === objectKey
-        && SHA256_RE.test(previous.sha256) && (probe.size === undefined || previous.size === probe.size)) {
+        && SHA256_RE.test(previous.sha256) && (probe.size === undefined || previous.size === probe.size)
+        && storedPackage(config, objectKey, previous, false)) {
         console.log(`[skip] ${stateKey} unchanged (${previous.size} bytes)`);
         skipped++;
         continue;
@@ -478,7 +517,7 @@ async function main(argv, env) {
       const localFile = path.join(workDir, `${target.agent}-${target.key}.${target.ext}`);
       console.log(`[sync] downloading ${stateKey} from ${probe.finalUrl} (${probe.size ?? "unknown"} bytes)...`);
       const verified = await downloadAndVerify(target, probe, localFile);
-      ready.push({ localFile, objectKey });
+      ready.push({ localFile, objectKey, verified });
       nextState[stateKey] = {
         fingerprint: probe.fingerprint,
         objectKey,
@@ -488,13 +527,9 @@ async function main(argv, env) {
       };
     }
 
-    const remote = `s3://${config.bucket}/${config.prefix}`;
-    for (const { localFile, objectKey } of ready) {
-      const destination = `s3://${config.bucket}/${objectKey}`;
-      console.log(`[sync] uploading ${destination}...`);
-      execFileSync("aws", awsArgs(config, [
-        "cp", localFile, destination, "--cache-control", "public, max-age=3600",
-      ]), { stdio: "inherit" });
+    for (const item of ready) {
+      console.log("[sync] uploading " + item.objectKey + "...");
+      await putMirrorPackage(config, item);
     }
     const manifest = buildMirrorManifest(probed, env.MIRROR_WIN_PRIMARY === "true");
     fs.writeFileSync(outJson, JSON.stringify(manifest, null, 2) + "\n", "utf8");
@@ -504,9 +539,9 @@ async function main(argv, env) {
       const stateFile = path.join(workDir, "sync-state.json");
       fs.writeFileSync(stateFile, JSON.stringify(nextState, null, 2) + "\n", "utf8");
       for (const [localFile, key] of [[stateFile, "sync-state.json"], [outJson, "gui-mirrors.json"]]) {
-        execFileSync("aws", awsArgs(config, [
-          "cp", localFile, `${remote}/${key}`, "--cache-control", "no-store",
-        ]), { stdio: "inherit" });
+        s3(config, "put-object", config.prefix + "/" + key, [
+          "--body", localFile, "--content-type", "application/json", "--cache-control", "no-store",
+        ]);
       }
       console.log(`[stage] 安装包已校验并上传（新增/更新 ${ready.length} 个，沿用未变更 ${skipped} 个）`);
     }

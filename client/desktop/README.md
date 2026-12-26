@@ -16,7 +16,15 @@ pnpm dev
 
 共享目录不支持符号链接时，仓库的 `.npmrc` 使用平铺依赖和可执行文件包装脚本；也可把仓库复制到本机文件系统构建。
 
+## 日常验证
+
+在 `client/desktop` 运行 `pnpm verify:quick`。先准备依赖和 Go 模块缓存。完整运行还需要 Bash、Python 3、jq 和 PowerShell，缺少对应工具时部分子用例会跳过。命令使用临时用户目录检查版本、来源、接口、类型、首次接入、安装和恢复、离线发布保护。每个必选 Go 测试都要实际执行通过。脚本不安装依赖、不读真实账户、不签名、不发布。
+
+其中 `pnpm smoke:engine` 启动真实的 Go 引擎和本机回环模拟网关，检查两个助手的配置、模型和恢复。引擎退出后，新进程必须能用各自保存的测试凭据读取目录。Unix 会载入临时 Bash 配置，Windows 隔离环境仅读取临时文件，避免写入真实注册表。另需实机确认从开始菜单、Dock 和新终端打开官方应用后的行为。
+
 ## 构建与测试
+
+以下为完整的本地验证步骤，发布前另做原生安装、升级和恢复验收。
 
 ```sh
 cd client/core && go test ./...
@@ -28,12 +36,15 @@ pnpm verify:contract
 pnpm test:release
 pnpm typecheck
 pnpm test
+pnpm smoke:engine
+pnpm build:renderer
 pnpm build:engine
 cd src-tauri && cargo fmt --check && cargo test --locked
-cd .. && pnpm build
 ```
 
-Windows 和 Mac 安装包默认在对应系统构建，四个架构由 `.github/workflows/desktop.yml` 验证。工作流只上传构建产物，不发布 Release、不部署网站。正式切换下载入口前必须完成双端实机验收。Windows x64 测试安装包已通过 Linux / MSVC 交叉编译生成，位置与验证边界见 `docs/CLIENT-CCSWITCH-VALIDATION.md`（仓库根目录）。
+**正式发布会改变所有用户的下载入口。** `.github/workflows/desktop.yml` 的普通分支测试与构建不触发正式发布。推送 `client-v*` 标签或在手动运行时选择 `publish_to_server`，会在打包和签名校验通过后调用 `publish-desktop-r2.yml` 更新生产 R2。单独调用后者也属于发布操作。仅测试时不要创建或推送发布标签、勾选发布选项或运行发布工作流。
+
+四个平台分别验证，Windows ARM64 的运行时测试拆为互补两组。主分支和标签仅在同仓库、同提交、已通过且四份构建产物齐备等条件满足时复用。无法验证来源时重新构建。实机验收必须区分交叉编译、模拟测试和实际安装。
 
 跨架构编译后台程序可明确指定 `node scripts/build-engine.mjs --target aarch64-apple-darwin`；桌面包通过 `CARGO_BUILD_TARGET` 设置同一目标。不要混用其他目标或其他来源的后台程序。
 
@@ -90,12 +101,12 @@ JIESHANGAI_TEST_ORIGIN=http://192.168.116.22:18080 pnpm build
 
 每个目标架构确认：安装与卸载、深链冷启动与重复唤起、WebView2/系统拦截、中文和空格路径、助手安装与终端启动、旧版升级、全部恢复、网页停止设备连接、客服与充值入口。未完成的目标标为待验收，不能宣称正式可用。
 
-## beta.2 安装机制
+## 安装机制
 
-点击一个助手的“安装应用”会同时安装 CLI 和 GUI；任务在卡片中运行，可独立取消，成功的组件不会因另一组件失败而回滚。CLI 自动准备私有 Node.js 24 LTS，不依赖系统 Node 或修改系统 PATH。下载有超时、断点续传、校验和缓存，不无限重试。Windows 当前用户安装包内带完整 WebView2 安装程序；包体增大用于避免终端用户再从海外拉取 WebView2。
+已检测到的应用可以直接接入。检查结果不确定时先重新检查，避免误装。安装任务在卡片中运行，可独立取消，成功的组件不会因另一组件失败而回滚。托管 CLI 自动准备私有 Node.js，并在验证后尝试写入当前用户的终端路径。下载有超时、断点续传、校验和缓存，不无限重试。Windows 当前用户安装包内带完整 WebView2 安装程序；包体增大用于避免终端用户再从海外拉取 WebView2。
 
 四平台离线资源由对应原生 CI 机器准备：`pnpm build:engine` 后运行 `node scripts/prepare-offline.mjs`，再 `pnpm build --config tauri.offline.conf.json`。也可手动触发桌面 CI 并勾选 `offline`。目录必须不存在，失败会清理不完整输出。完整资源包含已验证的两种 CLI 和官方 GUI 安装文件，可能达到数 GB；不包含用户密钥或构建机的系统工具。正常在线包不包含它们。
 
-开启发布签名时，在 CI secrets 配置 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，须与应用内公钥对应。CI 会额外输出 `.sig` 和每个架构的 `latest.fragment.json`；合并各架构清单并发布到本站 `/client-dist/updates/stable/latest.json`，包文件按清单路径放置。测试版独立使用编译测试站的 `beta` 通道。工作流仍然只构建上传，不自动部署。
+开启发布签名时，在 CI secrets 配置 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，须与应用内公钥对应。CI 会额外输出 `.sig` 和每个架构的 `latest.fragment.json`；合并各架构清单并发布到本站 `/client-dist/updates/stable/latest.json`，包文件按清单路径放置。版本号含 `beta` 也可能进入正式下载入口，发布前请核对目标清单、签名、版本和人工验收结果。
 
 实现与验收边界见 [安装方案](../../docs/CLIENT-INSTALLER-V2.md)。

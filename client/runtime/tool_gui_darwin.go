@@ -7,25 +7,69 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func inspectGUI(ctx context.Context, agent string) (guiInfo, error) {
+	return inspectDarwinGUI(ctx, agent, filepath.Join(homeDir(), "Applications"), "/Applications")
+}
+
+// The legacy Codex app and the unified ChatGPT app share a bundle ID.
+// ChatGPT Classic can still have the same filename on an older Mac.
+func darwinBundleVersion(ctx context.Context, agent, app string) (string, error) {
+	want := "com.anthropic.claudefordesktop"
+	if agent == "codex" {
+		want = "com.openai.codex"
+	}
+	out, err := runToolCommand(ctx, "/usr/libexec/PlistBuddy", []string{
+		"-c", "Print :CFBundleIdentifier", "-c", "Print :CFBundleShortVersionString",
+		filepath.Join(app, "Contents", "Info.plist"),
+	}, nil, false)
+	id, version, ok := strings.Cut(strings.TrimSpace(out), "\n")
+	if err != nil || !ok || id != want || strings.ContainsAny(version, "\r\n") || strings.TrimSpace(version) == "" {
+		return "", errGUIProbe
+	}
+	return strings.TrimSpace(version), nil
+}
+
+func inspectDarwinGUI(ctx context.Context, agent string, bases ...string) (guiInfo, error) {
+	var uncertain bool
 	for _, name := range guiAppNames(agent) {
-		for _, base := range []string{filepath.Join(homeDir(), "Applications"), "/Applications"} {
+		for _, base := range bases {
+			if ctx.Err() != nil {
+				return guiInfo{}, ctx.Err()
+			}
 			p := filepath.Join(base, name)
-			if _, e := os.Stat(filepath.Join(p, "Contents", "Info.plist")); e != nil {
+			app, err := os.Lstat(p)
+			if os.IsNotExist(err) {
 				continue
 			}
-			out, e := runToolCommand(ctx, "/usr/libexec/PlistBuddy", []string{"-c", "Print :CFBundleShortVersionString", filepath.Join(p, "Contents", "Info.plist")}, nil, false)
-			if e == nil {
-				return guiInfo{Path: p, Version: strings.TrimSpace(out)}, nil
+			if err != nil {
+				uncertain = true
+				continue
 			}
+			version, err := darwinBundleVersion(ctx, agent, p)
+			if ctx.Err() != nil {
+				return guiInfo{}, ctx.Err()
+			}
+			if err == nil {
+				parent, statErr := os.Lstat(base)
+				external := runtimeLink(app) || statErr != nil || runtimeLink(parent)
+				return guiInfo{Path: p, Version: version, External: external}, nil
+			}
+			uncertain = true
 		}
+	}
+	if uncertain {
+		return guiInfo{}, errGUIProbe
 	}
 	return guiInfo{}, nil
 }
+
 func (m *toolManager) latestGUI(ctx context.Context, agent string) (guiRelease, error) {
 	return m.cask(ctx, agent)
 }
@@ -95,9 +139,10 @@ func (m *toolManager) prepareDarwinGUIApp(ctx context.Context, agent, file strin
 		cleanup()
 		return darwinGUIPrepared{}, errors.New("macOS 没有通过官方应用的安全验证")
 	}
-	pkgVer := ""
-	if verOut, verErr := runToolCommand(ctx, "/usr/libexec/PlistBuddy", []string{"-c", "Print :CFBundleShortVersionString", filepath.Join(app, "Contents", "Info.plist")}, nil, false); verErr == nil {
-		pkgVer = strings.TrimSpace(verOut)
+	pkgVer, err := darwinBundleVersion(ctx, agent, app)
+	if err != nil {
+		cleanup()
+		return darwinGUIPrepared{}, errors.New("无法确认桌面版安装包的应用标识和版本")
 	}
 	return darwinGUIPrepared{
 		AppPath: app,
@@ -111,9 +156,18 @@ func (m *toolManager) prepareDarwinGUIApp(ctx context.Context, agent, file strin
 // mirror → fallback mirror → official Cask, falling through stale mirrors to the
 // official vendor package when updating.
 func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, update bool, targetVersion string, progress func(string)) error {
-	info, _ := inspectGUI(ctx, agent)
+	info, err := m.probeDesktop(ctx, agent, update)
+	if err != nil {
+		return err
+	}
+	if update && info.Path == "" {
+		return errGUIProbe
+	}
 	if info.Path != "" {
-		if !pathInside(homeDir(), info.Path) {
+		if !update || versionMeetsTarget(info.Version, targetVersion) {
+			return nil
+		}
+		if info.External || !pathInside(homeDir(), info.Path) {
 			return errors.New("这个桌面版由系统安装，请使用它自己的更新入口")
 		}
 		if guiIsRunning(info) {
@@ -197,45 +251,79 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 	if prepared.Cleanup != nil {
 		defer prepared.Cleanup()
 	}
-	name := prepared.AppName
-	app := prepared.AppPath
+	return m.placeDarwinApp(ctx, agent, info, prepared, enforceTarget)
+}
+
+// Only verified bundles reach here. Copy into a private directory, then make
+// one filesystem change. On update the same operation puts the original at
+// the existing backup location, with no interval where the app is missing.
+func (m *toolManager) placeDarwinApp(ctx context.Context, agent string, before guiInfo, prepared darwinGUIPrepared, target string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir := filepath.Join(homeDir(), "Applications")
-	if e = os.MkdirAll(dir, 0700); e != nil {
-		return e
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
 	}
-	copyDir, e := os.MkdirTemp(dir, ".jieshangai-")
-	if e != nil {
-		return e
+	if parent, err := os.Lstat(dir); err != nil || runtimeLink(parent) {
+		return errGUIProbe
 	}
-	defer os.RemoveAll(copyDir)
-	next := filepath.Join(copyDir, name)
-	if _, e = runToolCommand(ctx, "/usr/bin/ditto", []string{app, next}, nil, true); e != nil {
+	update := target != ""
+	parent, prefix := dir, ".jieshangai-"
+	if update {
+		parent, prefix = m.root, "desktop-backup-"
+	}
+	copyDir, err := os.MkdirTemp(parent, prefix)
+	if err != nil {
+		return err
+	}
+	keepBackup := false
+	defer func() {
+		if !keepBackup {
+			_ = os.RemoveAll(copyDir)
+		}
+	}()
+	next := filepath.Join(copyDir, prepared.AppName)
+	if _, err := runToolCommand(ctx, "/usr/bin/ditto", []string{prepared.AppPath, next}, nil, true); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return errors.New("桌面版复制失败")
 	}
-	dest := filepath.Join(dir, name)
-	if ctx.Err() != nil {
-		return ctx.Err()
+	staged, err := inspectDarwinGUI(ctx, agent, copyDir)
+	if err != nil || staged.External || staged.Path != next || staged.Version != prepared.Version || !versionMeetsTarget(staged.Version, target) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("无法确认复制后的桌面版版本，未更改现有应用")
 	}
-	// The user may have reopened the app while its package downloaded.
-	if update && info.Path != "" && guiIsRunning(info) {
+	// Another installer, uninstall, or relaunch may have won during download.
+	current, err := m.probeDesktop(ctx, agent, update)
+	if err != nil {
+		return err
+	}
+	if current.Path != "" && (!update || versionMeetsTarget(current.Version, target)) {
+		return nil
+	}
+	if !update {
+		return unix.RenamexNp(next, filepath.Join(dir, prepared.AppName), unix.RENAME_EXCL)
+	}
+	// Both verified Codex bundle names use the same ID. Keep the user's
+	// existing shortcut, even if the new bundle has a different name.
+	dest := current.Path
+	if current.External || dest != before.Path || current.Version != before.Version ||
+		filepath.Dir(dest) != dir || !slices.Contains(guiAppNames(agent), filepath.Base(dest)) {
+		return errGUIProbe
+	}
+	if guiIsRunning(current) {
 		return errors.New("请先保存任务并退出桌面版，再更新")
 	}
-	old := ""
-	if _, e = os.Stat(dest); e == nil {
-		backup, e := os.MkdirTemp(m.root, "desktop-backup-")
-		if e != nil {
-			return e
-		}
-		old = filepath.Join(backup, name)
-		if e = os.Rename(dest, old); e != nil {
-			return e
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if e = os.Rename(next, dest); e != nil {
-		if old != "" {
-			_ = os.Rename(old, dest)
-		}
-		return e
+	if err := unix.RenamexNp(next, dest, unix.RENAME_SWAP); err != nil {
+		return err
 	}
+	keepBackup = true
 	return nil
 }

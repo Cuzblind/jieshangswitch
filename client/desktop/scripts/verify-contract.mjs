@@ -162,6 +162,7 @@ function crossCheckNestedDtos(ts, tsState) {
     return fields;
   };
 
+  checkInterface(runtime("gateway_http.go"), "GatewayCheck");
   checkInterface(app, "UsageSnapshot", "UsageSnapshot", { refinements: { range: "UsageRange" } });
   checkInterface(app, "UsageHeatmapDay");
   checkInterface(app, "UsageLogRow");
@@ -273,6 +274,7 @@ function crossCheckFields(policy, nativeAction, ts, go, mcpGo, engine) {
     "*UsageSnapshot": "UsageSnapshot",
     "map[string]*DesktopCatalogPayload": "Partial<Record<Agent, CatalogSnapshot>>",
     "[]ToolStatus": "Array<{}>",
+    "[]GatewayCheck": "GatewayCheck[]",
     "[]InstallTask": "Array<{}>",
     UpdateCheckState: "{}",
     "map[string][]Prompt": "Partial<Record<Agent, Prompt[]>>",

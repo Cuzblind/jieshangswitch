@@ -81,6 +81,18 @@ func diffTrees(t *testing.T, label string, want, got map[string]string) {
 	}
 }
 
+// A user's umask may make a newly created file more private than 0644.
+// Compare restored permissions with the actual original, including on Windows
+// where tree normalizes writable and read-only files separately.
+func withOriginalMode(t *testing.T, original map[string]string, name, body string) string {
+	t.Helper()
+	mode, _, ok := strings.Cut(original[name], "\n")
+	if !ok {
+		t.Fatalf("missing original file %s", name)
+	}
+	return mode + "\n" + body
+}
+
 func runScript(t *testing.T, name, root string, env ...string) string {
 	t.Helper()
 	out, err := runScriptErr(t, name, root, env...)
@@ -472,14 +484,16 @@ func TestOldInstallUserWithoutBackup(t *testing.T) {
 		".jieshangai/codex.env":          "export X=1\n",
 		".jieshangai/install-stamp.json": "{}\n",
 	}
-	want := map[string]string{
-		".codex/config.toml":    "-rw-r--r--\nmodel = \"o3\"\n[profiles.x]\nfoo = 1\n",
-		".bashrc":               "-rw-r--r--\nalias ll='ls -l'\n",
-		".claude/settings.json": "-rw-r--r--\n{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n",
-	}
 	a, b := t.TempDir(), t.TempDir()
 	seed(t, a, old)
 	seed(t, b, old)
+	pre := tree(t, a)
+	diffTrees(t, "identical original fixtures", pre, tree(t, b))
+	want := map[string]string{
+		".codex/config.toml":    withOriginalMode(t, pre, ".codex/config.toml", "model = \"o3\"\n[profiles.x]\nfoo = 1\n"),
+		".bashrc":               withOriginalMode(t, pre, ".bashrc", "alias ll='ls -l'\n"),
+		".claude/settings.json": withOriginalMode(t, pre, ".claude/settings.json", "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n"),
+	}
 	out := runScript(t, "uninstall.sh", a)
 	r, err := Paths{Root: b}.Restore(RestoreOpts{})
 	if err != nil || r.UsedBackup {
@@ -593,12 +607,13 @@ func TestPS1RestoreRules(t *testing.T) {
 		".codex/config.toml":    "model_provider = \"jieshangai\"\nmodel = \"o3\"\n\n" + MarkerStart + "\n[model_providers.jieshangai]\n" + MarkerEnd + "\n",
 		".jieshangai/codex.env": "x\n",
 	})
+	wantConfig := withOriginalMode(t, tree(t, root), ".codex/config.toml", "model = \"o3\"\n")
 	out, err = runPS1(t, "uninstall.ps1", root)
 	if err != nil || lastLine(out) != NoBackupMessage {
 		t.Fatalf("ps1 old user: %v %q", err, out)
 	}
 	got := tree(t, root)
-	if len(got) != 1 || got[".codex/config.toml"] != "-rw-r--r--\nmodel = \"o3\"\n" {
+	if len(got) != 1 || got[".codex/config.toml"] != wantConfig {
 		t.Fatalf("ps1 old user tree %q", got)
 	}
 }
