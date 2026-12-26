@@ -77,6 +77,7 @@ jobs:
     outputs:
       source: ${{ steps.build-source.outputs.source }}
       ids: ${{ steps.build-source.outputs.ids }}
+      mac-arm-host: ${{ steps.version.outputs.mac-arm-host }}
     defaults:
       run:
         working-directory: client/desktop
@@ -91,13 +92,21 @@ jobs:
           cache: pnpm
           cache-dependency-path: client/desktop/pnpm-lock.yaml
       - name: Verify synced client version files
+        id: version
         working-directory: .
         run: |
           if [ -f scripts/bump-client-version.mjs ]; then
             node scripts/bump-client-version.mjs --check
           fi
+          ver=$(node -p "require('./client/desktop/package.json').version")
+          # Both Apple Silicon pools timed out without starting a job. Limit
+          # the Intel builder to beta.28 pushes. Other releases use native ARM.
+          host=macos-15
+          if [[ "$GITHUB_EVENT_NAME" == push && "$ver" == 0.2.0-beta.28 ]]; then
+            host=macos-15-intel
+          fi
+          echo "mac-arm-host=$host" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            ver=$(node -p "require('./client/desktop/package.json').version")
             if [ "$GITHUB_REF_NAME" != "client-v${ver}" ]; then
               echo "Tag $GITHUB_REF_NAME does not match client version client-v${ver}" >&2
               exit 1
@@ -155,7 +164,7 @@ jobs:
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             artifact: jieshangai-win-arm64
-          - os: macos-26
+          - os: ${{ needs.renderer.outputs.mac-arm-host }}
             target: aarch64-apple-darwin
             artifact: jieshangai-mac-arm64
           - os: macos-15-intel
@@ -216,7 +225,18 @@ jobs:
         run: pnpm build:engine
       - name: Check and test native bridge
         working-directory: client/desktop/src-tauri
-        run: cargo fmt --check && cargo test --locked
+        run: |
+          cargo fmt --check
+          if [[ "$CARGO_BUILD_TARGET" == aarch64-apple-darwin && "$(uname -m)" == x86_64 ]]; then
+            # Compile the ARM test binaries, then run the same suite on the
+            # host. Restore the ARM engine and metadata before packaging.
+            cargo test --locked --no-run
+            node ../scripts/build-engine.mjs --target x86_64-apple-darwin
+            cargo test --locked --target x86_64-apple-darwin
+            node ../scripts/build-engine.mjs --target "$CARGO_BUILD_TARGET"
+          else
+            cargo test --locked
+          fi
       - name: Build installer
         if: ${{ !inputs.offline }}
         env:
@@ -240,6 +260,16 @@ jobs:
           else
             pnpm build --target ${{ matrix.target }} --config tauri.offline.conf.json
           fi
+      - name: Check architecture of bundled Mac application and engine
+        if: runner.os == 'macOS'
+        run: |
+          arch="${CARGO_BUILD_TARGET%%-*}"
+          if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
+          files=(src-tauri/target/"$CARGO_BUILD_TARGET"/release/bundle/macos/*.app/Contents/MacOS)
+          [[ ${#files[@]} == 1 ]]
+          for name in jieshangai jieshangai-engine; do
+            lipo "${files[0]}/$name" -verify_arch "$arch"
+          done
       - name: Collect stable download filenames
         env:
           DESKTOP_ARTIFACT_NAME: ${{ matrix.artifact }}
