@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,11 +140,23 @@ func (a *App) saveClientAuth(auth string) error {
 func (a *App) blockClientAuthLocked() error {
 	a.clientAuthVal = ""
 	a.clientAuthCached = true
-	if err := removeClientAuth(a.origin); err != nil {
-		_ = writePrivateFile(clientAuthBlockedPath(a.origin), []byte("1\n"))
-		return err
+	if a.origin == "" {
+		return nil
 	}
-	return nil
+	// Windows can report PATH_NOT_FOUND for a child of an unavailable
+	// directory. Record revocation before cleanup even if the old file
+	// appears absent. Only a successful new login can retire this marker.
+	marker := clientAuthBlockedPath(a.origin)
+	info, err := os.Lstat(marker)
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(filepath.Dir(marker), 0o700); err == nil {
+			err = writePrivateFile(marker, []byte("1\n"))
+		}
+	} else if err == nil && !info.Mode().IsRegular() {
+		err = os.ErrPermission
+	}
+	// Still attempt removal if the marker itself could not be persisted.
+	return errors.Join(err, removeClientAuth(a.origin))
 }
 
 func (a *App) clearClientAuth() error {

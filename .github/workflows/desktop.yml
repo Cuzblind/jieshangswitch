@@ -99,10 +99,10 @@ jobs:
             node scripts/bump-client-version.mjs --check
           fi
           ver=$(node -p "require('./client/desktop/package.json').version")
-          # Both Apple Silicon pools timed out without starting a job. Limit
-          # the Intel builder to beta.28 pushes. Other releases use native ARM.
+          # Apple Silicon runners remained queued during the beta.29 build.
+          # Use the beta.28 Intel cross-build path only for this release's pushes.
           host=macos-15
-          if [[ "$GITHUB_EVENT_NAME" == push && "$ver" == 0.2.0-beta.28 ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$ver" == 0.2.0-beta.29 ]]; then
             host=macos-15-intel
           fi
           echo "mac-arm-host=$host" >> "$GITHUB_OUTPUT"

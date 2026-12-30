@@ -108,6 +108,7 @@ try {
       "GatewayGetRecoversFromAttemptTimeout", "GatewayChecksTrackOnlyLatestSafeEndpointResults", "GatewayMutationsNeverRetryOrReplay",
       "DesktopRemoteSkillsCatalogAndInstall",
       "CatalogPermissionIsIndependentOfBalanceOrder", "DesktopFailedAuthorizationSwitchCannotReuseOldAccount",
+      "DesktopMissingAuthDirectoryCannotReviveOldLogin",
       "UncertainClaimReturnsToWebAndNeverReplaysTicket", "RetryWriteNeverClaimsOrInstallsAgain",
       "ChatApprovalBindsOneSendToCurrentPayerAndModel", "StoreLocalFailureDoesNotBlockOtherAppOrSurviveRestart",
       "SkillRestorePreservesEditsAcrossAssistants", "SkillBothCopiesEditedPreservesBoth", "MCPBlankSecretsStayWithOriginalDestination",

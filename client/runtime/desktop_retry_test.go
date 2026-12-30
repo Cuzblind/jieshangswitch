@@ -113,6 +113,43 @@ func TestMalformedNewAuthCannotReusePreviousLogin(t *testing.T) {
 	}
 }
 
+func TestDesktopMissingAuthDirectoryCannotReviveOldLogin(t *testing.T) {
+	for _, reason := range []string{"invalid-replacement", "sign-out"} {
+		t.Run(reason, func(t *testing.T) {
+			a := onboardingApp(t, "codex", func(http.ResponseWriter, *http.Request) bool { return false })
+			if err := a.saveClientAuth("previous"); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Dir(clientAuthPath(a.origin))
+			if err := os.Rename(dir, dir+"-unavailable"); err != nil {
+				t.Fatal(err)
+			}
+			// A missing path and a successful deletion are indistinguishable
+			// to an idempotent remove. Model both without OS-specific errors.
+			if reason == "invalid-replacement" {
+				if !errors.Is(a.saveClientAuth(" "), errAuthWrite) {
+					t.Fatal("malformed login accepted")
+				}
+			} else if err := a.clearClientAuth(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(dir+"-unavailable", dir); err != nil {
+				t.Fatal(err)
+			}
+			restarted := NewDesktop(a.env, "test")
+			if a.hasClientAuth() || restarted.hasClientAuth() {
+				t.Fatal("a temporary missing directory resurrected the previous login")
+			}
+			if err := restarted.saveClientAuth("new-login"); err != nil {
+				t.Fatal(err)
+			}
+			if NewDesktop(a.env, "test").clientAuth() != "new-login" {
+				t.Fatal("a fresh authorization did not replace the previous login")
+			}
+		})
+	}
+}
+
 func TestClaimWithoutLoginOnlyKeepsAuthorizationForOwnTicket(t *testing.T) {
 	for _, tc := range []struct {
 		name, action, authField string
