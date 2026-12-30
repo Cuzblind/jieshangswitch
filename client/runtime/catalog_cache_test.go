@@ -17,6 +17,62 @@ import (
 
 const cacheCatalog = `{"success":true,"data":{"enabled":true,"version":7,"tier":"balanced","models":[{"id":"gpt-cached"}]}}`
 
+func TestCatalogPermissionIsIndependentOfBalanceOrder(t *testing.T) {
+	for _, action := range []string{"disable", "deny", "restore", "outage"} {
+		for _, early := range []bool{true, false} {
+			order := "balance-first"
+			if early {
+				order = "catalog-first"
+			}
+			t.Run(action+"/"+order, func(t *testing.T) {
+				gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/api/install/balance" {
+						io.WriteString(w, `{"success":true,"data":{"balance_cny":"8","tier":"balanced"}}`)
+						return
+					}
+					if r.URL.Path != "/api/install/catalog" {
+						t.Errorf("unexpected %s", r.URL.Path)
+						return
+					}
+					switch action {
+					case "deny":
+						w.WriteHeader(http.StatusForbidden)
+					case "disable":
+						io.WriteString(w, `{"success":true,"data":{"enabled":false}}`)
+					case "outage":
+						w.WriteHeader(http.StatusServiceUnavailable)
+					default:
+						io.WriteString(w, cacheCatalog)
+					}
+				}))
+				defer gw.Close()
+				app, _ := testDesktopApp(t, gw)
+				app.env.Configured = func(agent, _ string) (string, bool) { return fakeKey, agent == "codex" }
+				app.env.FindCLI = func(string) bool { return true }
+				if action == "restore" {
+					writeCatalogCache(gw.URL, "codex", fakeKey, catalogCacheEntry{Withdrawn: true})
+				}
+				load := func() {
+					_, _ = app.loadDesktopCatalogContext(context.Background(), app.reserveDesktopRead("codex", false), fakeKey, false, 1)
+				}
+				if early {
+					load()
+				}
+				app.refreshStatus(true)
+				if !early {
+					load()
+				}
+				denied := action == "disable" || action == "deny"
+				got := app.DesktopState().Statuses[1]
+				err := app.checkLocalLaunch("codex", fakeKey, true)
+				if got.Agent != "codex" || (got.State == "withdrawn") != denied || !denied && got.State != "ok" || (err != nil) != denied {
+					t.Fatalf("card %s, launch %v; denied=%v", got.State, err, denied)
+				}
+			})
+		}
+	}
+}
+
 func TestOfflineCatalogHydratesBeforeGatewayCompletes(t *testing.T) {
 	var offline atomic.Bool
 	started, release := make(chan struct{}), make(chan struct{})
@@ -198,7 +254,7 @@ func TestCatalogDisabledPayloadIgnoresStaleModelProperties(t *testing.T) {
 	}))
 	defer gw.Close()
 	app, _ := testDesktopApp(t, gw)
-	cat, err := app.fetchDesktopCatalog(fakeKey)
+	cat, err := app.fetchDesktopCatalog("codex", fakeKey)
 	if err != nil || cat == nil || cat.Enabled || strings.Contains(cat.DefaultModel, "old-model") || len(cat.Models) != 0 {
 		t.Fatalf("invalid disabled catalog: %+v %v", cat, err)
 	}

@@ -49,6 +49,7 @@ export function validateMcpSaveSize(mcp: McpInput): string | undefined {
     mode: "",
     range: "",
     workDir: "",
+    approval: "",
   });
   if (encoder.encode(request).length > wireLimit) return "MCP 配置保存请求超过 256 KiB，请缩减参数、环境变量或请求头。";
 }

@@ -132,25 +132,14 @@ func TestSkillZipNeverOverwritesExistingFolder(t *testing.T) {
 func TestSkillZipIsCheckedAgainstSkillLimits(t *testing.T) {
 	t.Setenv("RELAY_HOME", t.TempDir())
 	files := map[string]string{"big/SKILL.md": "x"}
-	for i := 0; i <= maxSkillFiles; i++ {
-		files[filepath.ToSlash(filepath.Join("big", "f", strings.Repeat("x", 3)+string(rune('a'+i%26))+strings.Repeat("0", 1)+itoa(i)))] = ""
+	for i := range maxSkillFiles {
+		files["big/files/"+strconv.Itoa(i)] = ""
 	}
 	zipPath := filepath.Join(t.TempDir(), "big.zip")
 	writeZip(t, zipPath, files)
-	if _, err := ImportSkillZip("claude", zipPath); err == nil {
-		t.Fatal("zip over the file limit accepted")
+	if _, err := ImportSkillZip("claude", zipPath); !errors.Is(err, errSkillTooLarge) {
+		t.Fatalf("want file count limit, got %v", err)
 	}
-}
-
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	var b []byte
-	for ; i > 0; i /= 10 {
-		b = append([]byte{byte('0' + i%10)}, b...)
-	}
-	return string(b)
 }
 
 // The engine takes the zip path only from the request field the native picker fills.

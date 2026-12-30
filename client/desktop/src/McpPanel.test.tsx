@@ -341,7 +341,7 @@ it("checks the exact UTF-8 wire limit with JSON escaping and request metadata", 
     ...draft,
     mcp: { ...mcp, url: "", headers: {}, cwd: "" },
     confirm: false, promptId: "", name: "", content: "", skillDir: "", skillZip: "",
-    tier: "", model: "", mode: "", range: "", workDir: "",
+    tier: "", model: "", mode: "", range: "", workDir: "", approval: "",
   };
   const remaining = 256 * 1024 - new TextEncoder().encode(JSON.stringify(request)).length;
   args[63] += '"'.repeat(Math.floor(remaining / 2)) + "x".repeat(remaining % 2);
@@ -380,4 +380,31 @@ it("exports only known CLI arguments and static URL segments in both formats", (
     }
     expect(snippet).toContain("/api/mcp/%3CREDACTED_PATH_SEGMENT%3E");
   }
+});
+
+it("refuses to carry masked values to a new command and accepts replacement values", async () => {
+  const run = vi.fn().mockResolvedValue(true);
+  render(<McpPanel agent="codex" servers={[servers[0]]} busy={false} run={run} />);
+  await userEvent.click(screen.getByRole("button", { name: /编辑.*filesystem/ }));
+  fireEvent.change(screen.getByDisplayValue("npx"), { target: { value: "new-command" } });
+  await userEvent.click(screen.getByRole("button", { name: "保存" }));
+  expect(run).not.toHaveBeenCalled();
+  expect(screen.getByText(/请重新填写环境变量/)).toBeVisible();
+  fireEvent.change(screen.getByDisplayValue("TOKEN="), { target: { value: "TOKEN=new-key" } });
+  await userEvent.click(screen.getByRole("button", { name: "保存" }));
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it("loads complete arguments on demand and refuses an unrelated or missing detail", async () => {
+  const run = vi.fn().mockResolvedValue(true);
+  const readDetail = vi.fn().mockResolvedValueOnce({ ...servers[0], id: "stale" }).mockResolvedValueOnce(servers[0]);
+  const rows = [{ id: "m-1", name: "filesystem", type: "stdio", enabled: true, summaryOnly: true } as const];
+  render(<McpPanel agent="codex" servers={rows} busy={false} run={run} readDetail={readDetail} />);
+  await userEvent.click(screen.getByRole("button", { name: /编辑.*filesystem/ }));
+  expect(await screen.findByText(/未能读取完整配置/)).toBeVisible();
+  expect(screen.queryByDisplayValue("npx")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: /编辑.*filesystem/ }));
+  expect(await screen.findByDisplayValue("npx")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "保存" }));
+  expect(run).toHaveBeenCalledWith("mcp-save", { mcp: { id: "m-1", name: "filesystem", type: "stdio", command: "npx", args: ["-y", "fs"], env: { TOKEN: "" } } });
 });

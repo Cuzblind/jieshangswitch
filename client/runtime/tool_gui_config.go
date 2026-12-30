@@ -44,6 +44,7 @@ func (*guiSwitchRequest) Error() string {
 
 type guiFileBackup struct {
 	Existed         bool   `json:"existed"`
+	Edited          bool   `json:"edited,omitempty"`
 	Data            []byte `json:"data,omitempty"`
 	Applied         []byte `json:"applied,omitempty"`
 	CredentialScope string `json:"credential_scope,omitempty"`
@@ -375,6 +376,11 @@ func configureDesktopProfile(agent, origin, secret string, cat *DesktopCatalogPa
 	if e == nil {
 		for path, applied := range changes {
 			saved := backups[path]
+			// Updating the model receipt must not silently adopt unrelated
+			// edits that will be replaced when the original file is restored.
+			if prev := previous[path]; prev.Existed && len(saved.Applied) > 0 && guiHasEdits(path, prev.Data, saved) {
+				saved.Edited = true
+			}
 			saved.Applied = applied
 			if path == profilePath {
 				saved.CredentialScope = desktopCredentialScope(origin, secret)
@@ -718,29 +724,34 @@ func desktopGUIEdited() bool {
 	}
 	for p, b := range backups {
 		current, e := os.ReadFile(p)
-		if e != nil {
-			return true
-		}
-		if bytes.Equal(current, b.Applied) {
-			continue
-		}
-		var actual, applied map[string]any
-		if json.Unmarshal(current, &actual) != nil || json.Unmarshal(b.Applied, &applied) != nil {
-			return true
-		}
-		if filepath.Base(p) == desktopProfileID+".json" {
-			key, _ := applied[guiKey].(string)
-			origin, _ := applied[guiOrigin].(string)
-			if !isSealedGUIKey(key) && matchesGUIKey(actual, origin, key, b) {
-				actual[guiKey] = key
-			}
-		}
-		if !reflect.DeepEqual(actual, applied) {
+		if e != nil || guiHasEdits(p, current, b) {
 			return true
 		}
 	}
 	return false
 }
+
+func guiHasEdits(path string, current []byte, b guiFileBackup) bool {
+	if b.Existed && bytes.Equal(current, b.Data) {
+		return false
+	}
+	if b.Edited || bytes.Equal(current, b.Applied) {
+		return b.Edited
+	}
+	var actual, applied map[string]any
+	if json.Unmarshal(current, &actual) != nil || json.Unmarshal(b.Applied, &applied) != nil {
+		return true
+	}
+	if filepath.Base(path) == desktopProfileID+".json" {
+		key, _ := applied[guiKey].(string)
+		origin, _ := applied[guiOrigin].(string)
+		if !isSealedGUIKey(key) && matchesGUIKey(actual, origin, key, b) {
+			actual[guiKey] = key
+		}
+	}
+	return !reflect.DeepEqual(actual, applied)
+}
+
 func restoreDesktopGUI() error {
 	guiConfigMu.Lock()
 	defer guiConfigMu.Unlock()
@@ -748,7 +759,29 @@ func restoreDesktopGUI() error {
 	if e != nil {
 		return e
 	}
+	// Save all changed files before replacing any. This covers both scoped
+	// restore and sign-out, and keeps credential-bearing copies private.
+	current := make(map[string]guiFileBackup, len(backups))
 	for p, b := range backups {
+		data, err := os.ReadFile(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		current[p] = guiFileBackup{Existed: true, Data: data}
+		if guiHasEdits(p, data, b) {
+			copyPath := filepath.Join(paths().Dir(), filepath.Base(p)+".recovery."+randHex(8))
+			if err := writePrivateFile(copyPath, data); err != nil {
+				return err
+			}
+		}
+	}
+	for p, b := range backups {
+		if !guiSnapshotUnchanged(p, current[p]) {
+			return errGUIChanged
+		}
 		if b.Existed {
 			if e = os.MkdirAll(filepath.Dir(p), 0700); e != nil {
 				return e

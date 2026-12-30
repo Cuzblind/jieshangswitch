@@ -4,7 +4,6 @@ import { DropdownContent, DropdownLabel, DropdownMenu, DropdownSeparator, Dropdo
 import { MenuItem } from "@/components/ui/menu-item";
 import { Switch } from "@/components/ui/switch";
 import type { TrayPrefs } from "@/lib/tray";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { FluidHoverHighlight } from "@/components/fluid-hover-highlight";

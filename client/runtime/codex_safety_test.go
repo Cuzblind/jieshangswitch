@@ -11,6 +11,31 @@ import (
 	"jieshangai/client/core"
 )
 
+func TestChildProcessesDoNotInheritStaleLaunchCredentials(t *testing.T) {
+	for _, key := range []string{"jieshangai_codex_key", "JIESHANGAI_CLI_ENTRY", "JIESHANGAI_CLI_FILE", "JIESHANGAI_WORKDIR", "psmodulepath"} {
+		t.Setenv(key, "previous-launch")
+	}
+	t.Setenv("KEEP_USER_SETTING", "ok")
+	for _, extra := range [][]string{nil, {"JIESHANGAI_CODEX_KEY=current-login"}} {
+		count := 0
+		kept := false
+		for _, kv := range cmdEnv(extra...) {
+			if strings.HasSuffix(kv, "=previous-launch") {
+				t.Fatal("inherited a stale launch override")
+			}
+			if kv == "JIESHANGAI_CODEX_KEY=current-login" {
+				count++
+			}
+			if kv == "KEEP_USER_SETTING=ok" {
+				kept = true
+			}
+		}
+		if count != len(extra) || !kept {
+			t.Fatal("lost an explicit credential or user setting")
+		}
+	}
+}
+
 func TestExternalCLIAndOfflineBuildDoNotChangeUserPath(t *testing.T) {
 	for _, isolated := range []bool{false, true} {
 		root := t.TempDir()

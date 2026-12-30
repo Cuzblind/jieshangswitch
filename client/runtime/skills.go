@@ -1,6 +1,8 @@
 package clientruntime
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,6 +110,10 @@ func skillFiles(dir string) string {
 }
 
 func loadSkills() ([]Skill, error) {
+	if !plainClaudePath(homeDir(), skillIndexPath(), false, runtimeLink) ||
+		!plainClaudePath(homeDir(), filepath.Join(skillRoot(), "files"), true, runtimeLink) {
+		return nil, errSkillStorage
+	}
 	data, err := os.ReadFile(skillIndexPath())
 	if os.IsNotExist(err) {
 		return []Skill{}, nil
@@ -118,6 +124,11 @@ func loadSkills() ([]Skill, error) {
 	var list []Skill
 	if err := json.Unmarshal(data, &list); err != nil {
 		return nil, errors.New("Skills 记录已损坏，原文件未改动")
+	}
+	for _, s := range list {
+		if skillDirProblem(s.Dir) != "" {
+			return nil, errors.New("Skills 目录记录无效，原文件未改动")
+		}
 	}
 	return list, nil
 }
@@ -444,6 +455,9 @@ func registerSkill(agent, dir, source string) error {
 	if err := os.MkdirAll(filepath.Join(skillRoot(), "files"), 0o700); err != nil {
 		return err
 	}
+	if err := forgetSkillBase(agent, dir); err != nil {
+		return err
+	}
 	if err := os.RemoveAll(skillFiles(dir)); err != nil {
 		return err
 	}
@@ -487,19 +501,120 @@ func SetSkillEnabled(agent, dir string, on bool) ([]Skill, error) {
 		if err := os.MkdirAll(agentDir, 0o755); err != nil {
 			return nil, err
 		}
+		if err := forgetSkillBase(agent, dir); err != nil {
+			return nil, err
+		}
 		if err := placeSkill(skillFiles(dir), filepath.Join(agentDir, dir), skillEnabled); err != nil {
 			return nil, errors.New("没能启用这个 Skill：" + err.Error())
 		}
 	case !on && enabled:
-		if err := disableSkill(agentDir, dir); err != nil {
+		if err := disableSkill(agent, agentDir, dir); err != nil {
 			return nil, err
 		}
 	}
 	return listSkills(agent)
 }
 
+// A live copy normally matches the shared folder. If the other assistant
+// publishes edits first, remember the pre-edit content across restarts.
+// Keep the existing marker format compatible with installed clients.
+func skillBase(agent, dir string) string {
+	return filepath.Join(skillRoot(), "bases", agent, dir)
+}
+
+var errSkillStorage = errors.New("Skills 存储路径或记录异常，已保留原文件")
+
+// Only manage a regular file containing our fixed-length fingerprint.
+func readSkillBase(agent, dir string) (string, error) {
+	path := skillBase(agent, dir)
+	if !plainClaudePath(homeDir(), path, false, runtimeLink) {
+		return "", errSkillStorage
+	}
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	const size = sha256.Size * 2
+	raw, err := io.ReadAll(io.LimitReader(f, size+1))
+	if err != nil || len(raw) != size {
+		return "", errSkillStorage
+	}
+	if _, err := hex.DecodeString(string(raw)); err != nil {
+		return "", errSkillStorage
+	}
+	return string(raw), nil
+}
+
+func forgetSkillBase(agent, dir string) error {
+	if hash, err := readSkillBase(agent, dir); err != nil || hash == "" {
+		return err
+	}
+	if err := os.Remove(skillBase(agent, dir)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func skillFingerprint(root string) (string, error) {
+	h := sha256.New()
+	files, bytes := 0, int64(0)
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if rel == skillMarker && !entry.IsDir() {
+			return nil
+		}
+		if entry.IsDir() {
+			fmt.Fprintf(h, "d%q\n", filepath.ToSlash(rel))
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("Skill 含链接或特殊文件，原目录已保留")
+		}
+		files++
+		bytes += info.Size()
+		if files > maxSkillFiles || bytes > maxSkillBytes {
+			return errSkillTooLarge
+		}
+		fmt.Fprintf(h, "f%q %d %d\n", filepath.ToSlash(rel), info.Mode().Perm()|0200, info.Size())
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil || !os.SameFile(st, info) {
+			return errSkillChanged
+		}
+		n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
+		if err != nil {
+			return err
+		}
+		if n != info.Size() {
+			return errSkillChanged
+		}
+		return nil
+	})
+	return fmt.Sprintf("%x", h.Sum(nil)), err
+}
+
+var errSkillChanged = errors.New("Skill 文件在复制期间发生了变化，请重试")
+
 // disableSkill keeps hand edits made in the assistant's copy, then removes it.
-func disableSkill(agentDir, dir string) error {
+func disableSkill(agent, agentDir, dir string) error {
 	live := filepath.Join(agentDir, dir)
 	canonical := skillFiles(dir)
 	if err := os.MkdirAll(filepath.Dir(canonical), 0o700); err != nil {
@@ -522,7 +637,74 @@ func disableSkill(agentDir, dir string) error {
 	if !isSkillFolder(fresh) {
 		return errors.New("没能保存 Skill 的修改：缺少有效的 SKILL.md")
 	}
+	edited, err := skillFingerprint(fresh)
+	if err != nil {
+		return err
+	}
+	current, err := skillFingerprint(canonical)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if os.IsNotExist(err) {
+		current = ""
+	}
+	base, err := readSkillBase(agent, dir)
+	if err != nil {
+		return err
+	}
+	other := "codex"
+	if agent == "codex" {
+		other = "claude"
+	}
+	// Compare the source again before removing it. A skipped symlink or a
+	// concurrent edit must never disappear with the staged copy.
+	removeLive := func() error {
+		actual, err := skillFingerprint(live)
+		if err != nil {
+			return err
+		}
+		if actual != edited || !hasMarker(live) {
+			return errSkillChanged
+		}
+		if err := os.RemoveAll(live); err != nil {
+			return errors.New("没能停用这个 Skill，请关闭正在使用它的程序后再试")
+		}
+		return nil
+	}
+	if current != "" && (edited == current || edited == base) {
+		return removeLive()
+	}
+	otherDir, _ := skillAgentDir(other)
+	if on, _ := skillState(otherDir, dir); on && current != "" {
+		otherBase := skillBase(other, dir)
+		if hash, err := readSkillBase(other, dir); err != nil {
+			return err
+		} else if hash == "" {
+			if err := os.MkdirAll(filepath.Dir(otherBase), 0700); err != nil {
+				return err
+			}
+			if err := writePrivateFile(otherBase, []byte(current)); err != nil {
+				return err
+			}
+		}
+	}
 	old := filepath.Join(stage, "old")
+	if base != "" && current != "" && base != current {
+		// Both branches changed. Keep the earlier edit outside the disposable
+		// staging directory, even when this is part of a full restore.
+		recovery := filepath.Join(skillRoot(), "recovery")
+		if !plainClaudePath(homeDir(), recovery, true, runtimeLink) {
+			return errSkillStorage
+		}
+		if err := os.MkdirAll(recovery, 0700); err != nil {
+			return err
+		}
+		saved, err := os.MkdirTemp(recovery, other+"-")
+		if err != nil {
+			return err
+		}
+		old = filepath.Join(saved, dir)
+	}
 	hadOld := true
 	if err := os.Rename(canonical, old); os.IsNotExist(err) {
 		hadOld = false
@@ -538,10 +720,7 @@ func disableSkill(agentDir, dir string) error {
 		}
 		return err
 	}
-	if err := os.RemoveAll(live); err != nil {
-		return errors.New("没能停用这个 Skill，请关闭正在使用它的程序后再试")
-	}
-	return nil
+	return removeLive()
 }
 
 // DeleteSkill refuses while the skill is still enabled for either assistant.
@@ -589,7 +768,7 @@ func clearSkills() error {
 			if s.Source == "" && s.Origin == agent && skillMarkerKind(live) == skillImported {
 				err = os.Remove(filepath.Join(live, skillMarker))
 			} else {
-				err = disableSkill(agentDir, s.Dir)
+				err = disableSkill(agent, agentDir, s.Dir)
 			}
 			if err != nil {
 				return err

@@ -32,6 +32,28 @@ export function serializePromptLibrary(agent: Agent, prompts: Prompt[]): string 
   return JSON.stringify({ schemaVersion: 1, agent, exportedAt: new Date().toISOString(), prompts }, null, 2);
 }
 
+// A file edited outside the client can be larger than one editable prompt.
+// Only split on an explicit export. Keep the source and line endings intact.
+export function splitPromptLibrary(prompts: Prompt[]): Prompt[] {
+  return prompts.flatMap((prompt) => {
+    const bytes = encoder.encode(prompt.content);
+    if (bytes.length <= PROMPT_MAX_BYTES) return [prompt];
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
+    const parts: string[] = [];
+    for (let start = 0; start < bytes.length;) {
+      let end = Math.min(bytes.length, start + PROMPT_MAX_BYTES);
+      while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+      parts.push(decoder.decode(bytes.subarray(start, end)));
+      start = end;
+    }
+    return parts.map((content, index) => {
+      const suffix = `（${index + 1}/${parts.length}）`;
+      const name = Array.from(prompt.name).slice(0, PROMPT_MAX_NAME_LENGTH - suffix.length).join("") + suffix;
+      return { ...prompt, id: `${prompt.id}-${index + 1}`, name, content, enabled: false };
+    });
+  });
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -55,7 +77,7 @@ export function parsePromptLibrary(json: string): PromptImportEntry[] {
     if (nameError) return { row, name, error: nameError };
     if (typeof item.content !== "string") return { row, name, error: "内容必须是文本" };
     if (encoder.encode(item.content).length > PROMPT_MAX_BYTES) {
-      return { row, name, error: "内容超过 32 KiB" };
+      return { row, name, error: "内容超过 32 KiB，请先在原助手选择「分段导出 JSON」" };
     }
     // The source assistant, ID and enabled flag are metadata. The destination creates fresh drafts.
     return { row, draft: { name, content: item.content } };

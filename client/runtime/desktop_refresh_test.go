@@ -162,7 +162,10 @@ func TestRefreshSamplesCLIOncePerAssistant(t *testing.T) {
 	defer gw.Close()
 	a, _ := testDesktopApp(t, gw)
 	calls := map[string]int{}
+	var mu sync.Mutex
 	a.env.FindCLI = func(agent string) bool {
+		mu.Lock()
+		defer mu.Unlock()
 		calls[agent]++
 		return calls[agent] > 1
 	}

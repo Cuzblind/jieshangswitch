@@ -90,11 +90,11 @@ func TestMCPHeadersAreMaskedAndKept(t *testing.T) {
 			}
 		}
 	}
-	if _, err := SaveMCP("claude", MCPServer{ID: id, Name: "api", Type: "sse", URL: "https://mcp.example.com/sse", Headers: map[string]string{"Authorization": ""}}); err != nil {
+	if _, err := SaveMCP("claude", MCPServer{ID: id, Name: "renamed", Type: "http", URL: "https://mcp.example.com/mcp", Headers: map[string]string{"Authorization": ""}}); err != nil {
 		t.Fatal(err)
 	}
-	api := readJSON(t, claudeJSONPath())["mcpServers"].(map[string]any)["api"].(map[string]any)
-	if api["type"] != "sse" || api["headers"].(map[string]any)["Authorization"] != "Bearer secret" {
+	api := readJSON(t, claudeJSONPath())["mcpServers"].(map[string]any)["renamed"].(map[string]any)
+	if api["type"] != "http" || api["headers"].(map[string]any)["Authorization"] != "Bearer secret" {
 		t.Fatalf("edit lost the header or type: %v", api)
 	}
 }
@@ -127,4 +127,97 @@ func TestMCPNetworkTransportsRequireHTTPHost(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestMCPBlankSecretsStayWithOriginalDestination(t *testing.T) {
+	for _, agent := range []string{"claude", "codex"} {
+		for _, field := range []string{"type", "url", "command", "args", "cwd"} {
+			t.Run(agent+"/"+field, func(t *testing.T) {
+				t.Setenv("RELAY_HOME", t.TempDir())
+				server := MCPServer{Name: "local", Type: "stdio", Command: "node", Args: []string{"main"}, Env: map[string]string{"TOKEN": "old-value"}}
+				path := claudeJSONPath()
+				if agent == "codex" {
+					path = codexConfigPath()
+				}
+				remote := field == "type" || field == "url"
+				if remote {
+					server = MCPServer{Name: "api", Type: "http", URL: "https://one.example/path", Headers: map[string]string{"Authorization": "old-value"}}
+				}
+				edit := maskMCP(enableMCP(t, agent, server))[0]
+				original, _ := os.ReadFile(path)
+				registry, _ := os.ReadFile(mcpStore(agent))
+				switch field {
+				case "type":
+					edit.Type = "sse"
+				case "url":
+					edit.URL = "https://two.example/path"
+				case "command":
+					edit.Command = "python"
+				case "args":
+					edit.Args = []string{"other"}
+				case "cwd":
+					edit.Cwd = "other"
+				}
+				if _, err := SaveMCP(agent, edit); err == nil || !strings.Contains(err.Error(), "重新填写") || strings.Contains(err.Error(), "old-value") {
+					t.Fatalf("secret forwarded to changed destination: %v", err)
+				}
+				assertRuntimeFile(t, path, string(original))
+				assertRuntimeFile(t, mcpStore(agent), string(registry))
+				if remote {
+					edit.Headers["Authorization"] = "new-value"
+				} else {
+					edit.Env["TOKEN"] = "new-value"
+				}
+				if _, err := SaveMCP(agent, edit); err != nil {
+					t.Fatal(err)
+				}
+				live, _ := os.ReadFile(path)
+				if strings.Contains(string(live), "old-value") || !strings.Contains(string(live), "new-value") {
+					t.Fatal("wrong projected secret")
+				}
+			})
+		}
+	}
+}
+
+func TestCodexManualMCPChangesSurviveOtherActionsAndRestore(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	one := enableMCP(t, "codex", MCPServer{Name: "one", Type: "stdio", Command: "node", Env: map[string]string{"K": "stored"}})[0]
+	two := enableMCP(t, "codex", MCPServer{Name: "two", Type: "stdio", Command: "node"})[1]
+	config, _ := os.ReadFile(codexConfigPath())
+	manual := "# keep me\nK = \"manual\"\n[mcp_servers.extra]\ncommand = \"extra\"\n"
+	edited := strings.Replace(string(config), "K = \"stored\"\n", manual, 1)
+	writeHardeningFixture(t, codexConfigPath(), edited)
+	list, err := ListMCP("codex")
+	if err != nil || len(list) != 3 || !list[0].Conflict || list[0].Enabled || !list[1].Enabled || !list[2].External {
+		t.Fatalf("missed foreign edit: %v", err)
+	}
+	if _, err := SetMCPEnabled("codex", one.ID, true); err == nil {
+		t.Fatal("overwrote user config")
+	}
+	assertRuntimeFile(t, codexConfigPath(), edited)
+	if _, err = SetMCPEnabled("codex", two.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"two", "three", "four"} {
+		if name == "two" {
+			_, err = SetMCPEnabled("codex", two.ID, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		enableMCP(t, "codex", MCPServer{Name: name, Type: "stdio", Command: "custom"})
+	}
+	if err = clearMCP(); err != nil {
+		t.Fatal(err)
+	}
+	live, _ := os.ReadFile(codexConfigPath())
+	if !strings.Contains(string(live), manual) || strings.Contains(string(live), mcpBlockStart) || strings.Contains(string(live), "mcp_servers.two") || strings.Contains(string(live), "custom") {
+		t.Fatalf("wrong cleanup: %q", live)
+	}
+	if err = clearMCP(); err != nil {
+		t.Fatal(err)
+	}
+	assertRuntimeFile(t, codexConfigPath(), string(live))
 }

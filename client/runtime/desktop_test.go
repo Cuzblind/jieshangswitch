@@ -98,6 +98,56 @@ func TestDesktopRepairAndGlobalRestoreMigrateExistingFiles(t *testing.T) {
 	}
 }
 
+func TestDesktopFailedAuthorizationSwitchCannotReuseOldAccount(t *testing.T) {
+	g := &fakeGW{models: 200, clientAuth: "other-account"}
+	gw := httptest.NewServer(g.handler())
+	defer gw.Close()
+	a, _ := testDesktopApp(t, gw)
+	a.saveClientAuth(fakeClientAuth)
+	if err := a.env.Write("claude", gw.URL, fakeKey); err != nil {
+		t.Fatal(err)
+	}
+	if a.clientAuth() != fakeClientAuth {
+		t.Fatal("missing original auth")
+	}
+	dir := filepath.Dir(clientAuthPath(gw.URL))
+	if err := os.Rename(dir, dir+"-locked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("busy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DesktopAction(DesktopRequest{Action: "connect-ticket", Agent: "codex", Ticket: "goodticket123"}); err != nil {
+		t.Fatal(err)
+	}
+	if v := a.getView(); v.Screen != "error" || v.Action != "open-web" || !strings.Contains(v.Line, "授权") {
+		t.Fatalf("credential persistence failed silently: %+v", v)
+	}
+	if a.hasClientAuth() || a.configuredDesktopSecret("codex") != "" || a.configuredDesktopSecret("claude") != fakeKey {
+		t.Fatal("mixed accounts or lost the existing setup")
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir+"-locked", dir); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewDesktop(a.env, "test")
+	if _, err := restarted.issueClientTicket("codex"); !errors.Is(err, errExpired) {
+		t.Fatal("reused previous login after restart", err)
+	}
+	g.mu.Lock()
+	calls := g.clientCalls
+	g.mu.Unlock()
+	if calls != 0 {
+		t.Fatal("sent old credentials to obtain a new ticket")
+	}
+	restarted.saveClientAuth("other-account")
+	if NewDesktop(a.env, "test").clientAuth() != "other-account" {
+		t.Fatal("reauthorization did not recover")
+	}
+}
+
 func TestDesktopRepairOfflineKeepsAuthAndDoesNotRotateToken(t *testing.T) {
 	g := &fakeGW{models: 502}
 	gw := httptest.NewServer(g.handler())

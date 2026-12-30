@@ -370,7 +370,8 @@ describe("review regressions", () => {
   const solidButtons = () => screen.getAllByRole("button").filter(b => b.getAttribute("data-variant") === "primary");
 
   it("asks for the paying account of the assistant being tested, not the wallet on screen", async () => {
-    const state = ok();
+    const state = ok({ catalogs: { codex: { enabled: true, agent:"codex", tier:"balanced", version:1, default_model:"gpt", models:[{id:"gpt"}] } } });
+    state.statuses[1].testProof="codex-approval";
     state.statuses[0] = { ...state.statuses[0], workspaceLabel: "个人账户", accountLabel: "a***@example.com" };
     state.statuses[1] = { ...state.statuses[1], workspaceLabel: "研发团队", accountLabel: "b***@example.com",
       tier: "balanced", tiers: [{ name: "balanced", label: "均衡" }] };
@@ -394,7 +395,8 @@ describe("review regressions", () => {
   it("invalidates a paid test confirmation when only that assistant's payer changes", async () => {
     let publish!: (next: DesktopState) => void;
     api.subscribe.mockImplementation(async (callback) => { publish = callback; return () => {}; });
-    const state = ok();
+    const state = ok({ catalogs: { codex: { enabled: true, agent:"codex", tier:"balanced", version:1, default_model:"gpt", models:[{id:"gpt"}] } } });
+    state.statuses[1].testProof="codex-approval";
     state.statuses[1] = { ...state.statuses[1], workspaceLabel: "研发团队", accountLabel: "b***@example.com" };
     api.state.mockResolvedValue(state);
     render(<App />);

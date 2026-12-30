@@ -70,7 +70,7 @@ func TestClaudeMCPKeepsOtherFieldsAndUserServers(t *testing.T) {
 		}
 	}
 	// Editing with a blank env value keeps the stored secret.
-	if _, err := SaveMCP("claude", MCPServer{ID: id, Name: "fs", Type: "stdio", Command: "npx", Args: []string{"-y"}, Env: map[string]string{"TOKEN": ""}}); err != nil {
+	if _, err := SaveMCP("claude", MCPServer{ID: id, Name: "fs", Type: "stdio", Command: "npx", Args: []string{"-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\a b"}, Env: map[string]string{"TOKEN": ""}}); err != nil {
 		t.Fatal(err)
 	}
 	servers = readJSON(t, claudeJSONPath())["mcpServers"].(map[string]any)

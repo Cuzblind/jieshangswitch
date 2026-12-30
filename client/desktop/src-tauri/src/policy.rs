@@ -13,6 +13,7 @@ pub enum Action {
     BalanceRefresh,
     Home,
     Connect,
+    ResumeWrite,
     Install,
     InstallSuite,
     UpdateTool,
@@ -75,6 +76,7 @@ impl Action {
             Self::BalanceRefresh => "balance-refresh",
             Self::Home => "home",
             Self::Connect => "connect",
+            Self::ResumeWrite => "resume-write",
             Self::Install => "install",
             Self::InstallSuite => "install-suite",
             Self::UpdateTool => "update-tool",
@@ -138,6 +140,7 @@ impl Action {
         matches!(
             self,
             Self::Connect
+                | Self::ResumeWrite
                 | Self::Install
                 | Self::InstallSuite
                 | Self::UpdateTool

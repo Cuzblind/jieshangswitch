@@ -3,9 +3,7 @@
 package main
 
 import (
-	"os/exec"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/ebitengine/purego"
@@ -18,14 +16,6 @@ import (
 // default browser; clicking the Dock icon again reopens it.
 
 func init() { runtime.LockOSThread() } // AppKit must own the main thread
-
-func osLabel() string {
-	out, err := exec.Command("/usr/bin/sw_vers", "-productVersion").Output()
-	if err != nil {
-		return "macOS"
-	}
-	return "macOS " + strings.TrimSpace(string(out))
-}
 
 func platformPrepare() {} // URL scheme comes from Info.plist; LaunchServices registers it
 

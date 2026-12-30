@@ -270,7 +270,7 @@ func TestDesktopNativeCatalogUsesOvertakingEmptyAuthorization(t *testing.T) {
 						_, _ = io.WriteString(w, `{"success":true,"data":{"enabled":true,"tier":"balanced","models":[]}}`)
 					}
 				case "/api/install/balance":
-					_, _ = io.WriteString(w, `{"success":true,"data":{"tier":"balanced","balance_cny":"12"}}`)
+					_, _ = io.WriteString(w, `{"success":true,"data":{"tier":"balanced","balance_cny":"12","account_label":"m***@example.com"}}`)
 				case "/v1/models":
 					_, _ = io.WriteString(w, `{"data":[{"id":"test-model"}]}`)
 				case "/v1/responses":
@@ -289,10 +289,20 @@ func TestDesktopNativeCatalogUsesOvertakingEmptyAuthorization(t *testing.T) {
 			if err := app.loadDesktopCatalog("codex", fakeKey, true); err != nil {
 				t.Fatal(err)
 			}
+			app.refreshStatus(true)
+			snapshot := app.DesktopState()
+			approval := snapshot.Statuses[1].TestProof
+			if approval == "" {
+				t.Fatal("no confirmation for original catalog")
+			}
 			done := make(chan error, 1)
 			go func() { done <- app.loadDesktopCatalog("codex", fakeKey, true) }()
 			waitDesktopRead(t, started)
-			err := app.DesktopAction(DesktopRequest{Action: action, Agent: "codex"})
+			req := DesktopRequest{Action: action, Agent: "codex"}
+			if action == "test-chat" {
+				req.Confirm, req.Approval = true, approval
+			}
+			err := app.DesktopAction(req)
 			if action == "test-chat" && (err == nil || !strings.Contains(err.Error(), "暂无授权模型")) ||
 				action == "refresh" && err != nil {
 				t.Fatalf("%s with empty authorization: %v", action, err)

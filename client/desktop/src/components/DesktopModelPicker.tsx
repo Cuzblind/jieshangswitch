@@ -72,7 +72,7 @@ export function DesktopModelPicker({
   const selected = models.find((m) => m.id === catalog.desktop_model);
   // Choose only from this tier's desktop-compatible, visible models. An existing
   // choice or pending write belongs to the user, even if the catalog has changed.
-  const candidates = models.filter((model) => model.visibility !== "hide");
+  const candidates = models.filter((model) => model.visibility !== "hide" && !versionGap(tool, model, "gui"));
   const recommended = !catalog.desktop_model && !catalog.gui_model_pending && !feedback
     ? candidates.find((model) => model.id === catalog.default_model)
       ?? candidates.find((model) => model.id === catalog.claude_slots?.sonnet)

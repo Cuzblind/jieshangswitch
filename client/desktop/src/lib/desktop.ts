@@ -11,6 +11,7 @@ export type Action =
   | "balance-refresh"
   | "home"
   | "connect"
+  | "resume-write"
   | "install"
   | "install-suite"
   | "update-tool"
@@ -82,6 +83,7 @@ export interface McpServer {
   enabled: boolean;
   conflict?: boolean;
   external?: boolean;
+  summaryOnly?: boolean;
 }
 export interface Skill {
   dir: string;
@@ -126,12 +128,15 @@ export interface RemoteSkillItem {
   updated_at: number;
 }
 export interface RemoteSkillsCatalog {
+  agent?: Agent;
+  accountAgent?: Agent;
   categories: RemoteSkillCategory[];
   items: RemoteSkillItem[];
   entitlement: RemoteSkillEntitlement;
 }
 export type McpInput = Pick<McpServer, "id" | "name" | "type" | "command" | "args" | "env" | "cwd" | "url" | "headers">;
 export interface View {
+  resumeId?: string;
   claudeLaunch?: "checking" | "loaded" | "unknown" | "failed";
   screen: string;
   agent?: Agent;
@@ -157,6 +162,7 @@ export interface TierOption {
   discount?: string;
 }
 export interface Assistant {
+  testProof?: string;
   accountLabel?: string;
   workspaceLabel?: string;
   balanceText?: string;
@@ -359,6 +365,8 @@ export interface DesktopState {
   toolUpdates?: { checking: boolean; error?: string; checkedAt?: string };
   prompts?: Partial<Record<Agent, Prompt[]>>;
   mcp?: Partial<Record<Agent, McpServer[]>>;
+  mcpUnavailable?: boolean;
+  skillsUnavailable?: boolean;
   skills?: Partial<Record<Agent, Skill[]>>;
   skillCatalog?: RemoteSkillsCatalog;
 }
@@ -376,8 +384,8 @@ export function desktopWalletIdentity(state?: DesktopState): string {
 }
 export const desktopState = () => invoke<DesktopState>("desktop_state");
 export type UpdateMode = "cli" | "gui" | "guide-cli" | "guide-gui";
-export const desktopAction = (action: Action, agent?: Agent, confirm = false, mode?: UpdateMode | "runtime") =>
-  invoke<DesktopState>("desktop_action", { action, agent, confirm, ...(mode ? { mode } : {}) });
+export const desktopAction = (action: Action, agent?: Agent, confirm = false, mode?: UpdateMode | "runtime", approval?: string) =>
+  invoke<DesktopState>("desktop_action", { action, agent, confirm, ...(mode ? { mode } : {}), ...(approval ? { approval } : {}) });
 export const onDesktopState = (callback: (state: DesktopState) => void) =>
   listen<DesktopState>("desktop_progress", ({ payload }) => callback(payload));
 export interface AppUpdate {
@@ -413,6 +421,9 @@ export const desktopMcpAction = (
   agent: Agent,
   args: { promptId?: string; mcp?: McpInput } = {},
 ) => invoke<DesktopState>("desktop_action", { action, agent, confirm: false, ...args });
+
+export const desktopMcpDetail = (agent: Agent, promptId: string) =>
+  invoke<McpServer>("desktop_action", { action: "mcp-list", agent, confirm: false, promptId });
 
 export const desktopSkillAction = (
   action: Extract<Action, `skill${string}`>,
@@ -489,6 +500,7 @@ export function formatToolUpdateTarget(tool: {
 export function viewAction(action?: string): Action {
   switch (action) {
     case "connect":
+    case "resume-write":
     case "switch-account":
     case "home":
     case "open-web":

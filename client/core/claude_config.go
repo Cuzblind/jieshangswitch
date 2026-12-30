@@ -30,7 +30,7 @@ func claudeEnv(data *jsonObject) *jsonObject {
 func (p Paths) CheckClaudeSettings() error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	if _, err := p.loadManifest(); err != nil {
+	if _, err := p.loadManifestFor("claude"); err != nil {
 		return err
 	}
 	path, err := resolveManagedPath(p.Root, claudeKey)

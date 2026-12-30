@@ -93,12 +93,14 @@ type cachedCard struct {
 }
 
 type toolDownloader struct {
-	client *http.Client
-	cache  string
-	allow  func(string) bool
-	locks  sync.Map
-	slots  chan struct{}
-	fresh  sync.Map // cache-file path -> cachedCard
+	client    *http.Client
+	cache     string
+	allow     func(string) bool
+	versionMu sync.Mutex
+	versions  map[msixProbeKey]msixProbe
+	locks     sync.Map
+	slots     chan struct{}
+	fresh     sync.Map // cache-file path -> cachedCard
 }
 
 func (d *toolDownloader) metadata(ctx context.Context, raw string, target any) error {

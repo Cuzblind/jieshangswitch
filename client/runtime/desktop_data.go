@@ -17,6 +17,8 @@ type desktopRead struct {
 type desktopCatalogResult struct {
 	read    desktopRead
 	catalog *DesktopCatalogPayload
+	// A tier change also drops the payload, but is not a denial.
+	withdrawn bool
 }
 
 func (a *App) configuredDesktopSecret(agent string) string {
@@ -40,6 +42,10 @@ func (a *App) bindCatalogCredentialLocked(agent, secret string) {
 		a.failedSeal = ""
 	}
 	a.catalogEpoch[agent]++
+	delete(a.chatApprovals, agent)
+	a.connectionEpoch++
+	a.skillCatalogReq++
+	a.skillCatalog = nil
 	delete(a.catalogObserved, agent)
 	delete(a.catalogs, agent)
 	for i := range a.statuses {
@@ -80,6 +86,11 @@ func (a *App) reserveDesktopRequest(r DesktopRequest) DesktopRequest {
 	}
 	if r.Action == "usage-load" {
 		r.read = a.reserveDesktopRead("", true)
+	} else if r.Action == "skills-catalog-load" {
+		a.mu.Lock()
+		a.skillCatalogReq++
+		r.read = desktopRead{agent: r.Agent, sequence: a.skillCatalogReq, epoch: a.walletEpoch}
+		a.mu.Unlock()
 	} else if r.Action == "catalog-load" && validAgent(r.Agent) {
 		r.read = a.reserveDesktopRead(r.Agent, false)
 	}
@@ -156,6 +167,7 @@ func (a *App) invalidateConnectionData() {
 		a.catalogEpoch[agent]++
 	}
 	clear(a.desktopChecks)
+	clear(a.chatApprovals)
 	a.usage = nil
 	clear(a.catalogs)
 	clear(a.catalogObserved)
@@ -166,6 +178,10 @@ func (a *App) invalidateConnectionData() {
 func (a *App) writeConnection(agent, secret string) error {
 	a.connectionMu.Lock()
 	defer a.connectionMu.Unlock()
+	return a.writeConnectionLocked(agent, secret)
+}
+
+func (a *App) writeConnectionLocked(agent, secret string) error {
 	a.invalidateConnectionData()
 	err := a.env.Write(agent, a.origin, secret)
 	if a.desktop {
@@ -206,7 +222,7 @@ func (a *App) loadDesktopCatalogContext(ctx context.Context, r desktopRead, expe
 	var cat *DesktopCatalogPayload
 	var err error
 	if r.secret != "" {
-		cat, err = a.fetchDesktopCatalogContext(ctx, r.secret, attempts)
+		cat, err = a.fetchDesktopCatalogContext(ctx, agent, r.secret, attempts)
 	}
 	a.connectionMu.Lock()
 	defer a.connectionMu.Unlock()
@@ -301,6 +317,7 @@ func (a *App) recordCatalogResultLocked(r desktopRead, cat *DesktopCatalogPayloa
 		admitted = true
 		if withdrawn {
 			// Requests already in flight can carry a pre-withdrawal snapshot.
+			delete(a.chatApprovals, r.agent)
 			r.sequence = a.catalogRequests[r.agent] + 1
 			delete(a.catalogs, r.agent)
 		} else {
@@ -313,7 +330,7 @@ func (a *App) recordCatalogResultLocked(r desktopRead, cat *DesktopCatalogPayloa
 				}
 			}
 		}
-		result := desktopCatalogResult{read: r}
+		result := desktopCatalogResult{read: r, withdrawn: withdrawn}
 		if !withdrawn {
 			result.catalog = cloneDesktopCatalog(cat)
 		}
@@ -331,7 +348,7 @@ func (a *App) recordCatalogResultLocked(r desktopRead, cat *DesktopCatalogPayloa
 
 // The caller holds both mutexes and has checked the catalog's credential.
 func (a *App) publishCatalogLocked(r desktopRead, cat *DesktopCatalogPayload) {
-	if cat == nil {
+	if cat == nil || !cat.Enabled || a.catalogWithdrawnLocked(r.agent) {
 		delete(a.catalogs, r.agent)
 		return
 	}
@@ -369,6 +386,9 @@ func (a *App) hydrateCatalogLocked(r desktopRead) bool {
 	a.decorateCatalog(r.agent, r.secret, cached)
 	used := false
 	a.applyDesktopRead(r, false, func(bool) {
+		if a.catalogWithdrawnLocked(r.agent) {
+			return
+		}
 		if tier := a.desktopTierLocked(r.agent); tier != "" && tier != cached.Tier {
 			return
 		}
@@ -391,7 +411,20 @@ func (a *App) desktopTierLocked(agent string) string {
 	return ""
 }
 
-func (a *App) revokeDesktopCatalog(agent, secret string, epoch uint64) {
+// Called with a.mu held. A cached denial can seed an unobserved connection,
+// never supersede a newer response that arrived during the disk read.
+func (a *App) rememberWithdrawalLocked(agent, secret string) {
+	if _, ok := a.catalogObserved[agent]; !ok && secret != "" && a.catalogSecrets[agent] == secret {
+		a.catalogObserved[agent] = desktopCatalogResult{withdrawn: true, read: desktopRead{agent: agent, secret: secret, epoch: a.catalogEpoch[agent]}}
+	}
+}
+
+func (a *App) catalogWithdrawnLocked(agent string) bool {
+	current := a.catalogObserved[agent]
+	return current.withdrawn && current.read.secret == a.catalogSecrets[agent] && current.read.epoch == a.catalogEpoch[agent]
+}
+
+func (a *App) revokeDesktopCatalog(agent, secret string, epoch uint64, stillCurrent func() bool) {
 	if secret == "" {
 		return
 	}
@@ -399,9 +432,10 @@ func (a *App) revokeDesktopCatalog(agent, secret string, epoch uint64) {
 	defer a.connectionMu.Unlock()
 	current := a.configuredDesktopSecret(agent)
 	a.mu.Lock()
-	valid := current == secret && a.catalogEpoch[agent] == epoch
+	valid := current == secret && a.catalogEpoch[agent] == epoch && stillCurrent()
 	if valid {
-		a.catalogObserved[agent] = desktopCatalogResult{read: desktopRead{
+		delete(a.chatApprovals, agent)
+		a.catalogObserved[agent] = desktopCatalogResult{withdrawn: true, read: desktopRead{
 			agent: agent, secret: secret, epoch: epoch, sequence: a.catalogRequests[agent] + 1,
 		}}
 		delete(a.catalogs, agent)

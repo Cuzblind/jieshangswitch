@@ -79,6 +79,126 @@ func TestSkillImportEnableAcrossAssistantsAndRestore(t *testing.T) {
 	}
 }
 
+func TestSkillRestorePreservesEditsAcrossAssistants(t *testing.T) {
+	for _, order := range []string{"global", "edited-first", "unchanged-first"} {
+		t.Run(order, func(t *testing.T) {
+			t.Setenv("RELAY_HOME", t.TempDir())
+			claude, _ := skillAgentDir("claude")
+			codex, _ := skillAgentDir("codex")
+			writeSkill(t, filepath.Join(claude, "paper"), "v1")
+			if err := registerSkill("claude", "paper", "zip"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := SetSkillEnabled("codex", "paper", true); err != nil {
+				t.Fatal(err)
+			}
+			writeSkill(t, filepath.Join(claude, "paper"), "v2")
+			if order == "global" {
+				if err := clearSkills(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				agents := []string{"claude", "codex"}
+				if order == "unchanged-first" {
+					agents[0], agents[1] = agents[1], agents[0]
+				}
+				for _, agent := range agents {
+					if _, err := SetSkillEnabled(agent, "paper", false); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for _, root := range []string{claude, codex} {
+				if _, err := os.Stat(filepath.Join(root, "paper")); !os.IsNotExist(err) {
+					t.Fatal("unexpected folder after restore", err)
+				}
+			}
+			for _, agent := range []string{"claude", "codex"} {
+				if _, err := SetSkillEnabled(agent, "paper", true); err != nil {
+					t.Fatal(err)
+				}
+				root, _ := skillAgentDir(agent)
+				assertRuntimeFile(t, filepath.Join(root, "paper", "SKILL.md"), "v2")
+			}
+		})
+	}
+}
+
+func TestSkillBothCopiesEditedPreservesBoth(t *testing.T) {
+	t.Setenv("RELAY_HOME", t.TempDir())
+	claude, _ := skillAgentDir("claude")
+	codex, _ := skillAgentDir("codex")
+	writeSkill(t, filepath.Join(claude, "notes"), "v1")
+	if err := registerSkill("claude", "notes", skillSourceZip); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetSkillEnabled("codex", "notes", true); err != nil {
+		t.Fatal(err)
+	}
+	writeSkill(t, filepath.Join(claude, "notes"), "claude edit")
+	writeSkill(t, filepath.Join(codex, "notes"), "codex edit")
+	if err := clearSkills(); err != nil {
+		t.Fatal(err)
+	}
+	assertRuntimeFile(t, filepath.Join(skillFiles("notes"), "SKILL.md"), "codex edit")
+	copies, err := filepath.Glob(filepath.Join(skillRoot(), "recovery", "claude-*", "notes", "SKILL.md"))
+	if err != nil || len(copies) != 1 {
+		t.Fatal("missing conflicting version", err)
+	}
+	assertRuntimeFile(t, copies[0], "claude edit")
+}
+
+func TestSkillMetadataCannotReplaceUserDirectoriesOrFollowLinks(t *testing.T) {
+	for _, kind := range []string{"directory", "linked-bases", "linked-recovery"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Setenv("RELAY_HOME", t.TempDir())
+			outside := t.TempDir()
+			claude, _ := skillAgentDir("claude")
+			codex, _ := skillAgentDir("codex")
+			writeSkill(t, filepath.Join(claude, "notes"), "v1")
+			if err := registerSkill("claude", "notes", skillSourceZip); err != nil {
+				t.Fatal(err)
+			}
+			base := skillBase("codex", "notes")
+			if kind == "directory" {
+				if err := os.MkdirAll(base, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := SetSkillEnabled("codex", "notes", true); err == nil {
+					t.Error("removed an unexpected directory")
+				}
+				if info, err := os.Stat(base); err != nil || !info.IsDir() {
+					t.Fatal("directory lost")
+				}
+				return
+			}
+			if _, err := SetSkillEnabled("codex", "notes", true); err != nil {
+				t.Fatal(err)
+			}
+			writeSkill(t, filepath.Join(claude, "notes"), "claude edit")
+			writeSkill(t, filepath.Join(codex, "notes"), "codex edit")
+			subdir, agent := "bases", "claude"
+			if kind == "linked-recovery" {
+				subdir, agent = "recovery", "codex"
+				if _, err := SetSkillEnabled("claude", "notes", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(outside, filepath.Join(skillRoot(), subdir)); err != nil {
+				t.Skip("links unavailable")
+			}
+			if _, err := SetSkillEnabled(agent, "notes", false); err == nil {
+				t.Error("followed a link")
+			}
+			if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+				t.Error("wrote outside the shared folder")
+			}
+			dir, _ := skillAgentDir(agent)
+			assertRuntimeFile(t, filepath.Join(dir, "notes", "SKILL.md"), agent+" edit")
+		})
+	}
+}
+
 func TestSkillNeverOverwritesUserFolder(t *testing.T) {
 	t.Setenv("RELAY_HOME", t.TempDir())
 	claudeDir, _ := skillAgentDir("claude")

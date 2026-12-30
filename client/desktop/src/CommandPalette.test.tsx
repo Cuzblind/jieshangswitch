@@ -191,6 +191,13 @@ describe("global command palette", () => {
     const ids = (flags = idle) => buildCommands({ state, ...flags }).map(({ id }) => id);
     expect(ids()).toEqual(expect.arrayContaining(["claude-launch-gui", "claude-launch", "claude-check", "claude-test-chat", "claude-tier-economy", "refresh", "balance", "reset-dir"]));
     expect(ids()).not.toContain("claude-tier-balanced");
+    const previous = state.catalogs;
+    state.catalogs = { claude: { enabled: true, version: 1, agent: "claude", tier: "balanced", default_model: "retired", needs_replacement: true, models: [] } };
+    expect(ids()).not.toContain("claude-test-chat");
+    expect(ids()).not.toContain("claude-launch");
+    expect(ids()).not.toContain("claude-launch-gui");
+    expect(ids()).toContain("claude-check");
+    state.catalogs = previous;
     expect(ids().some((id) => id.startsWith("codex-"))).toBe(false);
     state.statuses[0].tierLocked = true;
     expect(ids()).not.toContain("claude-tier-economy");

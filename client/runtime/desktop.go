@@ -24,12 +24,13 @@ const desktopRestartHint = " 若桌面版已打开，请退出并重新从接上
 const ProductionOrigin = "https://jieshangai.com"
 
 type DesktopRequest struct {
-	read    desktopRead // private admission metadata; never accepted from JSON
-	ID      string      `json:"id"`
-	Action  string      `json:"action"`
-	Agent   string      `json:"agent,omitempty"`
-	Ticket  string      `json:"ticket,omitempty"`
-	Confirm bool        `json:"confirm,omitempty"`
+	read     desktopRead // private admission metadata; never accepted from JSON
+	ID       string      `json:"id"`
+	Action   string      `json:"action"`
+	Agent    string      `json:"agent,omitempty"`
+	Ticket   string      `json:"ticket,omitempty"`
+	Confirm  bool        `json:"confirm,omitempty"`
+	Approval string      `json:"approval,omitempty"`
 	// Prompt management fields. PromptID also carries the MCP ID.
 	PromptID string `json:"promptId,omitempty"`
 	Name     string `json:"name,omitempty"`
@@ -53,39 +54,42 @@ type DesktopRequest struct {
 }
 
 type DesktopState struct {
-	View            View                              `json:"view"`
-	Statuses        []AgentStatus                     `json:"statuses"`
-	Balance         *Balance                          `json:"balance,omitempty"`
-	AccountLabel    string                            `json:"accountLabel,omitempty"`
-	Workspace       *WorkspaceInfo                    `json:"workspace,omitempty"`
-	WorkDir         string                            `json:"workDir,omitempty"`
-	RecentDirs      []string                          `json:"recentDirs,omitempty"`
-	Today           *TodayUsageSummary                `json:"today,omitempty"`
-	Usage           *UsageSnapshot                    `json:"usage,omitempty"`
-	ConnectionEpoch uint64                            `json:"connectionEpoch"`
-	WalletEpoch     uint64                            `json:"walletEpoch"`
-	Catalogs        map[string]*DesktopCatalogPayload `json:"catalogs,omitempty"`
-	Version         string                            `json:"version"`
-	OS              string                            `json:"os"`
-	Authorized      bool                              `json:"authorized"`
-	Support         bool                              `json:"support"`
-	QQ              string                            `json:"qq,omitempty"`
-	Email           string                            `json:"email,omitempty"`
-	Report          string                            `json:"report,omitempty"`
-	GatewayChecks   []GatewayCheck                    `json:"gatewayChecks,omitempty"`
-	Tools           []ToolStatus                      `json:"tools,omitempty"`
-	InstallTasks    []InstallTask                     `json:"installTasks,omitempty"`
-	ToolUpdates     UpdateCheckState                  `json:"toolUpdates"`
-	Prompts         map[string][]Prompt               `json:"prompts,omitempty"`
-	MCP             map[string][]MCPServer            `json:"mcp,omitempty"`
-	Skills          map[string][]Skill                `json:"skills,omitempty"`
-	SkillCatalog    *RemoteSkillsCatalog              `json:"skillCatalog,omitempty"`
+	View              View                              `json:"view"`
+	Statuses          []AgentStatus                     `json:"statuses"`
+	Balance           *Balance                          `json:"balance,omitempty"`
+	AccountLabel      string                            `json:"accountLabel,omitempty"`
+	Workspace         *WorkspaceInfo                    `json:"workspace,omitempty"`
+	WorkDir           string                            `json:"workDir,omitempty"`
+	RecentDirs        []string                          `json:"recentDirs,omitempty"`
+	Today             *TodayUsageSummary                `json:"today,omitempty"`
+	Usage             *UsageSnapshot                    `json:"usage,omitempty"`
+	ConnectionEpoch   uint64                            `json:"connectionEpoch"`
+	WalletEpoch       uint64                            `json:"walletEpoch"`
+	Catalogs          map[string]*DesktopCatalogPayload `json:"catalogs,omitempty"`
+	Version           string                            `json:"version"`
+	OS                string                            `json:"os"`
+	Authorized        bool                              `json:"authorized"`
+	Support           bool                              `json:"support"`
+	QQ                string                            `json:"qq,omitempty"`
+	Email             string                            `json:"email,omitempty"`
+	Report            string                            `json:"report,omitempty"`
+	GatewayChecks     []GatewayCheck                    `json:"gatewayChecks,omitempty"`
+	Tools             []ToolStatus                      `json:"tools,omitempty"`
+	InstallTasks      []InstallTask                     `json:"installTasks,omitempty"`
+	ToolUpdates       UpdateCheckState                  `json:"toolUpdates"`
+	Prompts           map[string][]Prompt               `json:"prompts,omitempty"`
+	MCP               map[string][]MCPServer            `json:"mcp,omitempty"`
+	MCPUnavailable    bool                              `json:"mcpUnavailable,omitempty"`
+	SkillsUnavailable bool                              `json:"skillsUnavailable,omitempty"`
+	Skills            map[string][]Skill                `json:"skills,omitempty"`
+	SkillCatalog      *RemoteSkillsCatalog              `json:"skillCatalog,omitempty"`
 }
 
 type desktopReply struct {
-	ID    string        `json:"id,omitempty"`
-	State *DesktopState `json:"state,omitempty"`
-	Error string        `json:"error,omitempty"`
+	MCPDetail *MCPServer    `json:"mcpDetail,omitempty"`
+	ID        string        `json:"id,omitempty"`
+	State     *DesktopState `json:"state,omitempty"`
+	Error     string        `json:"error,omitempty"`
 }
 
 func DesktopEnv() (Env, error) {
@@ -217,6 +221,15 @@ func (a *App) desktopProgress() desktopProgress {
 		skillCatalog: a.skillCatalog, walletEpoch: a.walletEpoch, connectionEpoch: a.connectionEpoch,
 		healthRevision: a.gatewayHealthRevision,
 	}
+	// Keep the balance and local check as the base facts. Apply permission
+	// to a copy so either response can arrive last, including a recovery.
+	for i := range p.statuses {
+		st := &p.statuses[i]
+		if st.Configured && (st.State == "ok" || st.State == "offline" || st.State == "checking") && a.catalogWithdrawnLocked(st.Agent) {
+			markWithdrawn(st)
+		}
+		st.TestProof = a.chatProofLocked(*st)
+	}
 	a.mu.Unlock()
 	if a.env.ToolSnapshot != nil {
 		p.tools = a.env.ToolSnapshot()
@@ -274,7 +287,7 @@ func (a *App) refreshDesktopBalance() error {
 	if secret == "" {
 		return errors.New("请先连接账户")
 	}
-	balance, meta, status := a.fetchBalance(secret)
+	balance, meta, _, status := a.checkDesktopBalance(agent, secret, gatewayReadAttempts)
 	a.connectionMu.Lock()
 	defer a.connectionMu.Unlock()
 	current := getSecret()
@@ -304,6 +317,66 @@ func (a *App) desktopRefresh() {
 	a.refreshStatus(true)
 }
 
+// The generic models endpoint alone cannot confirm the account or this
+// assistant's permissions. Recheck the catalog without writing native menus.
+func (a *App) manualDesktopCheck(agent string) {
+	a.setView(working(agent, "正在检查连接……"))
+	secret := a.secretFor(agent)
+	if err := a.checkConnection(agent, secret); err != nil {
+		a.fail(agent, err, "connection-test-failed", "")
+		a.desktopRefresh()
+		return
+	}
+	if a.env.OfficialLogin(agent) {
+		a.setView(errorView("conflict", agent))
+		a.desktopRefresh()
+		return
+	}
+	read := a.reserveDesktopRead(agent, false)
+	var catalogErr error
+	var checks sync.WaitGroup
+	checks.Go(func() { _, catalogErr = a.loadDesktopCatalogContext(context.Background(), read, secret, false, 1) })
+	a.desktopRefresh()
+	checks.Wait()
+	a.mu.Lock()
+	state := ""
+	for _, st := range a.statuses {
+		if st.Agent == agent {
+			state = st.State
+			break
+		}
+	}
+	withdrawn := a.catalogWithdrawnLocked(agent)
+	cat := a.publishedCatalogLocked(agent)
+	a.mu.Unlock()
+	v := View{Screen: "home", Agent: agent, NoticeTone: "warning"}
+	switch {
+	case secret == "" || secret != a.secretFor(agent):
+		v.Notice = "助手配置已经变化，请重新检查连接。"
+	case state == "expired" || state == "disabled" || state == "stopped" || withdrawn || errors.Is(catalogErr, errExpired):
+		v.Notice = "连接或模型权限暂不可用，请核对账户和线路后重新检查。"
+	case state != "ok":
+		v.Notice = "暂时无法确认账户状态，已保留本机配置。"
+	case cat != nil && len(cat.Models) == 0:
+		v.Notice = "当前线路暂无可用模型，请检查线路与模型权限。"
+	case cat != nil && cat.NeedsReplacement:
+		v.Notice = "当前模型暂不可用，请到「模型与价格」中更换模型。"
+	case catalogErr != nil && !errors.Is(catalogErr, errOther):
+		v.Notice = "服务已响应，暂时无法确认当前模型权限。已保留原配置。"
+	default:
+		v.NoticeTone = ""
+		v.Notice = "连接检查通过。"
+		if agent == "claude" {
+			v.Notice = "模型目录连接检查通过，桌面版加载情况请在打开后查看。"
+		}
+		if cat == nil {
+			v.Notice = "网关连接检查通过，模型列表暂未更新。"
+			v.NoticeTone = "info"
+		}
+	}
+	a.setView(v)
+}
+
 // Cache only the remote check, bound to the credential it tested. Local facts,
 // login conflicts and card actions are always derived again during refresh.
 type desktopConnectionCheck struct {
@@ -318,7 +391,11 @@ func (a *App) applyDesktopCheck(st *AgentStatus, secret string) {
 	if st.State != "ok" && st.State != "offline" {
 		return
 	}
+	withdrawn := readCatalogCache(a.origin, st.Agent, secret).Withdrawn
 	a.mu.Lock()
+	if withdrawn {
+		a.rememberWithdrawalLocked(st.Agent, secret)
+	}
 	checked := a.desktopChecks[st.Agent]
 	a.mu.Unlock()
 	switch {
@@ -326,8 +403,6 @@ func (a *App) applyDesktopCheck(st *AgentStatus, secret string) {
 		st.State, st.Badge, st.Button, st.Action = "conflict", "需要修复登录", "一键修好", "fix"
 	case checked.secret == secret && errors.Is(checked.err, errExpired):
 		st.State, st.Badge, st.Button, st.Action = "expired", "需要重新接上", "重新接上", "connect"
-	case readCatalogCache(a.origin, st.Agent, secret).Withdrawn:
-		markWithdrawn(st)
 	case st.State == "offline" || checked.secret == secret && checked.err != nil:
 		st.State, st.Badge, st.Button, st.Action = "offline", "连接待确认", "重新检查", "check"
 		st.Note = "本机配置已保留，可以直接打开。发送消息仍需连通网关。"
@@ -376,6 +451,7 @@ func (a *App) finishDesktopConnection(agent string, autoOpen bool) {
 			denied = denied || st.State == "disabled" || st.State == "expired" || st.State == "stopped"
 		}
 	}
+	denied = denied || a.catalogWithdrawnLocked(agent)
 	cat := a.publishedCatalogLocked(agent)
 	a.mu.Unlock()
 
@@ -788,6 +864,13 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		a.mu.Lock()
 		ws := a.workspace
 		a.mu.Unlock()
+		if r.Agent != "" {
+			var err error
+			ws, err = a.assistantRechargeWorkspace(r.Agent)
+			if err != nil {
+				return err
+			}
+		}
 		target := a.web() + "/account"
 		if ws != nil && ws.Kind == "team" {
 			target = a.web() + "/team"
@@ -835,12 +918,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		cachePrompts(r.Agent, list)
 	case "skills-catalog-load":
-		a.mu.Lock()
-		epoch := a.walletEpoch
-		a.skillCatalogReq++
-		seq := a.skillCatalogReq
-		a.mu.Unlock()
-		return a.loadReservedRemoteSkillsCatalog(epoch, seq, r.Agent)
+		return a.loadReservedRemoteSkillsCatalog(r.read.epoch, r.read.sequence, r.Agent)
 	case "skills-list", "skill-import", "skill-import-zip", "skill-install-remote", "skill-enable", "skill-disable", "skill-delete":
 		var list []Skill
 		var err error
@@ -894,6 +972,8 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			return err
 		}
 		cacheMCP(r.Agent, list)
+	case "resume-write":
+		return a.resumeWrite(r)
 	case "connect", "connect-ticket":
 		autoOpen := a.windowsClaudeImport(r.Agent)
 		if autoOpen && r.Action == "connect" && r.Confirm {
@@ -920,13 +1000,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			}
 			a.seenTickets[r.Ticket] = true
 			a.setView(connecting(r.Agent, 1))
-			a.connect(r.Agent, r.Ticket)
-			a.mu.Lock()
-			claimed := a.current.ticket == r.Ticket && a.current.secret != ""
-			a.mu.Unlock()
-			if !claimed {
-				delete(a.seenTickets, r.Ticket)
-			}
+			a.connect(r.Agent, r.Ticket, webTicket)
 		} else if a.hasClientAuth() {
 			if autoOpen && a.pauseClaudeImport("") {
 				return nil
@@ -996,23 +1070,10 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		}
 		return err
 	case "check":
-		a.setView(working(r.Agent, "正在检查连接……"))
-		err := a.checkConnection(r.Agent, a.secretFor(r.Agent))
-		if err != nil {
-			a.fail(r.Agent, err, "connection-test-failed", "")
-		} else if a.env.OfficialLogin(r.Agent) {
-			a.setView(errorView("conflict", r.Agent))
-		} else {
-			notice := "连接检查通过。"
-			if r.Agent == "claude" {
-				notice = "模型目录连接检查通过，桌面版加载情况请在打开后查看。"
-			}
-			a.setView(View{Screen: "home", Notice: notice})
-		}
-		a.desktopRefresh()
+		a.manualDesktopCheck(r.Agent)
 	case "test-chat":
 		a.setView(working(r.Agent, "正在发送真实测试消息……"))
-		usedModel, elapsed, err := a.testChat(r.Agent)
+		usedModel, elapsed, err := a.confirmedTestChat(r)
 		if err != nil {
 			a.setView(View{Screen: "home"})
 			return err
@@ -1042,7 +1103,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 			}
 			notice = "已切到「" + label + "」线路。"
 		case "check-tier":
-			_, meta, tm, cs := a.fetchBalanceAndTierContext(context.Background(), secret, 1)
+			_, meta, tm, cs := a.checkDesktopBalance(r.Agent, secret, 1)
 			if cs != connOK || meta == nil || tm.tier == "" {
 				return errors.New("仍未确认当前线路，请稍后重新检查。")
 			}
@@ -1083,7 +1144,7 @@ func (a *App) DesktopAction(r DesktopRequest) error {
 		if secret == "" {
 			return errors.New("请先接上 " + agentName(r.Agent) + " 再切换默认模型")
 		}
-		cat, err := a.fetchDesktopCatalog(secret)
+		cat, err := a.fetchDesktopCatalog(r.Agent, secret)
 		a.connectionMu.Lock()
 		defer a.connectionMu.Unlock()
 		if current, ok := a.env.Configured(r.Agent, a.origin); !ok || current != secret {
@@ -1399,8 +1460,6 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 		}
 		st := AgentStatus{Agent: agent, Name: agentName(agent), Installed: installed, Configured: configured, State: "none", Badge: badgeUnconnected}
 		switch {
-		case configured && readCatalogCache(a.origin, agent, secret).Withdrawn:
-			markWithdrawn(&st)
 		case configured:
 			st.State, st.Badge = "checking", "已配置"
 		case !inspected:
@@ -1408,8 +1467,12 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 		case !installed:
 			st.State, st.Badge = "nocli", badgeNoCLI
 		}
+		withdrawn := configured && readCatalogCache(a.origin, agent, secret).Withdrawn
 		a.mu.Lock()
 		a.bindCatalogCredentialLocked(agent, secret)
+		if withdrawn {
+			a.rememberWithdrawalLocked(agent, secret)
+		}
 		a.statuses = append(a.statuses, st)
 		a.mu.Unlock()
 	}
@@ -1486,6 +1549,15 @@ func (a *App) ServeDesktop(input io.Reader, output io.Writer) error {
 			// wallet epoch here; configuration reads still run off the scanner.
 			r = a.reserveDesktopRequest(r)
 			go func(r DesktopRequest) {
+				if r.Action == "mcp-list" && r.PromptID != "" {
+					detail, err := readMCPDetail(r.Agent, r.PromptID)
+					reply := desktopReply{ID: r.ID, MCPDetail: detail}
+					if err != nil {
+						reply.Error = err.Error()
+					}
+					publisher.writeReply(reply)
+					return
+				}
 				message := ""
 				if err := a.DesktopAction(r); err != nil {
 					message = err.Error()

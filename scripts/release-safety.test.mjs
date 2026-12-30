@@ -69,10 +69,13 @@ if (path.basename(process.argv[1]) === "curl") {
   const key = url.pathname.slice(1);
   record("GET "+key);
   if (url.hostname !== "jieshangai.com") fail("unexpected origin");
-  if (args.includes("--range")) {
+  if (/^(client-dist\\/)?downloads\\/jieshangai-(win|mac)-/.test(key)) {
     const name = path.basename(key).replace("jieshangai-", "jieshangai-"+env.VERSION+"-");
-    fs.writeFileSync(value("-o"),fs.readFileSync(file("client-dist/downloads/"+name)).subarray(0,32));
-    process.stdout.write("206");
+    const data = fs.readFileSync(file("client-dist/downloads/"+name));
+    if (env.FAIL === "stale-alias" && key === "downloads/jieshangai-win-x64.exe") data[data.length-1] ^= 1;
+    const range = args.includes("--range");
+    fs.writeFileSync(value("-o"),range ? data.subarray(0,32) : data);
+    process.stdout.write(range ? "206" : "200");
   } else fs.writeFileSync(value("-o"),env.FAIL === "cdn" ? "corrupt" : fs.readFileSync(file(key)));
 } else {
   if (!args.includes("s3api")) fail("InvalidPart");
@@ -182,7 +185,7 @@ test("collector checks catch a damaged DMG and renamed Windows downloads cannot 
   assert.equal(existsSync(join(root, "calls")), false);
 });
 
-test("failure never activates a release, retries reuse good objects, all twelve aliases are checked", unix, t => {
+test("preflight failure never activates a release, retries reuse good objects, all twelve aliases are checked", unix, t => {
   const { root, run, latest } = stagedRelease(t);
   const old = JSON.stringify({ version: "0.2.0-beta.26" });
   writeFileSync(latest, JSON.stringify({ version: "0.2.0-beta.28" }));
@@ -199,7 +202,18 @@ test("failure never activates a release, retries reuse good objects, all twelve 
   assert.equal(JSON.parse(readFileSync(latest)).version, version);
   const calls = readFileSync(join(root, "calls"), "utf8").split("\n");
   assert.equal(calls.filter(s => s === "put-object client-dist/downloads/jieshangai-" + version + "-win-x64.exe").length, 1);
-  assert.equal(calls.filter(s => /^GET (client-dist\/)?downloads\/jieshangai-(win|mac)-/.test(s)).length, 12);
+  const aliases = calls.filter(s => /^GET (client-dist\/)?downloads\/jieshangai-(win|mac)-/.test(s));
+  assert.equal(new Set(aliases).size, 12);
+  assert.equal(aliases.length, 24);
+});
+
+test("a same-size stale alias with matching prefix fails verification and reports live activation", unix, t => {
+  const { root, run, latest } = stagedRelease(t);
+  const result = run("stale-alias");
+  assert.notEqual(result.status, 0, "a stale installer was accepted");
+  assert.equal(JSON.parse(readFileSync(latest)).version, version);
+  assert.match(result.stderr + result.stdout, /downloads\/jieshangai-win-x64\.exe.*mismatch/);
+  assert.match(readFileSync(join(root, "summary"), "utf8"), /already activated.*verification failed/i);
 });
 
 test("mirror uploads use a bounded PUT, verify storage, and stop on state read errors", unix, t => {

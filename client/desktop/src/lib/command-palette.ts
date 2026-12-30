@@ -71,7 +71,7 @@ export function buildCommands({
       const catalog = state.catalogs?.[agent];
       const connected = isConnected(status);
       const configured = status.configured ?? connected;
-      const canLaunch = connected || hasLocalConnection(status);
+      const canLaunch = !catalog?.needs_replacement && (connected || hasLocalConnection(status));
       const cliInstalled = tool?.inspected !== false && status.installed !== false && (tool?.cliInstalled ?? status.installed ?? connected);
       const guiInstalled = tool?.guiInspected !== false && tool?.guiInstalled;
       function assistantAction(action: Action, label: string, keywords: string, detail?: string) {
@@ -85,7 +85,7 @@ export function buildCommands({
       if (hasLocalConnection(status)) {
         add("助手操作", `${agent}-check`, `重新检查连接 · ${name}`, "check connection verify", { kind: "action", action: "refresh" });
       } else if (configured && cliInstalled) assistantAction("check", "检查连接", "check connection verify");
-      if (connected) assistantAction("test-chat", "测试模型回复", "test chat message 测试对话 发一句话", "确认后发送一条真实测试消息，会产生少量费用");
+      if (connected && !catalog?.needs_replacement) assistantAction("test-chat", "测试模型回复", "test chat message 测试对话 发一句话", "确认后发送一条真实测试消息，会产生少量费用");
       const currentTier = status.tier || catalog?.tier;
       if (connected && currentTier && !status.tierLocked) {
         for (const tier of status.tiers ?? []) {

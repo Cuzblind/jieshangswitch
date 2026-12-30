@@ -613,6 +613,7 @@ record_write() {
   IFS=$'\t' read -r rel had orig written <<<"$line" || return 1
   # Syncing the model does not make earlier user edits safe to discard.
   if [ -n "${3:-}" ] && [ "$written" != - ] && [ "$3" != "$written" ] && [ "$3" != "$orig" ]; then
+    if [ -n "${2:-}" ]; then manifest_put "$rel" "$had" "$orig" "$written" "$2" || return 1; fi
     return 0
   fi
   written=$(file_sha "$f") || return 1
@@ -626,9 +627,10 @@ shell_quote() {
 }
 
 write_claude_settings() {
-  local path=$1 base=$2 secret=$3 dir=${1%/*}
+  local path=$1 base=$2 secret=$3 dir=${1%/*} previous=''
   mkdir -p "$dir" || return 1
   backup_once "$path" || return 1
+  if [ -f "$path" ]; then previous=$(file_sha "$path") || return 1; fi
   if have_cmd python3; then
     if ! RELAY_SETTINGS_PATH="$path" \
       RELAY_SETTINGS_BASE="$base" \
@@ -692,7 +694,7 @@ PY
     then
       return 1
     fi
-    record_write "$path" "$base"
+    record_write "$path" "$base" "$previous"
     return
   fi
   if [ -e "$path" ]; then
@@ -714,7 +716,7 @@ PY
 }
 EOF
   [ "$?" -eq 0 ] || return 1
-  record_write "$path" "$base"
+  record_write "$path" "$base" "$previous"
 }
 
 json_quote() {

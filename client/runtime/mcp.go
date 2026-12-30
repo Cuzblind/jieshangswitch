@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,9 +54,10 @@ type MCPServer struct {
 	// Cwd is the optional working directory of a stdio server.
 	Cwd string `json:"cwd,omitempty"`
 	// Derived on every read, never stored.
-	Enabled  bool `json:"enabled"`
-	Conflict bool `json:"conflict,omitempty"`
-	External bool `json:"external,omitempty"`
+	Enabled     bool `json:"enabled"`
+	Conflict    bool `json:"conflict,omitempty"`
+	External    bool `json:"external,omitempty"`
+	SummaryOnly bool `json:"summaryOnly,omitempty"`
 }
 
 var mcpMu sync.Mutex
@@ -458,9 +461,18 @@ var errCodexMCPBlock = errors.New("Codex 的 MCP 配置区块标记不完整或�
 
 // splitCodexMCP removes only a matched managed block. The remaining bytes,
 // including comments and line endings, belong to the user.
-func splitCodexMCP(config string) (rest string, ours, theirs map[string]bool, err error) {
+func splitCodexMCP(config string, stored []MCPServer, old *MCPServer) (rest string, ours, theirs map[string]bool, err error) {
 	ours, theirs = map[string]bool{}, map[string]bool{}
 	var remaining strings.Builder
+	// A marker alone does not prove ownership. Keep the exact bytes of any
+	// new or manually edited table, including comments and nested fields.
+	type section struct {
+		name string
+		text strings.Builder
+	}
+	var sections []*section
+	blockOffset := 0
+	afterBlock := false
 	var multiline byte
 	var depth int
 	inside, found := false, false
@@ -476,12 +488,13 @@ func splitCodexMCP(config string) (rest string, ours, theirs map[string]bool, er
 					return config, nil, nil, errCodexMCPBlock
 				}
 				inside, found = true, true
+				blockOffset = remaining.Len()
 				continue
 			case mcpBlockEnd:
 				if !inside {
 					return config, nil, nil, errCodexMCPBlock
 				}
-				inside = false
+				inside, afterBlock = false, true
 				continue
 			}
 			name = codexMCPTableName(trimmed)
@@ -491,13 +504,27 @@ func splitCodexMCP(config string) (rest string, ours, theirs map[string]bool, er
 		}
 		multiline, depth = codexTOMLContinuation(line, multiline, depth)
 		if inside {
-			if name != "" {
-				ours[name] = true
+			if name != "" && (len(sections) == 0 || sections[len(sections)-1].name != name) {
+				sections = append(sections, &section{name: name})
 			}
-			if topLevel && strings.HasPrefix(trimmed, "#") {
+			if len(sections) == 0 {
+				if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+					return config, nil, nil, errCodexMCPBlock
+				}
 				remaining.WriteString(line)
+				blockOffset = remaining.Len()
+			} else {
+				sections[len(sections)-1].text.WriteString(line)
 			}
 			continue
+		}
+		if afterBlock && trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			// A marker is only a comment in TOML. A following assignment
+			// still belongs to the last table and cannot safely be moved.
+			if !strings.HasPrefix(trimmed, "[") && len(sections) > 0 {
+				return config, nil, nil, errCodexMCPBlock
+			}
+			afterBlock = false
 		}
 		if name != "" {
 			theirs[name] = true
@@ -524,7 +551,36 @@ func splitCodexMCP(config string) (rest string, ours, theirs map[string]bool, er
 	if inside || multiline != 0 {
 		return config, nil, nil, errCodexMCPBlock
 	}
-	return remaining.String(), ours, theirs, nil
+	if len(sections) == 0 {
+		return remaining.String(), ours, theirs, nil
+	}
+	known := make(map[string]MCPServer, len(stored))
+	for _, entry := range stored {
+		if !entry.External && (old == nil || entry.ID != old.ID) {
+			known[entry.Name] = entry
+		}
+	}
+	if old != nil {
+		known[old.Name] = *old
+	}
+	for _, part := range sections {
+		entry, ok := known[part.name]
+		content := strings.ReplaceAll(part.text.String(), "\r\n", "\n")
+		if !ok || theirs[part.name] || ours[part.name] || strings.TrimRight(content, "\n") != strings.TrimRight(codexTable(entry), "\n") {
+			theirs[part.name] = true
+			delete(ours, part.name)
+			continue
+		}
+		ours[part.name] = true
+	}
+	var user strings.Builder
+	for _, part := range sections {
+		if theirs[part.name] {
+			user.WriteString(part.text.String())
+		}
+	}
+	rest = remaining.String()
+	return rest[:blockOffset] + user.String() + rest[blockOffset:], ours, theirs, nil
 }
 
 func readCodexConfig() (string, error) {
@@ -605,6 +661,7 @@ func decorate(agent string, list []MCPServer) ([]MCPServer, error) {
 			return nil, err
 		}
 		for i := range list {
+			list[i].Enabled, list[i].Conflict = false, false
 			if raw, ok := live[list[i].Name]; ok {
 				list[i].Enabled = sameJSON(raw, claudeEntry(list[i]))
 				list[i].Conflict = !list[i].Enabled
@@ -620,7 +677,7 @@ func decorate(agent string, list []MCPServer) ([]MCPServer, error) {
 		if err != nil {
 			return nil, err
 		}
-		_, ours, theirs, err := splitCodexMCP(text)
+		_, ours, theirs, err := splitCodexMCP(text, list, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -652,6 +709,7 @@ var errMCPConflict = errors.New("助手里已有同名的 MCP 服务，是你自
 
 // project takes old off the assistant's config (only if it is still exactly
 // ours) and puts next on. list is the stored list after the change.
+// A nil pair removes all unchanged managed entries in one pass.
 func project(agent string, list []MCPServer, old, next *MCPServer) error {
 	switch agent {
 	case "claude":
@@ -659,10 +717,21 @@ func project(agent string, list []MCPServer, old, next *MCPServer) error {
 		if err != nil {
 			return err
 		}
-		if old != nil {
-			if raw, ok := live[old.Name]; ok && sameJSON(raw, claudeEntry(*old)) {
-				delete(live, old.Name)
+		if old == nil && next == nil {
+			before := len(live)
+			for _, entry := range list {
+				if raw, ok := live[entry.Name]; ok && !entry.External && sameJSON(raw, claudeEntry(entry)) {
+					delete(live, entry.Name)
+				}
 			}
+			if len(live) == before {
+				return nil
+			}
+		} else if old != nil {
+			if !sameJSON(live[old.Name], claudeEntry(*old)) {
+				return errMCPConflict
+			}
+			delete(live, old.Name)
 		}
 		if next != nil {
 			if raw, ok := live[next.Name]; ok && !sameJSON(raw, claudeEntry(*next)) {
@@ -683,11 +752,19 @@ func project(agent string, list []MCPServer, old, next *MCPServer) error {
 		if err != nil {
 			return err
 		}
-		rest, ours, theirs, err := splitCodexMCP(text)
+		rest, ours, theirs, err := splitCodexMCP(text, list, old)
 		if err != nil {
 			return err
 		}
-		if old != nil {
+		if old == nil && next == nil {
+			if len(ours) == 0 {
+				return nil
+			}
+			clear(ours)
+		} else if old != nil {
+			if !ours[old.Name] {
+				return errMCPConflict
+			}
 			delete(ours, old.Name)
 		}
 		if next != nil {
@@ -757,6 +834,10 @@ func ListMCP(agent string) ([]MCPServer, error) {
 func SaveMCP(agent string, s MCPServer) ([]MCPServer, error) {
 	mcpMu.Lock()
 	defer mcpMu.Unlock()
+	if s.SummaryOnly {
+		return nil, errors.New("请先读取完整 MCP 配置")
+	}
+	s.Enabled, s.Conflict, s.External = false, false, false
 	s.Name = strings.TrimSpace(s.Name)
 	s.Command = strings.TrimSpace(s.Command)
 	s.URL = strings.TrimSpace(s.URL)
@@ -773,7 +854,7 @@ func SaveMCP(agent string, s MCPServer) ([]MCPServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	list, err := decorate(agent, stored)
+	list, err := decorate(agent, slices.Clone(stored))
 	if err != nil {
 		return nil, err
 	}
@@ -798,15 +879,24 @@ func SaveMCP(agent string, s MCPServer) ([]MCPServer, error) {
 	} else {
 		old := list[index]
 		previous = &old
-		// The UI never sees env values; a blank one means "keep what is stored".
-		for k, v := range s.Env {
-			if v == "" {
-				s.Env[k] = stored[index].Env[k]
+		// A blank field may reuse a masked secret only for the same target.
+		s.Env, s.Headers = maps.Clone(s.Env), maps.Clone(s.Headers)
+		sameTarget := old.Type == s.Type && old.URL == s.URL && old.Command == s.Command &&
+			old.Cwd == s.Cwd && slices.Equal(old.Args, s.Args)
+		for key, value := range s.Env {
+			if value == "" && old.Env[key] != "" {
+				if !sameTarget {
+					return nil, errors.New("命令、参数或工作目录已更改，请重新填写环境变量或删除对应行")
+				}
+				s.Env[key] = old.Env[key]
 			}
 		}
-		for k, v := range s.Headers {
-			if v == "" {
-				s.Headers[k] = stored[index].Headers[k]
+		for key, value := range s.Headers {
+			if value == "" && old.Headers[key] != "" {
+				if !sameTarget {
+					return nil, errors.New("地址或连接方式已更改，请重新填写请求头或删除对应行")
+				}
+				s.Headers[key] = old.Headers[key]
 			}
 		}
 		stored[index] = s
@@ -883,19 +973,8 @@ func clearMCP() error {
 		if len(stored) == 0 {
 			continue
 		}
-		list, err := decorate(agent, append([]MCPServer(nil), stored...))
-		if err != nil {
+		if err := project(agent, stored, nil, nil); err != nil {
 			failures = append(failures, fmt.Errorf("%s：%w", agentName(agent), err))
-			continue
-		}
-		for _, s := range list {
-			if s.Enabled && !s.External {
-				s := s
-				if err := project(agent, stored, &s, nil); err != nil {
-					failures = append(failures, fmt.Errorf("%s：%w", agentName(agent), err))
-					break
-				}
-			}
 		}
 	}
 	return errors.Join(failures...)
@@ -909,7 +988,43 @@ var (
 func cacheMCP(agent string, list []MCPServer) {
 	mcpCacheMu.Lock()
 	defer mcpCacheMu.Unlock()
-	mcpCache[agent] = maskMCP(list)
+	rows := maskMCP(list)
+	// Keep bulky argument lists out of repeated tray/progress snapshots.
+	if data, err := json.Marshal(rows); err == nil && len(data) > 96<<10 {
+		rows = summarizeMCP(rows)
+	}
+	mcpCache[agent] = rows
+}
+
+func summarizeMCP(rows []MCPServer) []MCPServer {
+	out := slices.Clone(rows)
+	for i, row := range out {
+		if row.External || row.SummaryOnly {
+			continue
+		}
+		row.Args, row.Env, row.Headers = nil, nil, nil
+		row.Command, row.URL, row.Cwd = "", "", ""
+		row.SummaryOnly = true
+		out[i] = row
+	}
+	return out
+}
+
+// Only the requesting editor receives this row. Do not replace the shared
+// snapshot with one row or send unmasked environment and header values.
+func readMCPDetail(agent, id string) (*MCPServer, error) {
+	if !validAgent(agent) || id == "" || len(id) > 64 {
+		return nil, errors.New("MCP 服务无效")
+	}
+	list, err := ListMCP(agent)
+	if err != nil {
+		return nil, err
+	}
+	i := findMCP(list, id)
+	if i < 0 {
+		return nil, errors.New("没有找到这个 MCP 服务，请刷新后重试")
+	}
+	return &maskMCP(list[i : i+1])[0], nil
 }
 
 // maskMCP hides environment and header values (usually tokens) from the UI

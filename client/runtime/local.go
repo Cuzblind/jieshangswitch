@@ -146,9 +146,14 @@ const (
 func cmdEnv(extra ...string) []string {
 	env := []string{}
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "PATH=") && !strings.HasPrefix(kv, "Path=") && !strings.HasPrefix(kv, "PSModulePath=") {
-			env = append(env, kv)
+		name, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(name) {
+		case "PATH", "PSMODULEPATH", "JIESHANGAI_CODEX_KEY", "JIESHANGAI_CLI_FILE", "JIESHANGAI_CLI_ENTRY", "JIESHANGAI_WORKDIR":
+			// The launcher can outlive a login, logout or tool upgrade.
+			// Only explicit overrides for this child should reach it.
+			continue
 		}
+		env = append(env, kv)
 	}
 	env = append(env, "PATH="+augmentedPath())
 	// Drop PSModulePath entirely: a value exported by a PowerShell 7 parent

@@ -623,3 +623,31 @@ esac
 		})
 	}
 }
+
+func TestLatestDoubleChecksEqualMirrorButKeepsOfflineFallback(t *testing.T) {
+	for _, official := range []string{"0.179.0", "offline", "0.176.0"} {
+		t.Run(official, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				v := "0.178.0"
+				if strings.HasPrefix(r.URL.Path, "/official/") {
+					if official == "offline" {
+						w.WriteHeader(503)
+						return
+					}
+					v = official
+				}
+				_, _ = fmt.Fprintf(w, `{"name":"@openai/codex","version":"%s","dist":{"tarball":"https://registry.npmjs.org/example.tgz"}}`, v)
+			}))
+			defer srv.Close()
+			m := &toolManager{states: map[string]ToolStatus{"codex": {CLIVersion: "0.178.0"}}, npmRegistries: []string{srv.URL + "/mirror", srv.URL + "/official"}, download: testDownloader(srv)}
+			want := "0.178.0"
+			if official == "0.179.0" {
+				want = official
+			}
+			r, err := m.latest(t.Context(), "codex")
+			if err != nil || r.Version != want {
+				t.Fatalf("got %q (%v), want %q", r.Version, err, want)
+			}
+		})
+	}
+}

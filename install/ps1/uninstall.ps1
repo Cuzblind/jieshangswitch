@@ -82,6 +82,7 @@ function Resolve-ManagedPath([string]$Root, [string]$Key) {
 }
 
 function Assert-ManagedHome([string]$Root) {
+  Assert-ContainedFile $Root '.jieshangai/launch/codex-terminal.cmd'
   foreach ($key in $script:ManagedKeys) {
     Assert-ContainedFile $Root $key
     Assert-ContainedFile $Root ($key + '.jieshangai.bak')
@@ -499,6 +500,18 @@ function Remove-PersistentToolPath {
 
 function Remove-SiteFiles([string]$Root) {
   $dir = Join-Path $Root '.jieshangai'
+  $legacy = Join-Path $dir 'launch/codex-terminal.cmd'
+  if (Test-Path -LiteralPath $legacy -PathType Leaf) {
+    Assert-ContainedFile $Root '.jieshangai/launch/codex-terminal.cmd'
+    if ((Get-Item -LiteralPath $legacy -Force).Length -le 512) {
+      $prefix = '@echo off' + "`r`n" + 'set "PATH=%~dp0..\tools\bin;%PATH%"' + "`r`n" + 'set "JIESHANGAI_CODEX_KEY='
+      $suffix = '"' + "`r`n" + 'call "%~dp0..\tools\bin\codex.cmd"' + "`r`n"
+      $pattern = '\A' + [regex]::Escape($prefix) + '[A-Za-z0-9._~+/=-]{1,200}' + [regex]::Escape($suffix) + '\z'
+      if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($legacy)) -cmatch $pattern) {
+        [IO.File]::Delete($legacy)
+      }
+    }
+  }
   Remove-UnusedCatalog $Root
   foreach ($name in $script:SiteFiles) {
     if ($name -eq 'codex-catalog.json') { continue }
@@ -563,8 +576,18 @@ function Save-RecoveryCopy([string]$Site, [string]$Path) {
   if ([IO.Path]::DirectorySeparatorChar -eq '/') {
     $copy = & mktemp (Join-Path $Site ($prefix + 'XXXXXX'))
     if ($LASTEXITCODE -ne 0) { throw 'config-unreadable' }
+  } else {
+    # Set the ACL on the empty, newly-created copy only. Never edit its parent.
+    [IO.File]::Open($copy, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
   }
   try {
+    if ([IO.Path]::DirectorySeparatorChar -ne '/') {
+      $acl = [Security.AccessControl.FileSecurity]::new()
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow'))
+      Set-Acl -LiteralPath $copy -AclObject $acl -ErrorAction Stop
+    }
     [IO.File]::WriteAllBytes($copy, $bytes)
   } catch {
     [IO.File]::Delete($copy)
@@ -621,10 +644,10 @@ function Invoke-RelayUninstall {
       if ($out -cne $text) { $codexEdit = $out }
     }
   }
-  foreach ($key in @($claude, $codex)) {
+  foreach ($key in @($claude, $codex, '.bashrc', '.zshrc')) {
     $path = Join-Path $root $key
     if ($edited.ContainsKey($key) -and $restore.ContainsKey($key) -and
-        (Test-Path -LiteralPath $path -PathType Leaf) -and (Test-MalformedConfig $key $path)) {
+        (Test-Path -LiteralPath $path -PathType Leaf)) {
       Save-RecoveryCopy $site $path
     }
   }

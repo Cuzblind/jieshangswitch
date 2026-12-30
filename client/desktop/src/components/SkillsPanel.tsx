@@ -90,6 +90,10 @@ function formatSupportedAgents(agents: string[]): string {
     .join(" · ");
 }
 
+function supportsAgent(item: RemoteSkillItem, agent: Agent) {
+  return !item.supported_agents?.length || item.supported_agents.some(a => a.trim().toLowerCase() === agent);
+}
+
 function formatUsageCount(count?: number): string {
   const n = count ?? 0;
   if (n >= 10000) return `${(n / 10000).toFixed(1)}w`;
@@ -258,6 +262,7 @@ export function SkillsPanel({
   }
 
   async function handleRemoteInstall(item: RemoteSkillItem) {
+    if (!supportsAgent(item,agent)) return;
     setInstallingSlug(item.slug);
     try {
       await run("skill-install-remote", item.slug);
@@ -557,6 +562,11 @@ export function SkillsPanel({
               <h2 className={cn(typeClass("subtitle"), "m-0 text-foreground")} style={{ fontVariationSettings: fontWeights.semibold }}>
                 官方 Skill 广场
               </h2>
+              {catalog?.accountAgent && catalog.accountAgent !== agent && (
+                <span className={cn(typeClass("caption"), "text-muted-foreground")}>
+                  使用 {formatSupportedAgents([catalog.accountAgent])} 的账户权益
+                </span>
+              )}
               {catalog && (
                 <Badge variant="solid" color="gray" size="compact">
                   {catalog.items.length} 个
@@ -708,6 +718,7 @@ export function SkillsPanel({
                   <Card className="rounded-xl px-4 py-1">
                     <ul className="m-0 flex flex-col divide-y divide-border/70 p-0 list-none">
                       {filteredItems.map((item, idx) => {
+                        const supported = supportsAgent(item,agent);
                         const installed = installedDirs.has(item.slug);
                         const isInstalling = installingSlug === item.slug;
                         const isCopied = copiedSlug === item.slug;
@@ -757,7 +768,7 @@ export function SkillsPanel({
                                   {item.summary}
                                 </p>
                               )}
-                              {item.unlocked && item.install_command && (
+                              {supported && item.unlocked && item.install_command && (
                                 <div className="mt-1 inline-flex max-w-full items-center gap-1 rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                                   <Terminal size={11} className="shrink-0" aria-hidden="true" />
                                   <span className="truncate">{item.install_command}</span>
@@ -770,7 +781,11 @@ export function SkillsPanel({
                                 onClick={() => setDetailSlug(detailSlug === item.slug ? "" : item.slug)}>
                                 详情<span className="sr-only"> · {item.title}</span>
                               </Button>
-                              {!item.unlocked ? (
+                              {!supported ? (
+                                <span className={cn(typeClass("caption"), "text-muted-foreground")}>
+                                  不支持 {agent === "codex" ? "Codex" : "Claude Code"}
+                                </span>
+                              ) : !item.unlocked ? (
                                 <Button
                                   variant="tertiary"
                                   size="compact"

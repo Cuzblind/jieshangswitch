@@ -25,9 +25,24 @@ func clientAuthPath(origin string) string {
 	return filepath.Join(clientConfigDir(), "auth", hex.EncodeToString(sum[:]))
 }
 
+// Kept outside auth/ so an unavailable or locked credentials directory
+// cannot resurrect the previous login when it becomes readable again.
+func clientAuthBlockedPath(origin string) string {
+	return filepath.Join(clientConfigDir(), "reauthorize-"+filepath.Base(clientAuthPath(origin)))
+}
+
+func validBearerValue(value string) bool {
+	return value != "" && strings.IndexFunc(value, func(r rune) bool {
+		return r <= ' ' || r > '~'
+	}) < 0
+}
+
 func loadClientAuth(origin string) string {
 	origin = strings.TrimSuffix(origin, "/")
 	if origin == "" {
+		return ""
+	}
+	if _, err := os.Lstat(clientAuthBlockedPath(origin)); !os.IsNotExist(err) {
 		return ""
 	}
 	b, err := os.ReadFile(clientAuthPath(origin))
@@ -38,7 +53,7 @@ func loadClientAuth(origin string) string {
 	if json.Unmarshal(b, &rec) != nil {
 		return ""
 	}
-	if rec.Origin != origin || rec.Auth == "" {
+	if rec.Origin != origin || !validBearerValue(rec.Auth) {
 		return ""
 	}
 	return rec.Auth
@@ -46,9 +61,8 @@ func loadClientAuth(origin string) string {
 
 func writeClientAuth(origin, auth string) error {
 	origin = strings.TrimSuffix(origin, "/")
-	auth = strings.TrimSpace(auth)
-	if origin == "" || auth == "" {
-		return nil
+	if origin == "" || !validBearerValue(auth) {
+		return errAuthWrite
 	}
 	path := clientAuthPath(origin)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -58,7 +72,10 @@ func writeClientAuth(origin, auth string) error {
 	if err != nil {
 		return err
 	}
-	return writePrivateFile(path, b)
+	if err := writePrivateFile(path, b); err != nil {
+		return err
+	}
+	return removeClientAuthFile(clientAuthBlockedPath(origin))
 }
 
 func removeClientAuth(origin string) error {
@@ -66,7 +83,21 @@ func removeClientAuth(origin string) error {
 	if origin == "" {
 		return nil
 	}
-	err := os.Remove(clientAuthPath(origin))
+	return removeClientAuthFile(clientAuthPath(origin))
+}
+
+func removeClientAuthFile(path string) error {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return os.ErrPermission
+	}
+	err = os.Remove(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -93,27 +124,32 @@ func (a *App) clientAuth() string {
 	return a.clientAuthLocked()
 }
 
-func (a *App) saveClientAuth(auth string) {
-	auth = strings.TrimSpace(auth)
-	if auth == "" {
-		return
-	}
-	if err := writeClientAuth(a.origin, auth); err != nil {
-		return
-	}
+func (a *App) saveClientAuth(auth string) error {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := writeClientAuth(a.origin, auth); err != nil {
+		a.blockClientAuthLocked()
+		return errAuthWrite
+	}
 	a.clientAuthVal = auth
 	a.clientAuthCached = true
-	a.mu.Unlock()
+	return nil
+}
+
+func (a *App) blockClientAuthLocked() error {
+	a.clientAuthVal = ""
+	a.clientAuthCached = true
+	if err := removeClientAuth(a.origin); err != nil {
+		_ = writePrivateFile(clientAuthBlockedPath(a.origin), []byte("1\n"))
+		return err
+	}
+	return nil
 }
 
 func (a *App) clearClientAuth() error {
-	err := removeClientAuth(a.origin)
 	a.mu.Lock()
-	a.clientAuthVal = ""
-	a.clientAuthCached = true
-	a.mu.Unlock()
-	return err
+	defer a.mu.Unlock()
+	return a.blockClientAuthLocked()
 }
 
 func writePrivateFile(path string, data []byte) error {

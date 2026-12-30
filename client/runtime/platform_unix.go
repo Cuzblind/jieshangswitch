@@ -60,18 +60,17 @@ func launch(agent, secret string) error {
 		return errors.New("invalid assistant")
 	}
 	_ = secret // Codex reads the existing private env file, never argv.
-	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
 	dir, err := os.MkdirTemp("", "jieshangai-launch-")
 	if err != nil {
 		return err
 	}
 	f := filepath.Join(dir, agent+".command")
 	workDir := resolveLaunchWorkDir()
-	script := "#!/bin/sh\nexport PATH=" + quote(augmentedPath()) + "\n"
+	script := "#!/bin/sh\nexport PATH=" + shellQuote(augmentedPath()) + "\n"
 	if agent == "codex" {
 		script += "[ -f \"$HOME/.jieshangai/codex.env\" ] && . \"$HOME/.jieshangai/codex.env\"\n"
 	}
-	script += "cd " + quote(workDir) + " || cd \"$HOME\"\nrm -f -- \"$0\"\nrmdir -- " + quote(dir) + "\nexec " + agent + "\n"
+	script += "cd " + shellQuote(workDir) + " || cd \"$HOME\"\nrm -f -- \"$0\"\nrmdir -- " + shellQuote(dir) + "\nexec " + agent + "\n"
 	if err := os.WriteFile(f, []byte(script), 0o700); err != nil {
 		return err
 	}

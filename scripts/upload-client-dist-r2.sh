@@ -57,7 +57,15 @@ export AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=3 AWS_PAGER=""
 export AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED AWS_RESPONSE_CHECKSUM_VALIDATION=WHEN_REQUIRED
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+activation_verified=false
+activated=false
+cleanup() {
+  if [[ "$activated" == true && "$activation_verified" != true ]]; then
+    echo "::error::$VERSION already activated, but public download verification failed. Check the stable manifest and download aliases before retrying." | tee -a "$GITHUB_STEP_SUMMARY" >&2
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 s3=(aws --endpoint-url "$MIRROR_S3_ENDPOINT" s3api)
 get=(curl -q --fail --silent --show-error --connect-timeout 15 --max-time 300 --retry 3 --retry-all-errors)
 checksum=(sha256sum)
@@ -98,14 +106,26 @@ for file in "${assets[@]}"; do
 done
 "${s3[@]}" put-object --bucket "$MIRROR_S3_BUCKET" --key "client-dist/$latest" --body "$latest" \
   "${condition[@]}" --content-type application/json --cache-control no-store > /dev/null
+activated=true
 "${get[@]}" "$origin/client-dist/$latest" -o "$work/live"
 cmp "$latest" "$work/live"
 for suffix in "${installers[@]}"; do
   expected="downloads/jieshangai-$VERSION-$suffix"
+  digest=$("${checksum[@]}" "$expected" | cut -d' ' -f1)
+  size=$(wc -c < "$expected" | tr -d '[:space:]')
   for prefix in /downloads /client-dist/downloads; do
-    status=$("${get[@]}" --range 0-31 -o "$work/prefix" -w '%{http_code}' "$origin$prefix/jieshangai-$suffix")
+    url="$origin$prefix/jieshangai-$suffix"
+    status=$("${get[@]}" --range 0-31 -o "$work/prefix" -w '%{http_code}' "$url")
     [[ "$status" == 206 ]] || exit 1
     cmp "$work/prefix" <(head -c 32 "$expected")
+    # A stale installer can have the same header and length as this release.
+    # Verify the full, ordinary GET as well as resumable downloads.
+    status=$("${get[@]}" --max-filesize "$size" -o "$work/live" -w '%{http_code}' "$url")
+    if [[ "$status" != 200 || "$("${checksum[@]}" "$work/live" | cut -d' ' -f1)" != "$digest" ]]; then
+      echo "::error::$url status or SHA-256 mismatch" >&2
+      exit 1
+    fi
   done
 done
+activation_verified=true
 echo "Published and verified $VERSION for four platforms." >> "$GITHUB_STEP_SUMMARY"

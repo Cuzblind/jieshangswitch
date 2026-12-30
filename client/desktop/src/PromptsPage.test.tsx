@@ -52,6 +52,29 @@ beforeEach(() => {
 });
 
 describe("prompts page", () => {
+  it("keeps unsaved edits per assistant in this window without saving or overwriting them", async () => {
+    render(<App />);
+    await goTo("提示词");
+    await screen.findByText("论文写作");
+    await userEvent.click(screen.getByRole("button", { name: "新建提示词" }));
+    await userEvent.type(screen.getByLabelText("提示词内容"), "未保存的私人草稿");
+    expect(screen.getByRole("button", {name:"编辑"})).toBeDisabled();
+    expect(screen.getByRole("button", {name:"复制一份"})).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Codex" }));
+    expect(screen.queryByLabelText("提示词内容")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Claude" }));
+    expect(await screen.findByLabelText("提示词内容")).toHaveValue("未保存的私人草稿");
+    await goTo("首页");
+    await goTo("提示词");
+    expect(await screen.findByLabelText("提示词内容")).toHaveValue("未保存的私人草稿");
+    expect(api.prompt.mock.calls.every(([action])=>action==="prompts-list")).toBe(true);
+    expect(JSON.stringify(localStorage)).not.toContain("未保存的私人草稿");
+    await userEvent.click(screen.getByRole("button", {name:"取消"}));
+    await goTo("首页");
+    await goTo("提示词");
+    await screen.findByText("论文写作");
+    expect(screen.queryByLabelText("提示词内容")).toBeNull();
+  });
   it("loads the list when opened and sends the selected assistant with each action", async () => {
     render(<App />);
     await goTo("提示词");

@@ -20,45 +20,98 @@ const (
 	msixWindowBytes = 256 << 10
 )
 
+// Version metadata stays in memory. Never substitute it for verification
+// of the actual downloaded package, publisher or installation channel.
+type msixProbeKey struct{ url, agent, arch string }
+type msixProbe struct {
+	url, etag string
+	identity  msixIdentity
+}
+
 type remoteRange struct {
-	ctx    context.Context
-	d      *toolDownloader
-	raw    string
-	start  int64
-	data   []byte
-	total  int64
-	window struct {
+	previous       msixProbe
+	finalURL, etag string
+	unchanged      bool
+	ctx            context.Context
+	d              *toolDownloader
+	raw            string
+	start          int64
+	data           []byte
+	total          int64
+	window         struct {
 		start int64
 		data  []byte
 	}
 }
 
-func (r *remoteRange) fetch(spec string) (int64, []byte, error) {
+func (r *remoteRange) fetch(start, end int64) (int64, []byte, error) {
 	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.raw, nil)
 	if err != nil {
 		return 0, nil, err
 	}
 	req.Header.Set("User-Agent", "JieshangAI-Installer/0.2")
-	req.Header.Set("Range", "bytes="+spec)
+	suffix := start < 0
+	if suffix {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d", start))
+		if r.previous.etag != "" {
+			req.Header.Set("If-None-Match", r.previous.etag)
+		}
+	} else {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end-1))
+		if r.etag != "" {
+			req.Header.Set("If-Range", r.etag)
+		}
+	}
 	res, err := r.d.client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer res.Body.Close()
+	etag := res.Header.Get("ETag")
+	var finalURL string
+	if res.Request != nil && res.Request.URL != nil {
+		finalURL = res.Request.URL.String()
+	}
+	if suffix && r.previous.etag != "" {
+		if res.StatusCode == http.StatusNotModified && etag == r.previous.etag && finalURL == r.previous.url {
+			r.unchanged = true
+			return 0, nil, nil
+		}
+		if res.StatusCode == http.StatusNotModified || res.StatusCode == http.StatusPreconditionFailed || res.StatusCode == http.StatusBadRequest {
+			// Some CDNs do not implement conditional ranges. Retry once
+			// without the validator, never trust an ambiguous 304.
+			res.Body.Close()
+			r.previous = msixProbe{}
+			return r.fetch(start, end)
+		}
+	}
 	if res.StatusCode != http.StatusPartialContent {
 		return 0, nil, fmt.Errorf("range status %d", res.StatusCode)
 	}
-	var first, last, total int64
-	if _, err = fmt.Sscanf(res.Header.Get("Content-Range"), "bytes %d-%d/", &first, &last); err != nil {
-		return 0, nil, errors.New("invalid content range")
+	if suffix {
+		_, size, _ := strings.Cut(res.Header.Get("Content-Range"), "/")
+		n, err := strconv.ParseInt(size, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, nil, errors.New("invalid content range")
+		}
+		start, end = max(0, n+start), n
+		r.finalURL = finalURL
+		if strongDownloadETag(etag) {
+			r.etag = etag
+		}
+	} else if r.etag != "" && etag != "" && etag != r.etag {
+		return 0, nil, errors.New("package changed during version check")
 	}
-	contentRange := res.Header.Get("Content-Range")
-	if total, err = strconv.ParseInt(contentRange[strings.LastIndex(contentRange, "/")+1:], 10, 64); err != nil || total <= 0 {
+	total, actualEnd, ok := downloadRange(res, start)
+	if !ok || actualEnd != end || end-start > msixTailBytes+msixWindowBytes || r.total != 0 && r.total != total {
 		return 0, nil, errors.New("invalid content range")
 	}
 	r.total = total
-	body, err := io.ReadAll(io.LimitReader(res.Body, msixTailBytes+msixWindowBytes))
-	return first, body, err
+	body, err := io.ReadAll(io.LimitReader(res.Body, end-start+1))
+	if err == nil && int64(len(body)) != end-start {
+		err = io.ErrUnexpectedEOF
+	}
+	return start, body, err
 }
 
 func serveFrom(p []byte, off, start int64, data []byte) (int, bool) {
@@ -83,7 +136,7 @@ func (r *remoteRange) ReadAt(p []byte, off int64) (int, error) {
 	if end >= r.total {
 		end = r.total - 1
 	}
-	start, data, err := r.fetch(fmt.Sprintf("%d-%d", off, end))
+	start, data, err := r.fetch(off, end+1)
 	if err != nil {
 		return 0, err
 	}
@@ -111,19 +164,35 @@ func (d *toolDownloader) remoteMSIXVersionFor(ctx context.Context, raw, agent, a
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	r := &remoteRange{ctx: ctx, d: d, raw: raw}
-	start, tail, err := r.fetch(fmt.Sprintf("-%d", msixTailBytes))
+	key := msixProbeKey{raw, agent, arch}
+	d.versionMu.Lock()
+	previous := d.versions[key]
+	d.versionMu.Unlock()
+	r := &remoteRange{ctx: ctx, d: d, raw: raw, previous: previous}
+	start, tail, err := r.fetch(-msixTailBytes, 0)
 	if err != nil {
 		return "", err
 	}
-	r.start, r.data = start, tail
-	z, err := zip.NewReader(r, r.total)
-	if err != nil {
-		return "", err
-	}
-	identity, err := readMSIXIdentity(z.File)
-	if err != nil {
-		return "", err
+	identity := previous.identity
+	if !r.unchanged {
+		// A fresh representation supersedes the old validator even if its
+		// replacement has only a weak ETag or fails manifest validation.
+		if previous.etag != "" {
+			d.versionMu.Lock()
+			if saved := d.versions[key]; saved.url == previous.url && saved.etag == previous.etag {
+				delete(d.versions, key)
+			}
+			d.versionMu.Unlock()
+		}
+		r.start, r.data = start, tail
+		z, err := zip.NewReader(r, r.total)
+		if err != nil {
+			return "", err
+		}
+		identity, err = readMSIXIdentity(z.File)
+		if err != nil {
+			return "", err
+		}
 	}
 	if err = checkMSIXIdentity(identity, agent, arch); err != nil {
 		return "", err
@@ -136,22 +205,50 @@ func (d *toolDownloader) remoteMSIXVersionFor(ctx context.Context, raw, agent, a
 	if identity.Version == "" {
 		return "", errors.New("桌面版安装包缺少版本信息")
 	}
+	if !r.unchanged && r.etag != "" && r.finalURL != "" && ctx.Err() == nil {
+		d.versionMu.Lock()
+		if d.versions == nil || len(d.versions) >= 32 {
+			d.versions = make(map[msixProbeKey]msixProbe)
+		}
+		d.versions[key] = msixProbe{url: r.finalURL, etag: r.etag, identity: identity}
+		d.versionMu.Unlock()
+	}
 	return identity.Version, nil
 }
 
 // firstRemoteMSIXVersion tries sources in order: one source being rate limited
 // or blocked in this network must not hide an available update.
-func (d *toolDownloader) firstRemoteMSIXVersion(ctx context.Context, sources []string, agent, arch string) (string, error) {
+func (d *toolDownloader) firstRemoteMSIXVersion(ctx context.Context, sources []string, agent, arch string, channel guiInfo) (string, error) {
 	var failures []error
+	var best string
 	for _, raw := range sources {
-		version, err := d.remoteMSIXVersion(ctx, raw, agent, arch)
+		// A working but lagging mirror is a fallback. Give the secondary
+		// mirror a short chance before checking the original vendor.
+		probeCtx := ctx
+		var cancel context.CancelFunc
+		if best != "" {
+			probeCtx, cancel = context.WithTimeout(ctx, 4*time.Second)
+		}
+		version, err := d.remoteMSIXVersionFor(probeCtx, raw, agent, arch, channel)
+		if cancel != nil {
+			cancel()
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		if err == nil {
-			return version, nil
+			if newerVersion(version, channel.Version) {
+				return version, nil
+			}
+			if newerVersion(version, best) {
+				best = version
+			}
+			continue
 		}
 		failures = append(failures, err)
-		if ctx.Err() != nil {
-			break
-		}
+	}
+	if best != "" {
+		return best, nil
 	}
 	return "", errors.Join(failures...)
 }

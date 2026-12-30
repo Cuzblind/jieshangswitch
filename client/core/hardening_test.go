@@ -167,6 +167,101 @@ func TestResolveManagedPathLegacyAndSymlink(t *testing.T) {
 	}
 }
 
+func TestOnlyOwnedTerminalCredentialRemovedOnRestore(t *testing.T) {
+	const legacy = "@echo off\r\nset \"PATH=%~dp0..\\tools\\bin;%PATH%\"\r\nset \"JIESHANGAI_CODEX_KEY=" + testSecret + "\"\r\ncall \"%~dp0..\\tools\\bin\\codex.cmd\"\r\n"
+	for _, engine := range []configEngine{"go", "powershell"} {
+		t.Run(string(engine), func(t *testing.T) {
+			p := Paths{Root: t.TempDir()}
+			const relative = ".jieshangai/launch/codex-terminal.cmd"
+			path := filepath.Join(p.Root, relative)
+			seed(t, p.Root, map[string]string{relative: legacy + "rem user change\r\n"})
+			if err := engine.restore(t, p, true); err != nil {
+				t.Fatal(err)
+			}
+			if b, err := os.ReadFile(path); err != nil || string(b) != legacy+"rem user change\r\n" {
+				t.Fatal("removed a modified file")
+			}
+			seed(t, p.Root, map[string]string{relative: legacy})
+			if _, err := p.RestoreAgent("claude", RestoreOpts{Confirm: true}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal("Claude restore touched Codex", err)
+			}
+			if err := engine.restore(t, p, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("credential script still exists", err)
+			}
+		})
+	}
+}
+
+func TestClaudeResyncKeepsUserEditsRecoverable(t *testing.T) {
+	for _, engine := range configEngines {
+		t.Run(string(engine), func(t *testing.T) {
+			p := Paths{Root: t.TempDir()}
+			seed(t, p.Root, map[string]string{claudeKey: nativeClaude})
+			for i := range 4 {
+				if i == 2 {
+					raw, err := os.ReadFile(p.ClaudeSettings())
+					if err != nil {
+						t.Fatal(err)
+					}
+					edited := bytes.Replace(raw, []byte("{"), []byte("{\"userTheme\":\"green\","), 1)
+					if err := os.WriteFile(p.ClaudeSettings(), edited, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var err error
+				if engine == "go" {
+					err = p.WriteClaude(ClaudeOpts{Origin: testOrigin, Secret: testSecret, Model: []string{"one", "two", "three", "four"}[i]})
+				} else {
+					err = engine.write(t, p, "claude")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				paths, err := p.EditedForAgent("claude")
+				if err != nil || (len(paths) == 1) != (i >= 2) {
+					t.Fatalf("after sync %d: edited %v, error %v", i, paths, err)
+				}
+			}
+			raw, err := os.ReadFile(p.ClaudeSettings())
+			if err != nil || !bytes.Contains(raw, []byte("green")) {
+				t.Fatal("synchronization lost edits", err)
+			}
+			before := tree(t, p.Root)
+			if err := engine.restore(t, p, false); err == nil {
+				t.Fatal("missing edit confirmation")
+			}
+			diffTrees(t, "declined", before, tree(t, p.Root))
+			if err := engine.restore(t, p, true); err != nil {
+				t.Fatal(err)
+			}
+			assertRecoveryCopy(t, p, claudeKey, raw)
+			if orig, err := os.ReadFile(p.ClaudeSettings()); err != nil || string(orig) != nativeClaude {
+				t.Fatal("original not restored", err)
+			}
+		})
+	}
+}
+
+func assertRecoveryCopy(t *testing.T, p Paths, key string, expected []byte) string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(p.Dir(), filepath.Base(key)+".recovery.*"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected one recovery copy for %s, got %d, %v", key, len(matches), err)
+	}
+	saved, err := os.ReadFile(matches[0])
+	if err != nil || !bytes.Equal(saved, expected) {
+		t.Fatalf("incorrect recovery bytes for %s: %v", key, err)
+	}
+	assertPOSIXMode(t, matches[0], 0600)
+	return ".jieshangai/" + filepath.Base(matches[0])
+}
+
 func TestRestoreRecoversCorruptLiveConfig(t *testing.T) {
 	for _, engine := range configEngines {
 		t.Run(string(engine), func(t *testing.T) {

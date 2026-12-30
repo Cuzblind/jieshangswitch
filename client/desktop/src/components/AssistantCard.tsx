@@ -321,7 +321,6 @@ export type AssistantProps = {
   payerDetail?: boolean;
   act: (action: Action, agent?: Agent, mode?: UpdateMode) => void;
   cancelInstall: (agent?: Agent) => void;
-  onSwitchTier?: (agent: Agent, tier: string) => void;
   onSelectModel?: (agent: Agent, opts: { model?: string; mode?: "native" | "cn" | "desktop"; tier?: string }) => void;
   onOpenModels?: (agent: Agent) => void;
   onOpenDetail?: (agent: Agent, tab: DetailTab) => void;
@@ -451,9 +450,7 @@ export function deriveAssistant(props: AssistantProps) {
   const retryConnection = firstInstall && !!state?.authorized && !!(task?.error || task?.cancelled);
   const summaryModel = agent === "claude" ? catalog?.desktop_model : catalog?.active_model || catalog?.default_model;
   const summaryModelName = (catalog?.models ?? []).find(m => m.id === summaryModel)?.display_name || summaryModel;
-  const warnings: ReturnType<typeof versionWarnings> = tool
-    ? versionWarnings(tool, catalog)
-    : { gui: undefined, cli: undefined, guiOther: undefined, otherModel: undefined };
+  const warnings = versionWarnings(tool, catalog);
   const registrationIssue = !!tool?.guiRegistrationIssue;
   const repairWindows = !!tool?.guiInstalled && !tool.guiExternal && !install.aliasDenied && (install.registration || registrationIssue) && !!state?.os?.toLowerCase().startsWith("windows");
   const pathNotice = task && !task.busy && !task.cancelled && !task.component?.startsWith("update") && task.component !== "gui" &&
@@ -513,7 +510,7 @@ export function deriveAssistant(props: AssistantProps) {
     if (registrationIssue) return { tone: "warn", kind: "action", text: cliReady ? "桌面版注册异常 · 可以先用命令行" : "Windows 报告桌面版注册异常" };
     if (tool?.cliProbeFailed && !tool.guiProbeFailed && !rawError) return { tone: "warn", kind: "advisory", text: "命令行版本待确认 · 原来的入口已保留" };
     if (tool?.guiProbeFailed) return { tone: "warn", kind: "advisory", text: cliReady ? "桌面版状态待确认 · 可以先用命令行" : "桌面版状态待确认" };
-    if (warnings.gui && !(agent === "codex" && tool?.runtimeAt)) return { tone: "warn", kind: "action", text: "桌面版需要更新才能用当前模型" };
+    if (warnings.gui && !warnings.historical) return { tone: "warn", kind: "action", text: "桌面版需要更新才能用当前模型" };
     if (warnings.cli && !desktopReady) return { tone: "warn", kind: "action", text: "命令行需要更新才能用当前模型" };
     if (partialInstall) return { tone: "warn", kind: "advisory", text: install.failedPart === "gui" ? "命令行可以使用 · 桌面版未装好" : "桌面版可以打开 · 命令行未装好" };
     if (updateFailed) return { tone: "idle", kind: "advisory", text: "已检测到原版本 · 上次更新未完成" };
@@ -794,7 +791,7 @@ export function AssistantCard(props: AssistantProps) {
   if (m.showCheck && !m.disabled) {
     menuItems.push({ sep: true, label: "检查连接（免费）", icon: Activity, run: () => (m.local ? m.act("refresh") : m.act("check", agent)), disabled: m.off || (!!m.task?.busy && !m.cliUsableWhileGuiInstalls) });
   }
-  if (m.ready && !m.disabled) {
+  if (m.ready && !m.disabled && !catalog?.needs_replacement) {
     menuItems.push({ label: "测试模型回复（按量计费）", icon: MessageSquare, run: () => m.act("test-chat", agent), disabled: m.off || (!!m.task?.busy && !m.cliUsableWhileGuiInstalls) });
   }
   if (m.onOpenDetail && m.tool && (m.tool.cliInstalled || m.tool.guiInstalled)) menuItems.push({ label: "版本与组件", icon: RefreshCw, run: () => openDetail("versions") });
@@ -1172,7 +1169,7 @@ export function AssistantDetail(props: AssistantProps & { tab: DetailTab; onSwit
           }
         />
       )}
-      {m.ready && (
+      {m.ready && !m.catalog?.needs_replacement && (
         <Section title="测试模型回复"
           note={agent === "claude" ? "用命令行模型发一条短消息，确认后按实际用量计费。不能确认桌面版是否已加载模型。" : "发一条极短的真实对话验证模型响应，确认后按实际用量计费。"}
           action={

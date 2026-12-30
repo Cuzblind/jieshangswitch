@@ -22,10 +22,10 @@ export function versionGap(tool: Tool | undefined, model: CatalogModel | undefin
   }
 }
 
-export function versionWarnings(tool: Tool, catalog?: CatalogSnapshot) {
+export function versionWarnings(tool: Tool | undefined, catalog?: CatalogSnapshot) {
   const models = catalog?.enabled ? catalog.models ?? [] : [];
   const active = catalog?.active_model || catalog?.default_model;
-  const desktop = tool.agent === "claude" ? catalog?.desktop_model : active;
+  const desktop = tool?.agent === "claude" ? catalog?.desktop_model : active;
   const selected = models.find(m => m.id === desktop);
   // The default model itself is affected: the assistant needs an update to work.
   const gui = versionGap(tool, selected, "gui");
@@ -33,10 +33,23 @@ export function versionWarnings(tool: Tool, catalog?: CatalogSnapshot) {
   // A desktop conversation can still pick another model. In particular, a
   // Sonnet default does not protect a conversation switched to Opus. That is a
   // heads-up, not a failure: the default keeps working.
-  const opus = tool.agent === "claude" && !gui
+  const opus = tool?.agent === "claude" && !gui
     ? models.find(m => m.id === "claude-opus-5-5" && m.id !== desktop && m.desktop_id !== "" && m.visibility !== "hide")
     : undefined;
   const guiOther = opus ? versionGap(tool, opus, "gui") : undefined;
   const otherModel = guiOther ? opus?.display_name || "Opus 5.5" : undefined;
-  return { gui, cli, guiOther, otherModel };
+  const historical = tool?.agent === "codex" && !!gui && !!tool.runtimeAt;
+  return { gui, cli, guiOther, otherModel, historical };
+}
+
+export function versionNotice(tool: Tool, catalog?: CatalogSnapshot) {
+  const { gui, cli, historical } = versionWarnings(tool, catalog);
+  const desktop = gui && !historical;
+  if (!desktop && !cli) return;
+  const name = tool.agent === "claude" ? "Claude" : "Codex";
+  const component = desktop ? (cli ? "桌面版和命令行" : "桌面版") : "命令行";
+  return {
+    title: `${name} ${component}版本偏低`,
+    body: `当前模型需要更高版本。请在接上AI 查看${component}版本，或换用兼容的模型。`,
+  };
 }

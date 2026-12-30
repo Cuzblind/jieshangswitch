@@ -157,7 +157,7 @@ describe("home layout", () => {
     expect(api.action).toHaveBeenLastCalledWith("launch-gui", "codex", false);
     // Offline: free checks stay, the paid test message waits for a confirmed connection.
     const offlineMenu = await openMenu("Codex");
-    expect(within(offlineMenu).queryByRole("menuitem", { name: /发一句话/ })).toBeNull();
+    expect(within(offlineMenu).queryByRole("menuitem", { name: /测试模型回复/ })).toBeNull();
     await userEvent.click(within(offlineMenu).getByRole("menuitem", { name: "在命令行中打开" }));
     expect(api.action).toHaveBeenLastCalledWith("launch", "codex", false);
     await userEvent.click(screen.getByRole("button", { name: "刷新余额" }));
@@ -190,7 +190,7 @@ describe("home layout", () => {
 
   it("distinguishes a connected account and a written menu from Claude loading it", async () => {
     api.state.mockResolvedValue(fixture({
-      statuses: [{ ...fixture().statuses[0], workspaceLabel: "个人工作区", accountLabel: "a***@example.com" }, fixture().statuses[1]],
+      statuses: [{ ...fixture().statuses[0], testProof: "approved", workspaceLabel: "个人工作区", accountLabel: "a***@example.com" }, fixture().statuses[1]],
       tools: [tool({ cliVersion: "2.1.347" }), tool({ agent: "codex" })], catalogs: { claude: {
       enabled: true, agent: "claude", version: 1, tier: "balanced", gui_model_synced: true,
       desktop_model: "gpt-6.3-astra", default_model: "claude-opus-5-5", active_model: "claude-opus-5-5",
@@ -200,7 +200,7 @@ describe("home layout", () => {
     const card = within(await screen.findByRole("article", { name: "Claude Code" }));
     expect(await card.findByText("可以使用 · 桌面版用 gpt-6.3-astra")).toBeVisible();
     expect(card.queryByText("能用了")).toBeNull();
-    await pickMenu("Claude Code", /测试模型回复/);
+    await pickMenu("Claude Code", /测试模型回复（按量计费）/);
     const dialog = await screen.findByRole("dialog", { name: "发送一条测试消息？" });
     expect(dialog).toHaveTextContent("命令行模型 · claude-opus-5-5");
     expect(dialog).toHaveTextContent("无法确认 Claude 桌面版是否已加载模型");

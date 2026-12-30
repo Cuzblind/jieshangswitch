@@ -58,34 +58,79 @@ type RemoteSkillItem struct {
 
 // RemoteSkillsCatalog is cached on DesktopState for the Desktop Skills page.
 type RemoteSkillsCatalog struct {
-	Categories  []RemoteSkillCategory  `json:"categories"`
-	Items       []RemoteSkillItem      `json:"items"`
-	Entitlement RemoteSkillEntitlement `json:"entitlement"`
+	Agent        string `json:"agent,omitempty"`
+	AccountAgent string `json:"accountAgent,omitempty"`
+	scope        string
+	Categories   []RemoteSkillCategory  `json:"categories"`
+	Items        []RemoteSkillItem      `json:"items"`
+	Entitlement  RemoteSkillEntitlement `json:"entitlement"`
 }
 
-func (a *App) desktopSkillSecret(preferredAgent string) string {
+// A user with only one connected assistant can install its skills for
+// either tool. Keep the billing account separate from the destination.
+func (a *App) desktopSkillAccount(preferredAgent string) (string, string) {
 	candidates := []string{"claude", "codex"}
-	if validAgent(preferredAgent) {
-		if preferredAgent == "codex" {
-			candidates = []string{"codex", "claude"}
-		}
+	if preferredAgent == "codex" {
+		candidates = []string{"codex", "claude"}
 	}
 	for _, ag := range candidates {
 		if secret, ok := a.env.Configured(ag, a.origin); ok && strings.TrimSpace(secret) != "" {
-			return secret
+			return ag, secret
 		}
 	}
-	return ""
+	return "", ""
+}
+
+// Never use the home wallet as a fallback for an assistant-specific action.
+func (a *App) assistantRechargeWorkspace(agent string) (*WorkspaceInfo, error) {
+	stale := errors.New("暂时无法确认所选助手的充值工作区，请先刷新账户。")
+	if !validAgent(agent) {
+		return nil, stale
+	}
+	secret := a.configuredDesktopSecret(agent)
+	if secret == "" {
+		return nil, stale
+	}
+	a.mu.Lock()
+	var payer string
+	for _, st := range a.statuses {
+		if st.Agent == agent && st.State == "ok" && a.catalogSecrets[agent] == secret && !a.catalogWithdrawnLocked(agent) {
+			payer = st.payerKey
+		}
+	}
+	epoch := a.catalogEpoch[agent]
+	a.mu.Unlock()
+	if payer == "" {
+		return nil, stale
+	}
+	_, meta, _, status := a.checkDesktopBalance(agent, secret, gatewayReadAttempts)
+	if status != connOK || meta == nil || walletIdentityKey(agent, meta) != payer {
+		return nil, stale
+	}
+	a.connectionMu.Lock()
+	defer a.connectionMu.Unlock()
+	if a.configuredDesktopSecret(agent) != secret {
+		return nil, stale
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.catalogEpoch[agent] != epoch || a.catalogWithdrawnLocked(agent) {
+		return nil, stale
+	}
+	return meta.workspace, nil
 }
 
 func (a *App) loadReservedRemoteSkillsCatalog(epoch, seq uint64, preferredAgent string) error {
+	if preferredAgent != "" && !validAgent(preferredAgent) {
+		return errors.New("请选择 Claude Code 或 Codex")
+	}
 	a.connectionMu.Lock()
 	a.mu.Lock()
-	stale := epoch != a.walletEpoch
+	stale := epoch != a.walletEpoch || seq != a.skillCatalogReq
 	a.mu.Unlock()
-	secret := ""
+	var account, secret string
 	if !stale {
-		secret = a.desktopSkillSecret(preferredAgent)
+		account, secret = a.desktopSkillAccount(preferredAgent)
 	}
 	a.connectionMu.Unlock()
 	if stale {
@@ -103,15 +148,20 @@ func (a *App) loadReservedRemoteSkillsCatalog(epoch, seq uint64, preferredAgent 
 	cat, err := a.fetchRemoteSkillsCatalog(secret)
 	a.connectionMu.Lock()
 	defer a.connectionMu.Unlock()
-	currentSecret := a.desktopSkillSecret(preferredAgent)
+	currentAccount, currentSecret := a.desktopSkillAccount(preferredAgent)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if epoch != a.walletEpoch || seq != a.skillCatalogReq || currentSecret != secret {
+	if epoch != a.walletEpoch || seq != a.skillCatalogReq || currentSecret != secret || currentAccount != account {
 		return nil
 	}
 	if err != nil {
+		a.skillCatalog = nil
 		return err
 	}
+	if preferredAgent == "" {
+		preferredAgent = account
+	}
+	cat.Agent, cat.AccountAgent, cat.scope = preferredAgent, account, desktopCredentialScope(a.origin, secret)
 	a.skillCatalog = cat
 	return nil
 }
@@ -154,13 +204,16 @@ func (a *App) fetchRemoteSkillsCatalog(secret string) (*RemoteSkillsCatalog, err
 	return &out.Data, nil
 }
 
-func (a *App) remoteSkillItem(secret, slug string) (RemoteSkillItem, error) {
+func (a *App) remoteSkillItem(agent, account, secret, slug string) (RemoteSkillItem, error) {
 	a.mu.Lock()
 	catalog := a.skillCatalog
 	a.mu.Unlock()
 	// Keep the digest of the item shown to the user. For direct installs that
 	// have no cached item, check the catalog before downloading the archive.
-	if catalog != nil {
+	if catalog != nil && catalog.Agent == agent {
+		if catalog.AccountAgent != account || catalog.scope != desktopCredentialScope(a.origin, secret) {
+			return RemoteSkillItem{}, errors.New("连接已变化，请刷新官方 Skill 广场后再安装")
+		}
 		for _, item := range catalog.Items {
 			if item.Slug == slug {
 				return item, nil
@@ -187,11 +240,11 @@ func (a *App) installRemoteSkill(agent, slug string) ([]Skill, error) {
 	if !reRemoteSkillSlug.MatchString(slug) {
 		return nil, errors.New("Skill 标识无效，已拒绝安装")
 	}
-	secret := a.desktopSkillSecret(agent)
+	account, secret := a.desktopSkillAccount(agent)
 	if secret == "" {
 		return nil, errors.New("请先接上 Claude Code 或 Codex 后再一键安装")
 	}
-	item, err := a.remoteSkillItem(secret, slug)
+	item, err := a.remoteSkillItem(agent, account, secret, slug)
 	if err != nil {
 		return nil, err
 	}
@@ -259,6 +312,9 @@ func (a *App) installRemoteSkill(agent, slug string) ([]Skill, error) {
 	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, errors.New("这不是可以打开的 zip 文件")
+	}
+	if user, current := a.desktopSkillAccount(agent); user != account || current != secret {
+		return nil, errors.New("连接已变化，请刷新官方 Skill 广场后再安装")
 	}
 	return importSkillZip(agent, z.File, slug+".zip", slug, skillSourceRemote)
 }

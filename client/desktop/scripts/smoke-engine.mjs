@@ -41,6 +41,7 @@ const state = {
   },
   claims: 0,
   checks: 0,
+  checkedKeys: [],
   chatCalls: { claude: 0, codex: 0 },
   tierSwitches: 0,
   dropTierReply: false,
@@ -104,6 +105,7 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 401, { success: false, message: "unauthorized" });
     }
     state.checks++;
+    state.checkedKeys.push(auth);
     return sendJson(res, 200, {
       object: "list",
       data: [
@@ -183,10 +185,13 @@ const server = createServer(async (req, res) => {
     });
   }
   if (req.method === "POST" && url.pathname === "/v1/messages") {
-    if (!state.tiersByKey[auth]) {
-      return sendJson(res, 401, { success: false, message: "unauthorized" });
-    }
     state.chatCalls.claude++;
+    const body = await readBody(req);
+    if (auth !== "sk-smoke-claude" || req.headers["x-api-key"] !== auth ||
+        body.model !== models.native || body.max_tokens !== 8 || body.messages?.length !== 1 ||
+        body.messages[0].role !== "user" || body.messages[0].content !== "Reply OK") {
+      return sendJson(res, 400, { error: "wrong Claude credential, model or payload" });
+    }
     return sendJson(res, 200, {
       id: "msg_smoke",
       model: "claude-sonnet-4-5",
@@ -194,10 +199,12 @@ const server = createServer(async (req, res) => {
     });
   }
   if (req.method === "POST" && url.pathname === "/v1/responses") {
-    if (!state.tiersByKey[auth]) {
-      return sendJson(res, 401, { success: false, message: "unauthorized" });
-    }
     state.chatCalls.codex++;
+    const body = await readBody(req);
+    if (auth !== "sk-smoke-codex" || body.model !== models.codex ||
+        body.max_output_tokens !== 16 || body.input !== "Reply OK") {
+      return sendJson(res, 400, { error: "wrong Codex credential, model or payload" });
+    }
     return sendJson(res, 200, {
       id: "resp_smoke",
       model: "gpt-5",
@@ -413,7 +420,7 @@ function startEngine(engineBin, env) {
     const waiting = pending.get(msg.id);
     if (!waiting) return;
     if (msg.error) waiting.reject(new Error(msg.error));
-    else waiting.resolve(msg.state);
+    else waiting.resolve(msg.mcpDetail ?? msg.state);
   });
   child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
   function fail(error) {
@@ -619,12 +626,28 @@ async function main() {
     console.log("[smoke] PASS 3/14: Tier change and lost reply recovered without repeating PUT");
 
     // Strict /v1/models check + real test-chat message probe
+    const beforeChecks = state.checks;
     const stCheck = await request({ action: "check", agent: "claude" });
     assert.match(stCheck.view?.notice ?? "", /^模型目录连接检查通过/);
-    assert.ok(state.checks >= 1);
-    const stChat = await request({ action: "test-chat", agent: "claude" });
+    assert.equal(state.checks, beforeChecks + 1);
+    assert.equal(state.checkedKeys.at(-1), "sk-smoke-claude");
+    const checked = await call("check", "codex");
+    assert.equal(state.checks, beforeChecks + 2);
+    assert.equal(state.checkedKeys.at(-1), "sk-smoke-codex");
+    const approval = (snapshot, agent) => {
+      const testProof = snapshot.statuses.find(s => s.agent === agent)?.testProof;
+      assert.ok(testProof && !testProof.includes("sk-smoke"), "missing or unsafe approval");
+      return { confirm: true, approval: testProof };
+    };
+    const claudeApproval = approval(checked, "claude");
+    await assert.rejects(call("test-chat", "codex", claudeApproval), /未发送/);
+    await assert.rejects(call("test-chat", "claude"), /未发送/);
+    assert.deepEqual(state.chatCalls, { claude: 0, codex: 0 });
+    const stChat = await call("test-chat", "claude", claudeApproval);
     assert.ok(stChat.view?.notice?.startsWith("命令行模型对话已通"), `expected Claude chat probe pass notice, got ${stChat.view?.notice}`);
-    const codexChat = await call("test-chat", "codex");
+    await assert.rejects(call("test-chat", "claude", claudeApproval), /未发送/);
+    assert.deepEqual(state.chatCalls, { claude: 1, codex: 0 });
+    const codexChat = await call("test-chat", "codex", approval(stChat, "codex"));
     assert.match(codexChat.view?.notice ?? "", /对话已通/);
     assert.deepEqual(state.chatCalls, { claude: 1, codex: 1 });
     for (const path of ["/v1/messages", "/v1/responses"]) {
@@ -748,8 +771,14 @@ async function main() {
         const enabled = await call("mcp-enable", agent, { promptId: id });
         assert.equal(enabled.mcp[agent].find(item => item.id === id)?.enabled, true);
         assertMcpProjection(agent, input);
-        const edited = { ...input, ...(input.type === "stdio" ? { args: ["--edited"] } : { url: `${input.url}/edited` }) };
-        await saveMcp(agent, { ...edited, id, [secretField]: { [secretName]: "" } });
+        const masked = { [secretName]: "" };
+        await saveMcp(agent, { ...input, id, [secretField]: masked });
+        assertMcpProjection(agent, input);
+        const edited = { ...input, ...(input.type === "stdio" ? { args: ["--edited"] } : { url: `${input.url}/edited` }),
+          [secretField]: { [secretName]: "replacement-value" } };
+        await assert.rejects(saveMcp(agent, { ...edited, id, [secretField]: masked }), /重新填写/);
+        assertMcpProjection(agent, input);
+        await saveMcp(agent, { ...edited, id });
         assertMcpProjection(agent, edited);
         const disabled = await call("mcp-disable", agent, { promptId: id });
         assert.equal(disabled.mcp[agent].find(item => item.id === id)?.enabled, false);
@@ -771,16 +800,18 @@ async function main() {
     const largeSize = frameSize(largeMcp);
     assert.ok(largeSize > 64 * 1024 && largeSize < 256 * 1024);
     const largeId = await saveMcp("claude", largeMcp);
-    function assertLargeMcp(desktop) {
-      const saved = desktop.mcp?.claude?.find(item => item.id === largeId);
-      assert.ok(saved);
+    async function assertLargeMcp(desktop) {
+      const row = desktop.mcp?.claude?.find(item => item.id === largeId);
+      assert.equal(row?.summaryOnly, true);
+      assert.equal(row.args, undefined);
+      const saved = await call("mcp-list", "claude", { promptId: largeId });
       const { env: secrets, ...fields } = largeMcp;
       assert.deepEqual(saved, {
         ...fields, id: largeId, enabled: false,
         env: Object.fromEntries(Object.keys(secrets).map(key => [key, ""])),
       });
     }
-    assertLargeMcp(await call("mcp-list", "claude"));
+    await assertLargeMcp(await call("mcp-list", "claude"));
     await call("mcp-enable", "claude", { promptId: largeId });
     assertMcpProjection("claude", largeMcp);
     await call("mcp-disable", "claude", { promptId: largeId });
@@ -792,7 +823,7 @@ async function main() {
       assert.rejects(request(mcpPayload(oversizedMcp)), /请求过大.*256 KiB/),
       call("mcp-list", "claude"),
     ]);
-    assertLargeMcp(recovered);
+    await assertLargeMcp(recovered);
     assert.ok(!recovered.mcp.claude.some(item => item.name === oversizedMcp.name));
     await call("mcp-delete", "claude", { promptId: largeId });
     console.log("[smoke] PASS 11/14: Oversized request received its error and the immediately following request succeeded");

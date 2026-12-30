@@ -161,8 +161,9 @@ describe("SkillsPanel", () => {
     await userEvent.click(screen.getByRole("button", { name: "复制命令 · 文献综述助手" }));
     expect(writeText).toHaveBeenCalledWith("npx skills add lab/lit-helper");
 
-    await userEvent.click(screen.getByRole("button", { name: "去充值解锁 · Nature 科研配色绘图" }));
-    expect(onRecharge).toHaveBeenCalledOnce();
+    expect(screen.getByText("不支持 Claude Code")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "去充值解锁 · Nature 科研配色绘图" })).toBeNull();
+    expect(onRecharge).not.toHaveBeenCalled();
 
     await userEvent.click(screen.getByRole("button", { name: "科研绘图" }));
     expect(screen.getByText("Nature 科研配色绘图")).toBeInTheDocument();

@@ -177,7 +177,9 @@ func TestLoadGUIMirrorConfigRecoversAfterTransientFailureAndCancel(t *testing.T)
 	}
 
 	failMode.Store(0)
-	time.Sleep(40 * time.Millisecond)
+	m.mirrorMu.Lock()
+	m.mirrorCheckedAt = time.Now().Add(-time.Hour)
+	m.mirrorMu.Unlock()
 
 	rel, ok := m.overrideGUIRelease(context.Background(), "claude")
 	if !ok || rel.URL != "https://dl.jieshangai.com/gui/claude/mac.zip" {
@@ -467,9 +469,15 @@ func TestWalletSwitchClearsUsageAndRejectsLateStaleResponse(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	release := sync.OnceFunc(func() { close(usageRelease) })
+	defer release()
 	a, _ := testDesktopApp(t, srv)
-	_ = a.env.Write("claude", srv.URL, personalKey)
-	_ = a.env.Write("codex", srv.URL, teamKey)
+	if err := a.env.Write("claude", srv.URL, personalKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.env.Write("codex", srv.URL, teamKey); err != nil {
+		t.Fatal(err)
+	}
 	a.desktopRefresh()
 	if st := a.DesktopState(); st.Workspace == nil || st.Workspace.Kind != "personal" {
 		t.Fatalf("expected personal workspace first, got %+v", st.Workspace)
@@ -481,13 +489,13 @@ func TestWalletSwitchClearsUsageAndRejectsLateStaleResponse(t *testing.T) {
 		defer close(done)
 		_, _ = a.fetchUsage("24h")
 	}()
-	<-usageStarted
+	waitDesktopRead(t, usageStarted)
 	mu.Lock()
 	personalRevoked = true
 	mu.Unlock()
 	a.desktopRefresh()
-	close(usageRelease)
-	<-done
+	release()
+	waitDesktopRead(t, done)
 
 	st := a.DesktopState()
 	if st.Workspace == nil || st.Workspace.Kind != "team" {
@@ -535,5 +543,56 @@ func TestOpenWebAndCodexSwitchAccount(t *testing.T) {
 	}
 	if !strings.Contains(openedURL, "agent=codex") || !strings.Contains(openedURL, "continue=1") {
 		t.Fatalf("switch-account for codex-only opened %q, want agent=codex&continue=1", openedURL)
+	}
+}
+
+func TestConcurrentMirrorIndexReadersShareOneRequest(t *testing.T) {
+	var hits atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		_, _ = w.Write([]byte(`{"claude":{"mac":"https://dl.jieshangai.com/gui/claude/mac.zip"}}`))
+	}))
+	defer srv.Close()
+	m := &toolManager{goos: "darwin", arch: "arm64", origin: srv.URL}
+	simultaneousChecks(t, started, release, func(ctx context.Context) {
+		if m.loadGUIMirrorConfig(ctx) == nil {
+			t.Error("reader missed shared result")
+		}
+	})
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("fetched mirror index %d times", n)
+	}
+}
+func TestCanceledMirrorLookupDoesNotBlockOtherReaders(t *testing.T) {
+	started := make(chan struct{})
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(started)
+			<-r.Context().Done()
+			return
+		}
+		_, _ = w.Write([]byte(`{"claude":{"mac":"https://dl.jieshangai.com/gui/claude/mac.zip"}}`))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := &toolManager{origin: srv.URL}
+	done := make(chan struct{})
+	go func() { defer close(done); m.loadGUIMirrorConfig(ctx) }()
+	waitDesktopRead(t, started)
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	if m.loadGUIMirrorConfig(canceled) != nil {
+		t.Fatal("canceled waiter used result")
+	}
+	cancel()
+	waitDesktopRead(t, done)
+	if m.loadGUIMirrorConfig(t.Context()) == nil || hits.Load() != 2 {
+		t.Fatal("canceled reader poisoned cache")
 	}
 }

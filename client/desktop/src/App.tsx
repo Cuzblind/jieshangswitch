@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import type { PromptDrafts } from "@/components/PromptsPanel";
 import firstPrompt from "@/first-prompt.txt?raw";
 import { TestMessageDialog, testMessageIdentity } from "@/components/TestMessageDialog";
 import "@/i18n";
@@ -45,7 +46,8 @@ import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
 import { FluidHoverHighlight } from "@/components/fluid-hover-highlight";
 import { AssistantCard, AssistantDetail, PayerPill, TierSelector, deriveAssistant, shortName, tierHint, tierLabel, type DetailTab, type StatusKind } from "@/components/AssistantCard";
 import { SetupWizard } from "@/components/SetupWizard";
-import { versionWarnings } from "@/lib/tool-versions";
+import { versionNotice } from "@/lib/tool-versions";
+import { useClientUpdateCheck } from "@/hooks/use-client-update-check";
 import { batchUpdates, needsDesktopReview, needsSetupRecheck } from "@/lib/install-feedback";
 import { defaultTrayPrefs, focusMainWindow, getTrayPrefs, onTrayLaunch, setTrayPrefs, systemNotify, type TrayPrefs } from "@/lib/tray";
 import { CommandPalette } from "@/components/CommandPalette";
@@ -67,6 +69,7 @@ import {
   hasLocalConnection,
   desktopCatalog,
   desktopMcpAction,
+  desktopMcpDetail,
   desktopSetWorkDir,
   desktopSkillAction,
   desktopSkillsCatalog,
@@ -75,7 +78,6 @@ import {
   desktopUsage,
   desktopWalletIdentity,
   onDesktopState,
-  checkAppUpdate,
   applyAppUpdate,
   cancelAppUpdate,
   onAppUpdateProgress,
@@ -161,6 +163,11 @@ function AgentTabs({ value, busy, onChange }: { value: Agent; busy: boolean; onC
 
 const message = (err: unknown, fallback: string) => (typeof err === "string" ? err : fallback);
 
+function skillCatalogKey(state: DesktopState | undefined, agent: Agent) {
+  return JSON.stringify([agent, state?.connectionEpoch, desktopWalletIdentity(state),
+    state?.statuses.map(s => [s.agent, s.state === "ok", s.workspaceLabel, s.accountLabel])]);
+}
+
 function DesktopShell() {
   const { mode, setMode } = useTheme();
   const lastFocusRefreshRef = useRef(0);
@@ -171,6 +178,7 @@ function DesktopShell() {
   const catalogRequestRef = useRef(0);
   const skillCatalogRequestRef = useRef(0);
   const panelRequestRef = useRef(0);
+  const promptDrafts = useRef<PromptDrafts>({});
 
   const [state, setState] = useState<DesktopState>();
   const stateRef = useRef(state);
@@ -259,9 +267,8 @@ function DesktopShell() {
   const [skillCatalogLoading, setSkillCatalogLoading] = useState(false);
   const [skillCatalogError, setSkillCatalogError] = useState("");
   const [clientUpdate, setClientUpdate] = useState<AppUpdate>();
-  const [availableUpdate, setAvailableUpdate] = useState<AppUpdate>();
-  const [availableVersion, setAvailableVersion] = useState("");
-  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState("");
+  const { check: checkAppUpdate, available: availableUpdate } = useClientUpdateCheck();
+  const availableVersion = availableUpdate ? availableUpdate.version || "新版本" : "";
   const [clientChecking, setClientChecking] = useState(false);
   const [clientUpdating, setClientUpdating] = useState(false);
   const [updateProgress, setUpdateProgress] = useState("");
@@ -367,31 +374,6 @@ function DesktopShell() {
     };
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    const timer = window.setTimeout(() => {
-      try {
-        const key = "jieshangai:client-update-check";
-        if (Date.now() - Number(localStorage.getItem(key) || 0) < 86400000) return;
-        localStorage.setItem(key, String(Date.now()));
-      } catch {
-        /* Manual checking remains available. */
-      }
-      void checkAppUpdate()
-        .then((update) => {
-          if (active && update.available) {
-            setAvailableUpdate(update);
-            setAvailableVersion(update.version || "新版本");
-          }
-        })
-        .catch(() => {});
-    }, 5000);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, []);
-
   const busy = pending || !!state?.view.busy || clientUpdating;
   const unavailable = state?.engineReady === false || !!state?.engineError;
   const switches = useAssistantSwitches(state, busy || unavailable, applyState);
@@ -466,9 +448,6 @@ function DesktopShell() {
     setError("");
     try {
       const update = await checkAppUpdate();
-      setAvailableUpdate(update.available ? update : undefined);
-      setAvailableVersion(update.available ? update.version || "新版本" : "");
-      if (update.available) setDismissedUpdateVersion("");
       setClientUpdate(update);
     } catch (err) {
       setError(message(err, "更新检查未完成，当前版本仍可使用。"));
@@ -556,8 +535,11 @@ function DesktopShell() {
       if (next === "prompts") applyState(await desktopPromptAction("prompts-list", agent));
       if (next === "mcp") applyState(await desktopMcpAction("mcp-list", agent));
       if (next === "skills") {
-        applyState(await desktopSkillAction("skills-list", agent));
-        void loadSkillCatalog(agent);
+        const local = await desktopSkillAction("skills-list", agent);
+        if (panelRequest !== panelRequestRef.current || pageRef.current !== next) return;
+        // A slow local list must not replace a newer remote catalog.
+        setState(prev => prev && (prev.revision ?? 0) <= (local.revision ?? 0)
+          ? { ...prev, skills: local.skills, skillsUnavailable: local.skillsUnavailable } : prev);
       }
     } catch (err) {
       if (panelRequest !== panelRequestRef.current || pageRef.current !== next) return;
@@ -578,28 +560,28 @@ function DesktopShell() {
     ++panelRequestRef.current;
     if (next === "usage") lastUsageWalletRef.current = "";
     if (next === "models") lastCatalogKeyRef.current = "";
-    if (next === "skills") lastSkillCatalogWalletRef.current = "";
+    if (next !== "skills") lastSkillCatalogWalletRef.current = "";
     setPage(next);
     setError("");
     if (!["home", "settings", "usage", "models"].includes(next)) void loadPanel(next, panelAgent);
   }
-  async function loadSkillCatalog(agent?: Agent) {
+  async function loadSkillCatalog(agent: Agent) {
     const connectedNow = !!stateRef.current?.statuses?.some((s) => s.state === "ok");
     if (!connectedNow) {
       setSkillCatalogError("");
       return;
     }
-    const walletKey = desktopWalletIdentity(stateRef.current);
+    const walletKey = skillCatalogKey(stateRef.current, agent);
     const request = ++skillCatalogRequestRef.current;
     lastSkillCatalogWalletRef.current = walletKey;
     setSkillCatalogLoading(true);
     setSkillCatalogError("");
     try {
       const updated = await desktopSkillsCatalog(agent);
-      if (request !== skillCatalogRequestRef.current || walletKey !== desktopWalletIdentity(stateRef.current)) return;
+      if (request !== skillCatalogRequestRef.current || walletKey !== skillCatalogKey(stateRef.current, agent)) return;
       applyState(updated);
     } catch (err) {
-      if (request !== skillCatalogRequestRef.current || walletKey !== desktopWalletIdentity(stateRef.current)) return;
+      if (request !== skillCatalogRequestRef.current || walletKey !== skillCatalogKey(stateRef.current, agent)) return;
       setSkillCatalogError(message(err, "暂时读不到官方 Skill 广场，请稍后再试。"));
     } finally {
       if (request === skillCatalogRequestRef.current) setSkillCatalogLoading(false);
@@ -684,13 +666,16 @@ function DesktopShell() {
     }
     if (busy || unavailable) return;
     if (agent && launching[agent]) return;
+    if (action === "resume-write") {
+      return runAction(action, agent, true, undefined, state?.view.resumeId);
+    }
     if (action === "test-chat") {
       if (agent) setTestTarget({ agent, identity: testMessageIdentity(stateRef.current, agent) });
       return;
     }
     return runAction(action, agent, confirm, mode);
   }
-  async function runAction(action: Action, agent?: Agent, confirm = false, mode?: UpdateMode): Promise<DesktopState | undefined> {
+  async function runAction(action: Action, agent?: Agent, confirm = false, mode?: UpdateMode, approval?: string): Promise<DesktopState | undefined> {
     const launch = agent && (action === "launch" || action === "launch-gui")
       ? { action, agent } as const : undefined;
     setLaunchFeedback(launch);
@@ -708,7 +693,8 @@ function DesktopShell() {
     setDismissedView(action === "refresh" ? viewKey : "");
     setError("");
     try {
-      const next = mode ? await desktopAction(action, agent, confirm, mode) : await desktopAction(action, agent, confirm);
+      const next = approval ? await desktopAction(action, agent, confirm, mode, approval)
+        : mode ? await desktopAction(action, agent, confirm, mode) : await desktopAction(action, agent, confirm);
       applyState(next);
       if (action === "launch-gui" && agent === "claude") switches.finishDesktopSync(next);
       setLaunchFeedback(prev => prev === launch ? undefined : prev);
@@ -732,12 +718,7 @@ function DesktopShell() {
   async function checkAll() {
     void checkAppUpdate()
       .then((update) => {
-        setAvailableUpdate(update.available ? update : undefined);
-        setAvailableVersion(update.available ? update.version || "新版本" : "");
-        if (update.available) {
-          setDismissedUpdateVersion("");
-          setClientUpdate(update);
-        }
+        if (update.available) setClientUpdate(update);
       })
       .catch(() => {});
     await act("check-updates");
@@ -894,11 +875,19 @@ function DesktopShell() {
     void loadPanel("models", panelAgent);
   }, [page, detailTab, panelAgent, panelAgentConnected, walletIdentity, busy, unavailable]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const skillKey = skillCatalogKey(state, panelAgent);
+  const skillCatalog = state?.skillCatalog?.agent === panelAgent ? state.skillCatalog : undefined;
   useEffect(() => {
-    if (page !== "skills" || !anyConnected || busy || unavailable) return;
-    if (lastSkillCatalogWalletRef.current === walletIdentity) return;
+    if (page !== "skills" || !anyConnected) {
+      lastSkillCatalogWalletRef.current = "";
+      ++skillCatalogRequestRef.current;
+      setSkillCatalogLoading(false);
+      setSkillCatalogError("");
+      return;
+    }
+    if (busy || unavailable || lastSkillCatalogWalletRef.current === skillKey) return;
     void loadSkillCatalog(panelAgent);
-  }, [page, panelAgent, anyConnected, walletIdentity, busy, unavailable]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [page, panelAgent, anyConnected, skillKey, busy, unavailable]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const openDetail = (agent: Agent, tab: DetailTab, focusList = false) => {
     setPanelAgent(agent);
@@ -930,7 +919,6 @@ function DesktopShell() {
     cancelling,
     act: (a: Action, agent?: Agent, mode?: UpdateMode) => void act(a, agent, false, mode),
     cancelInstall: (agent?: Agent) => void cancelInstall(agent),
-    onSwitchTier: (agent: Agent, tier: string) => void switches.run(agent, { kind: "tier", tier }),
     onSelectModel: (agent: Agent, opts: { model?: string; mode?: "native" | "cn" | "desktop"; tier?: string }) =>
       void switches.run(agent, { kind: "model", ...opts }),
     onOpenModels: (agent: Agent) => openDetail(agent, "models", true),
@@ -978,10 +966,12 @@ function DesktopShell() {
   const brokenStates = (state?.statuses ?? [])
     .filter(s => s.configured && ["expired", "broken", "conflict", "withdrawn", "stopped", "disabled"].includes(s.state))
     .map(s => `${s.agent}:${s.state}`);
-  const outdated = (state?.tools ?? [])
-    .filter(t => { const w = versionWarnings(t, state?.catalogs?.[t.agent]); return !!(w.gui || w.cli); })
-    .map(t => t.agent);
-  const remindedRef = useRef<{ wallet: string; balance: "" | "low" | "out"; broken: string[]; outdated: Agent[] }>({ wallet: "", balance: "", broken: [], outdated: [] });
+  const versionNotices = (state?.tools ?? []).flatMap(tool => {
+    const notice = versionNotice(tool, state?.catalogs?.[tool.agent]);
+    return notice ? [notice] : [];
+  });
+  const outdated = versionNotices.map(n => n.title);
+  const remindedRef = useRef<{ wallet: string; balance: "" | "low" | "out"; broken: string[]; outdated: string[] }>({ wallet: "", balance: "", broken: [], outdated: [] });
   useEffect(() => {
     const away = typeof document !== "undefined" && (document.hidden || !document.hasFocus());
     const seen = remindedRef.current;
@@ -1000,9 +990,8 @@ function DesktopShell() {
         else if (problem === "stopped" || problem === "disabled") void systemNotify(`${name} 暂时用不了`, `这台设备的连接已停用，打开接上AI 查看账户。`);
         else void systemNotify(`${name} 需要修复`, `打开接上AI，点 ${name} 旁的「一键修复」。`);
       }
-      for (const agent of outdated.filter(a => !seen.outdated.includes(a))) {
-        const name = shortName(agent);
-        void systemNotify(`${name} 需要更新`, `打开接上AI，在 ${name} 下方点「更新」，然后重新打开 ${name} 并新建对话。`);
+      for (const { title, body } of versionNotices) {
+        if (!seen.outdated.includes(title)) void systemNotify(title, body);
       }
     }
     remindedRef.current = { wallet: walletIdentity, balance: balanceSeverity, broken: brokenStates, outdated };
@@ -1721,27 +1710,34 @@ function DesktopShell() {
                 </>
               );
             })()}
-            {page === "skills" && (
+            {((page === "skills" && state?.skillsUnavailable) || (page === "mcp" && state?.mcpUnavailable)) && (
+              <div role="alert" className="flex items-center gap-2 text-sm">
+                <span>本地列表太大，暂时无法完整显示。原文件已保留。</span>
+                <Button variant="tertiary" size="compact" disabled={busy} onClick={() => void loadPanel(page, panelAgent)}>重新读取</Button>
+              </div>
+            )}
+            {page === "skills" && !state?.skillsUnavailable && (
               <SkillsPanel
                 key={panelAgent}
                 agent={panelAgent}
                 skills={state?.skills?.[panelAgent] ?? []}
                 busy={busy}
                 run={runSkill}
-                catalog={state?.skillCatalog}
+                catalog={skillCatalog}
                 catalogLoading={skillCatalogLoading}
                 catalogError={skillCatalogError}
                 connected={anyConnected}
                 onRefreshCatalog={() => void loadSkillCatalog(panelAgent)}
-                onRecharge={() => void act("recharge")}
+                onRecharge={() => void act("recharge", skillCatalog?.accountAgent ?? panelAgent)}
                 onGoHome={() => go("home")}
               />
             )}
-            {page === "mcp" && (
+            {page === "mcp" && !state?.mcpUnavailable && (
               <McpPanel
                 key={panelAgent}
                 agent={panelAgent}
                 servers={state?.mcp?.[panelAgent] ?? []}
+                readDetail={(id) => desktopMcpDetail(panelAgent, id)}
                 busy={busy}
                 claudeRunning={panelAgent === "claude" && !!state?.statuses?.find((s) => s.agent === "claude")?.running}
                 run={runMcp}
@@ -1750,6 +1746,7 @@ function DesktopShell() {
             {page === "prompts" && (
               <PromptsPanel
                 key={panelAgent}
+                drafts={promptDrafts.current}
                 agent={panelAgent}
                 prompts={state?.prompts?.[panelAgent] ?? []}
                 busy={busy}
@@ -1798,10 +1795,15 @@ function DesktopShell() {
           identity={testTarget.identity}
           disabled={busy || unavailable || switching}
           onClose={() => setTestTarget(undefined)}
+          onRefresh={() => {
+            setTestTarget(undefined);
+            void act("refresh");
+          }}
           onSend={() => {
             setTestTarget(undefined);
-            if (testMessageIdentity(stateRef.current, testTarget.agent) === testTarget.identity) {
-              void runAction("test-chat", testTarget.agent);
+            const proof = stateRef.current?.statuses.find(item => item.agent === testTarget.agent)?.testProof;
+            if (proof && testMessageIdentity(stateRef.current, testTarget.agent) === testTarget.identity) {
+              void runAction("test-chat", testTarget.agent, true, undefined, proof);
             }
           }}
         />

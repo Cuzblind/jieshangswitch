@@ -400,3 +400,70 @@ func TestDesktopRefreshCoalescesRequests(t *testing.T) {
 		t.Fatalf("duplicate refresh: inspections=%d invalidations=%d", inspect.Load(), invalidated.Load())
 	}
 }
+
+func TestLargeMCPDoesNotHideExtensionsOrUsage(t *testing.T) {
+	var rows []MCPServer
+	for _, name := range []string{"one", "two", "three", "four"} {
+		args := make([]string, 64)
+		for i := range args {
+			args[i] = strings.Repeat("x", 2048)
+		}
+		rows = append(rows, MCPServer{ID: name, Name: name, Type: "stdio", Command: "node", Args: args, Enabled: true})
+	}
+	state := DesktopState{MCP: map[string][]MCPServer{"codex": rows}, Skills: map[string][]Skill{"claude": {{Dir: "one"}}}, Usage: &UsageSnapshot{Requests: 9}}
+	frame, ok := desktopReplyFrame(desktopReply{ID: "large", State: &state})
+	var reply desktopReply
+	if !ok || len(frame) > desktopReplyLimit || json.Unmarshal(frame, &reply) != nil || reply.State == nil || len(reply.State.MCP["codex"]) != 4 || len(reply.State.Skills["claude"]) != 1 || reply.State.Usage == nil || reply.State.Usage.Requests != 9 {
+		t.Fatal("large MCP list hid a panel or usage totals")
+	}
+	if len(rows[0].Args) != 64 || !bytes.Contains(frame, []byte("\"summaryOnly\":true")) || !reply.State.MCP["codex"][0].Enabled {
+		t.Fatal("summary lost status, omitted the warning or mutated original arguments")
+	}
+}
+
+func TestDesktopMCPDetailDoesNotReplaceSnapshotOrExposeCredentials(t *testing.T) {
+	gw := httptest.NewServer((&fakeGW{models: 200}).handler())
+	defer gw.Close()
+	a, _ := testDesktopApp(t, gw)
+	p := startRuntimePipe(t, a)
+	defer cacheMCP("codex", nil)
+	args := make([]string, 64)
+	for i := range args {
+		args[i] = strings.Repeat("<", 2048)
+	}
+	list, err := SaveMCP("codex", MCPServer{Name: "big", Type: "stdio", Command: "node", Args: args, Env: map[string]string{"PRIVATE": "only-on-disk"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := list[0].ID
+	p.send(t, `{"id":"list","action":"mcp-list","agent":"codex"}`)
+	reply := p.receive(t, "list")
+	if reply.Error != "" || reply.State == nil || len(reply.State.MCP["codex"]) != 1 || !reply.State.MCP["codex"][0].SummaryOnly {
+		t.Fatal("missing summary")
+	}
+	p.send(t, `{"id":"detail","action":"mcp-list","agent":"codex","promptId":"`+id+`"}`)
+	reply = p.receive(t, "detail")
+	if reply.Error != "" || reply.State != nil || reply.MCPDetail == nil || reply.MCPDetail.ID != id || reply.MCPDetail.SummaryOnly || !reflect.DeepEqual(reply.MCPDetail.Args, args) || !reflect.DeepEqual(reply.MCPDetail.Env, map[string]string{"PRIVATE": ""}) {
+		t.Fatal("expected full arguments with only masked environment keys")
+	}
+	for _, agent := range []string{"claude", "../codex"} {
+		p.send(t, `{"id":"other","action":"mcp-list","agent":"`+agent+`","promptId":"`+id+`"}`)
+		if other := p.receive(t, "other"); other.Error == "" || other.MCPDetail != nil {
+			t.Fatal("read across agents")
+		}
+	}
+	p.send(t, `{"id":"state","action":"state"}`)
+	reply = p.receive(t, "state")
+	if reply.State == nil || len(reply.State.MCP["codex"]) != 1 || !reply.State.MCP["codex"][0].SummaryOnly {
+		t.Fatal("detail replaced the shared snapshot")
+	}
+}
+
+func TestDesktopOversizeExtensionHasExplicitStatus(t *testing.T) {
+	state := DesktopState{MCP: map[string][]MCPServer{"claude": {{Name: "keep"}}}, Skills: map[string][]Skill{"codex": {{Dir: strings.Repeat("s", desktopReplyLimit)}}}}
+	frame, ok := desktopReplyFrame(desktopReply{ID: "oversize", State: &state})
+	var reply desktopReply
+	if !ok || json.Unmarshal(frame, &reply) != nil || reply.State == nil || !reply.State.SkillsUnavailable || reply.State.MCPUnavailable || len(reply.State.MCP["claude"]) != 1 {
+		t.Fatal("omitted panel appears empty or hid another panel")
+	}
+}

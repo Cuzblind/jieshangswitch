@@ -390,10 +390,11 @@ func TestRestoreNoBackup(t *testing.T) {
 
 func TestLegacyBakAdopted(t *testing.T) {
 	root := t.TempDir()
-	seed(t, root, map[string]string{".zshrc": "orig\n"})
-	runScript(t, "install.sh", root, installEnv("codex", "/bin/zsh")...) // /i made .bak, no manifest
+	seed(t, root, map[string]string{".zshrc": "already managed\n", ".zshrc" + BackupSuffix: "orig\n"})
 	p := Paths{Root: root}
-	p.WriteCodex(CodexOpts{Origin: testOrigin, Secret: testSecret, Shell: "/bin/zsh"})
+	if err := p.WriteCodex(CodexOpts{Origin: testOrigin, Secret: testSecret, Shell: "/bin/zsh"}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := p.Restore(RestoreOpts{}); err != nil {
 		t.Fatal(err)
 	}
@@ -463,15 +464,22 @@ func TestParityEditedAfterWrite(t *testing.T) {
 	if _, err := p.Restore(RestoreOpts{}); !errors.Is(err, ErrNeedsConfirm) {
 		t.Fatal(err)
 	}
+	edited, err := os.ReadFile(p.CodexConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
 	out = runScript(t, "uninstall.sh", a, "RELAY_CONFIRM=1")
 	r, err := p.Restore(RestoreOpts{Confirm: true})
 	if err != nil || lastLine(out) != r.Message() || !r.UsedBackup {
 		t.Fatalf("%v %q %+v", err, out, r)
 	}
-	diffTrees(t, "confirmed", tree(t, a), tree(t, b))
+	ta, tb := tree(t, a), tree(t, b)
+	delete(ta, assertRecoveryCopy(t, Paths{Root: a}, codexKey, edited))
+	delete(tb, assertRecoveryCopy(t, p, codexKey, edited))
+	diffTrees(t, "confirmed", ta, tb)
 	pre := t.TempDir()
 	seed(t, pre, fx)
-	diffTrees(t, "confirmed vs pre-install", tree(t, pre), tree(t, b))
+	diffTrees(t, "confirmed vs pre-install", tree(t, pre), tb)
 }
 
 // PM: old /i user (pre-manifest script, no backup) -> only our entries removed.
@@ -595,11 +603,17 @@ func TestPS1RestoreRules(t *testing.T) {
 	if err == nil || !strings.Contains(out, EditedConfirmPrompt) || lastLine(out) != DeclinedMessage {
 		t.Fatalf("ps1 should refuse: %v %q", err, out)
 	}
+	edited, err := os.ReadFile(Paths{Root: root}.CodexConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, err = runPS1(t, "uninstall.ps1", root, "RELAY_CONFIRM=1")
 	if err != nil || lastLine(out) != RestoredMessage {
 		t.Fatalf("ps1 restore: %v %q", err, out)
 	}
-	diffTrees(t, "ps1 vs pre-install", pre, tree(t, root))
+	after := tree(t, root)
+	delete(after, assertRecoveryCopy(t, Paths{Root: root}, codexKey, edited))
+	diffTrees(t, "ps1 vs pre-install", pre, after)
 
 	// old user without backup -> only our entries removed, NoBackupMessage
 	root = t.TempDir()

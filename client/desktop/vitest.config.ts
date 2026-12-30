@@ -14,7 +14,7 @@ export default defineConfig({
     setupFiles: ["./src/test-setup.ts"],
     include: ["src/**/*.test.ts*"],
     pool: "forks",
-    maxWorkers: 1,
+    maxWorkers: 2,
     minWorkers: 1,
   },
 });

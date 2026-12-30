@@ -103,9 +103,9 @@ function crossCheckReply(go, engine) {
   const readers = [...engine.code.matchAll(/\breply\s*(?:\.get\(\s*"([\w]+)"\s*\)|\[\s*"([\w]+)"\s*])/g)]
     .map(([, getKey, indexKey]) => getKey ?? indexKey);
   sameNames(engine.file, "desktopReply readers", [...new Set(readers)], reply.map(field => field.name), go.file);
-  sameNames(go.file, "desktopReply JSON fields", reply.map(field => field.name), ["id", "state", "error"]);
+  sameNames(go.file, "desktopReply JSON fields", reply.map(field => field.name), ["id", "state", "error", "mcpDetail"]);
   for (const { name, type, optional } of reply) {
-    equal(go.file, `desktopReply.${name} type`, type, name === "state" ? "*DesktopState" : "string", engine.file);
+    equal(go.file, `desktopReply.${name} type`, type, { state: "*DesktopState", mcpDetail: "*MCPServer" }[name] ?? "string", engine.file);
     equal(go.file, `desktopReply.${name} optional`, optional, true, engine.file);
   }
   requireMatch(engine, /let Some\(state\)\s*=\s*reply\.get\("state"\)\.filter\(\|s\| s\.is_object\(\)\)/, "desktopReply.state object reader");
@@ -199,7 +199,7 @@ function crossCheckActions(policy, native, ts, go, goApp) {
     equal(policy.file, `Action::${variant} wire name`, name, serdeName);
   }
   const rustNames = [...nameByVariant.values()];
-  equal(policy.file, "Action count", rustNames.length, 57);
+  equal(policy.file, "Action count", rustNames.length, 58);
   const tsUnion = requireMatch(ts, /export type Action\s*=([^;]+);/, "Action");
   sameNames(ts.file, "Action", strings(tsUnion[1]), rustNames, policy.file);
   const clipboard = ["copy-qq", "copy-email", "copy-report", "copy-first-prompt"];
@@ -215,7 +215,9 @@ function crossCheckActions(policy, native, ts, go, goApp) {
   sameNames(go.file, "DesktopAction cases", dispatchNames,
     [...rustNames.filter(name => !clipboard.includes(name)), "connect-ticket"], policy.file);
   const internal = [...serve.code.matchAll(/if r\.Action\s*==\s*"([\w-]+)"/g)].map(([, name]) => name);
-  sameNames(go.file, "ServeDesktop special actions", internal, ["state", "refresh", "cancel-install"]);
+  sameNames(go.file, "ServeDesktop special actions", internal, ["state", "refresh", "cancel-install", "mcp-list"]);
+  requireMatch(serve, /r\.Action == "mcp-list" && r\.PromptID != ""\s*{\s*detail, err := readMCPDetail\(r.Agent, r.PromptID\)/, "single masked MCP detail reply");
+  requireMatch(ts, /invoke<McpServer>\("desktop_action", { action: "mcp-list", agent, confirm: false, promptId }\)/, "single MCP detail reader");
   requireMatch(serve, /if r\.Action\s*==\s*"state"\s*{\s*emit\(r\.ID, ""\)\s*continue/, "internal state reply");
   requireMatch(native, /json!\(\s*{\s*"action"\s*:\s*"connect-ticket"\s*,\s*"ticket"\s*:\s*ticket\s*,\s*"agent"\s*:\s*agent/, "internal connect-ticket request");
   const agents = strings(requireMatch(ts, /export type Agent\s*=([^;]+);/, "Agent")[1]);
@@ -306,7 +308,7 @@ function crossCheckFields(policy, nativeAction, ts, go, mcpGo, engine) {
   sameNames(ts.file, "McpInput", mcpInput, rustMcpFields.map(field => field.name), policy.file);
   sameNames(ts.file, "McpServer", tsMcp.map(field => field.name), goMcp.map(field => field.name), mcpGo.file);
   sameNames(mcpGo.file, "MCPServer state-only fields", goMcp.map(field => field.name).filter(name => !mcpInput.includes(name)),
-    ["enabled", "conflict", "external"]);
+    ["enabled", "conflict", "external", "summaryOnly"]);
   for (const { name, optional, type } of goMcp) {
     const stateField = tsMcp.find(field => field.name === name);
     const tsType = { bool: "boolean", "[]string": "string[]", "map[string]string": "Record<string, string>" }[type] ?? type;
@@ -346,7 +348,10 @@ function checkLimits(nativeAction, policy, engine, go, ipc, mcp, prompts, skills
   }
   requireMatch(serve, /readDesktopLine\(reader, line\)/, "bounded request line reader");
   requireMatch(serve, /d\.DisallowUnknownFields\(\)/, "DesktopRequest rejects unknown fields");
-  requireMatch(engine, /let mut frame\s*=\s*serde_json::to_vec\(&request\)[^;]*;\s*frame\.push\(b'\\n'\)/, "JSON Lines request framing");
+  const encode = body(engine, /fn encode_request\([^)]*\)[^{]+{/, "encoded request");
+  limit(encode, /if frame\.len\(\) > (\d+) \* 1024/, "encoded request KiB", frame, ipc.file);
+  requireMatch(encode, /let mut frame\s*=\s*serde_json::to_vec\(&request\)[^;]*;[^]*?return Err\([^]*?frame\.push\(b'\\n'\)/, "bounded JSON Lines request framing");
+  requireMatch(engine, /let frame = encode_request\(request\)\?;/, "use bounded JSON encoder");
   limit(serve, /len\(r\.ID\) > (\d+)/, "request ID bytes", 64);
   const promptKiB = number(prompts, /maxPromptContent\s*=\s*(\d+)\s*\*\s*1024/, "prompt content KiB");
   limit(nativeAction, /content\.len\(\) > (\d+)\s*\*\s*1024/, "prompt content KiB", promptKiB, prompts.file);
@@ -360,7 +365,7 @@ function checkLimits(nativeAction, policy, engine, go, ipc, mcp, prompts, skills
   requireMatch(skills, /utf8\.RuneCountInString\(dir\) > maxSkillDirRunes/, "skill directory length enforcement");
   limit(dir, /dir\.chars\(\)\.count\(\) <= (\d+)/, "skill directory characters", runes, skills.file);
   limit(dir, /dir\.len\(\) <= (\d+)/, "skill directory bytes", runes * 4, skills.file);
-  for (const [field, expected] of [["tier", 32], ["mode", 16], ["range", 16], ["work_dir", 1024]]) {
+  for (const [field, expected] of [["tier", 32], ["mode", 16], ["range", 16], ["work_dir", 1024], ["approval", 64]]) {
     limit(nativeAction, new RegExp(`\\b${field}\\.len\\(\\) > (\\d+)`), `${field} bytes`, expected);
   }
   limit(workDir, /len\(trimmed\) > (\d+)/, "work directory bytes", 1024, nativeAction.file);
@@ -394,9 +399,17 @@ function checkLimits(nativeAction, policy, engine, go, ipc, mcp, prompts, skills
   const promptBytes = promptKiB * 1024;
   console.log(`[contract] JSON Lines: ${frame} KiB request, ${replyFrame} KiB Go reply, ${rustReplyCap / 1024} KiB Rust read cap.`);
   const outbound = requireMatch(nativeAction, /\.request\(json!\(\s*{([^]*?)}\s*\)\)/, "Rust request payload")[1];
-  const envelope = Object.fromEntries([...outbound.matchAll(/"(\w+)"\s*:/g)].map(([, key]) => [key, null]));
+  const envelope = Object.fromEntries([...outbound.matchAll(/"(\w+)"\s*:/g)].map(([, key]) => [key, ""]));
+  const input = source("client/desktop/src/lib/mcp-import.ts");
+  limit(input, /const wireLimit = (\d+) \* 1024/, "MCP request KiB", frame, ipc.file);
+  const validatorTS = body(input, /function validateMcpSaveSize\([^)]*\)[^{]*{/, "MCP save request");
+  const draft = body(validatorTS, /const request = JSON.stringify\(\{/, "MCP JSON envelope");
+  sameNames(input.file, "MCP serialized request keys",
+    [...topLevel(draft.code).matchAll(/^\s*(\w+):/gm)].map(([, name]) => name),
+    ["id", ...Object.keys(envelope)], nativeAction.file);
+  requireMatch(validatorTS, /encoder\.encode\(request\)\.length > wireLimit/, "MCP aggregate request size check");
   const wireBytes = fields => Buffer.byteLength(JSON.stringify({
-    ...envelope, id: "9".repeat(20), agent: "claude", confirm: false, ...fields,
+    ...envelope, id: "9".repeat(64), agent: "claude", confirm: false, mcp: null, ...fields,
   }));
   const promptFrame = char => wireBytes({
     action: "prompt-save", promptId: "p".repeat(64), name: "名".repeat(80), content: char.repeat(promptBytes),
@@ -417,13 +430,11 @@ function checkLimits(nativeAction, policy, engine, go, ipc, mcp, prompts, skills
       ])),
     },
   });
-  const maximums = [
-    ["plain stdio MCP with args and env", mcpFrame("a")],
-    ["escaped stdio MCP with args and env", mcpFrame("\u0001")],
-    ["escaped prompt", promptFrame("\u0001")],
-  ];
-  for (const [label, size] of maximums) {
-    if (size > bytes) console.warn(`[contract] Framing gap: field-valid ${label} can use ${size} serialized bytes (request cap ${bytes}).`);
+  equal(go.file, "escaped maximum-size prompt fits JSON line", promptFrame("\u0001") <= bytes, true);
+  const oversizedFrames = [mcpFrame("a"), mcpFrame("\u0001")].filter(size => size > bytes);
+  if (oversizedFrames.length) {
+    console.log("[contract] MCP aggregate limit checked in UI and Rust. Oversized fixtures (" +
+      oversizedFrames.join(", ") + " bytes) exceed the " + bytes + "-byte cap.");
   }
 }
 

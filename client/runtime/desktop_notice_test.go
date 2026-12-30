@@ -75,3 +75,51 @@ func TestDesktopBackgroundExpiryDoesNotPopDialog(t *testing.T) {
 		}
 	}
 }
+
+func TestManualCheckReconcilesModelAndAccountPermission(t *testing.T) {
+	for _, condition := range []string{"disabled", "withdrawn", "recovered", "timeout", "empty"} {
+		t.Run(condition, func(t *testing.T) {
+			base := (&fakeGW{models: 200}).handler()
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/install/balance":
+					if condition == "disabled" {
+						w.WriteHeader(403)
+						_, _ = w.Write([]byte(`{"account_disabled":true}`))
+						return
+					}
+				case "/api/install/catalog":
+					switch condition {
+					case "withdrawn":
+						_, _ = w.Write([]byte(`{"success":true,"data":{"enabled":false}}`))
+					case "timeout":
+						w.WriteHeader(503)
+					case "empty":
+						_, _ = w.Write([]byte(`{"success":true,"data":{"enabled":true,"models":[]}}`))
+					default:
+						_, _ = w.Write([]byte(cacheCatalog))
+					}
+					return
+				}
+				base.ServeHTTP(w, r)
+			}))
+			defer gw.Close()
+			a, _ := testDesktopApp(t, gw)
+			a.env.Configured = func(agent, _ string) (string, bool) { return fakeKey, agent == "codex" }
+			a.env.FindCLI = func(string) bool { return true }
+			if condition == "recovered" || condition == "timeout" {
+				writeCatalogCache(gw.URL, "codex", fakeKey, catalogCacheEntry{Withdrawn: true})
+			}
+			a.refreshStatus(true)
+			if err := a.DesktopAction(DesktopRequest{Action: "check", Agent: "codex"}); err != nil {
+				t.Fatal(err)
+			}
+			s := a.DesktopState()
+			connected := strings.Contains(s.View.Notice, "连接检查通过")
+			allowed := a.checkLocalLaunch("codex", fakeKey, true) == nil
+			if connected != (condition == "recovered") || allowed != (condition == "recovered" || condition == "empty") {
+				t.Fatalf("notice %q, allowed=%t, state=%s", s.View.Notice, allowed, s.Statuses[1].State)
+			}
+		})
+	}
+}

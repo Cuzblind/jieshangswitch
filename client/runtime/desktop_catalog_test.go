@@ -84,7 +84,7 @@ func TestFetchDesktopCatalogParsesSixBrandsAndRejectsEmptyWhenEnabled(t *testing
 	defer srv.Close()
 
 	app, _ := testDesktopApp(t, srv)
-	cat, err := app.fetchDesktopCatalog("sk-test")
+	cat, err := app.fetchDesktopCatalog("claude", "sk-test")
 	if err != nil {
 		t.Fatalf("fetchDesktopCatalog failed: %v", err)
 	}
@@ -94,14 +94,14 @@ func TestFetchDesktopCatalogParsesSixBrandsAndRejectsEmptyWhenEnabled(t *testing
 
 	// Valid empty array ("models": []) represents last model revoked and must be accepted.
 	mode = "empty"
-	emptyCat, err := app.fetchDesktopCatalog("sk-test")
+	emptyCat, err := app.fetchDesktopCatalog("claude", "sk-test")
 	if err != nil || emptyCat == nil || !emptyCat.Enabled || len(emptyCat.Models) != 0 {
 		t.Fatalf("expected valid empty enabled catalog, got cat=%+v err=%v", emptyCat, err)
 	}
 
 	// Missing/null models when enabled must still be rejected as malformed.
 	mode = "null"
-	if _, err := app.fetchDesktopCatalog("sk-test"); err == nil {
+	if _, err := app.fetchDesktopCatalog("claude", "sk-test"); err == nil {
 		t.Fatalf("expected null enabled catalog to be rejected")
 	}
 }
@@ -289,35 +289,40 @@ func TestDesktopTestChatClaudeAndCodexAndErrors(t *testing.T) {
 	app.env.FindCLI = func(agent string) bool { return true }
 	app.env.Configured = func(agent, origin string) (string, bool) { return "sk-test-chat", true }
 
-	if err := app.DesktopAction(DesktopRequest{Action: "test-chat", Agent: "claude"}); err != nil {
+	if _, _, err := app.testChat("claude"); err != nil {
 		t.Fatalf("claude test-chat failed: %v", err)
 	}
-	if notice := app.DesktopState().View.Notice; notice == "" {
-		t.Fatalf("expected success notice after claude test-chat")
-	}
 
-	// When catalog is disabled, Codex must probe core.DefaultCodexModel ("gpt-5.6-sol") on /v1/responses.
+	// An explicit denial must not trigger a paid fallback to either a
+	// configured root model or a built-in default.
 	catalogEnabled = false
-	if err := app.DesktopAction(DesktopRequest{Action: "test-chat", Agent: "codex"}); err != nil {
-		t.Fatalf("codex test-chat failed: %v", err)
+	for _, root := range []string{"", "model = 'gpt-selected'"} {
+		path := paths().CodexConfig()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(root+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := app.testChat("codex"); err == nil || lastCodexModel != "" {
+			t.Fatal("paid probe survived a disabled catalog")
+		}
 	}
-	if lastCodexModel != "gpt-5.6-sol" {
-		t.Fatalf("expected codex default model gpt-5.6-sol when catalog disabled, got %q", lastCodexModel)
-	}
-
-	// When /v1/responses returns 404, Codex test-chat must fail (never fall back to /v1/chat/completions).
-	mode = "responses-404"
-	if err := app.DesktopAction(DesktopRequest{Action: "test-chat", Agent: "codex"}); err == nil {
-		t.Fatalf("expected error when /v1/responses returns 404")
-	}
-
 	catalogEnabled = true
+	if _, _, err := app.testChat("codex"); err != nil || lastCodexModel != "claude-sonnet-4-5" {
+		t.Fatalf("authorized probe failed: %v", err)
+	}
+	mode = "responses-404"
+	if _, _, err := app.testChat("codex"); err == nil {
+		t.Fatal("expected error when /v1/responses returns 404")
+	}
+
 	mode = "quota"
-	if err := app.DesktopAction(DesktopRequest{Action: "test-chat", Agent: "claude"}); err == nil {
+	if _, _, err := app.testChat("claude"); err == nil {
 		t.Fatalf("expected balance error on 402")
 	}
 	mode = "busy"
-	if err := app.DesktopAction(DesktopRequest{Action: "test-chat", Agent: "claude"}); err == nil {
+	if _, _, err := app.testChat("claude"); err == nil {
 		t.Fatalf("expected busy error on 503")
 	}
 }

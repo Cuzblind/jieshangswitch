@@ -541,8 +541,11 @@ function Write-RecordedWrite([string]$Path, [string]$ClaudeOrigin, [string]$Prev
   $key = Resolve-ManagedPath $root $Path
   if (-not $map.ContainsKey($key)) { return }
   $e = $map[$key]
-  # Preserve the warning for edits made by the user or by Codex itself.
-  if ($Previous -and $e[3] -ne '-' -and $Previous -ne $e[3] -and $Previous -ne $e[2]) { return }
+  # Preserve the clean fingerprint even when the Claude origin changes.
+  if ($Previous -and $e[3] -ne '-' -and $Previous -ne $e[3] -and $Previous -ne $e[2]) {
+    if ($ClaudeOrigin) { Save-Manifest $map $ClaudeOrigin }
+    return
+  }
   $map[$key] = @($key, $e[1], $e[2], (Get-FileSha $Path))
   Save-Manifest $map $ClaudeOrigin
 }
@@ -561,7 +564,9 @@ function Write-ClaudeSettings([string]$Path, [string]$Base, [string]$Secret, [ha
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
   }
   $data = New-Object PSObject
+  $previous = ''
   if (Test-Path -LiteralPath $Path) {
+    $previous = Get-FileSha $Path
     $raw = [IO.File]::ReadAllText($Path)
     if (-not [string]::IsNullOrWhiteSpace($raw)) {
       $parsed = $raw | ConvertFrom-Json
@@ -603,7 +608,7 @@ function Write-ClaudeSettings([string]$Path, [string]$Base, [string]$Secret, [ha
   $null = ConvertFrom-Json -InputObject $json
   Backup-Once $Path
   Write-Utf8File $Path ($json.TrimEnd() + "`n") -Private
-  Write-RecordedWrite $Path $Base
+  Write-RecordedWrite $Path $Base $previous
 }
 
 function Test-TomlTag([string]$Comment, [string]$Tag) {

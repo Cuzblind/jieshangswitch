@@ -67,6 +67,9 @@ type toolManager struct {
 	configOnce         sync.Once
 	guiMu              sync.Mutex
 	mirrorMu           sync.Mutex
+	mirrorLoading      chan struct{}
+	overrideOnce       sync.Once
+	overrideDownload   *toolDownloader
 	mirrorCache        *guiMirrorConfig
 	mirrorCheckedAt    time.Time
 	mirrorCacheTTL     time.Duration
@@ -130,7 +133,7 @@ func newToolManager() *toolManager {
 			}
 		}
 		if data, e := os.ReadFile(filepath.Join(root, a, "gui-store-unavailable-until")); e == nil {
-			if until, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(string(data))); parseErr == nil && until.After(time.Now()) {
+			if until, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(string(data))); parseErr == nil && until.After(time.Now()) && time.Until(until) <= storeUnavailableWindow {
 				m.storeUnavailable[a] = until
 			}
 		}
@@ -603,10 +606,24 @@ func (m *toolManager) environmentForRegistry(registry string) []string {
 	)
 }
 func (m *toolManager) latestFrom(ctx context.Context, agent, minimum string) (npmRelease, string, error) {
+	return m.lookupNPMRelease(ctx, agent, minimum, false)
+}
+
+func (m *toolManager) lookupNPMRelease(ctx context.Context, agent, minimum string, check bool) (npmRelease, string, error) {
 	var lastErr error
+	var fallback npmRelease
+	var source string
 	for _, registry := range m.npmRegistryList() {
 		var r npmRelease
-		err := m.download.metadata(ctx, registry+"/"+packageName(agent)+"/latest", &r)
+		probeCtx := ctx
+		var cancel context.CancelFunc
+		if source != "" {
+			probeCtx, cancel = context.WithTimeout(ctx, 4*time.Second)
+		}
+		err := m.download.metadata(probeCtx, registry+"/"+packageName(agent)+"/latest", &r)
+		if cancel != nil {
+			cancel()
+		}
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
@@ -622,12 +639,23 @@ func (m *toolManager) latestFrom(ctx context.Context, agent, minimum string) (np
 			lastErr = errors.New("下载源未提供目标版本，已保留当前命令行")
 			continue
 		}
+		// The local mirror may still be on today's installed version. Only
+		// update checks try the next source; installs keep the fast path.
+		if check && minimum != "" && !newerVersion(r.Version, minimum) {
+			if source == "" {
+				fallback, source = r, registry
+			}
+			continue
+		}
 		return r, registry, nil
+	}
+	if source != "" {
+		return fallback, source, nil
 	}
 	return npmRelease{}, "", lastErr
 }
 func (m *toolManager) latest(ctx context.Context, agent string) (npmRelease, error) {
-	r, _, err := m.latestFrom(ctx, agent, m.state(agent).CLIVersion)
+	r, _, err := m.lookupNPMRelease(ctx, agent, m.state(agent).CLIVersion, true)
 	return r, err
 }
 func safeVersion(v string) bool {

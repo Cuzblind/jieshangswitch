@@ -73,6 +73,7 @@ func (a *App) checkLocalLaunch(agent, secret string, gui bool) error {
 	}
 	a.mu.Lock()
 	known := a.catalogSecrets[agent]
+	withdrawn := a.catalogWithdrawnLocked(agent)
 	tier := a.desktopTierLocked(agent)
 	state := ""
 	for _, st := range a.statuses {
@@ -92,7 +93,7 @@ func (a *App) checkLocalLaunch(agent, secret string, gui bool) error {
 		return errors.New("助手中还登录着其他账号，请先确认登录方式")
 	}
 	entry := readCatalogCache(a.origin, agent, secret)
-	if entry.Withdrawn {
+	if withdrawn || entry.Withdrawn {
 		return errors.New("上次检查时此连接不可用，请联网重新检查后再打开")
 	}
 	if agent == "codex" {

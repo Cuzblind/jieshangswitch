@@ -78,6 +78,11 @@ func siteInScope(name, agent string) bool {
 }
 
 func (p Paths) checkCleanupPaths(agent string) error {
+	if agent == "" || agent == "codex" {
+		if err := checkContainedFile(p.Root, legacyTerminalPath); err != nil {
+			return err
+		}
+	}
 	for _, key := range managedKeys {
 		if !inRestoreScope(key, agent) {
 			continue

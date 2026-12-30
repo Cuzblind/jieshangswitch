@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { PromptsPanel } from "./components/PromptsPanel";
 import type { Prompt } from "./lib/desktop";
 import { PROMPT_TEMPLATES } from "./lib/prompt-templates";
-import { diffPromptLines, parsePromptLibrary } from "./lib/prompt-transfer";
+import { diffPromptLines, parsePromptLibrary, splitPromptLibrary, serializePromptLibrary } from "./lib/prompt-transfer";
 
 const prompts: Prompt[] = [
   { id: "p-1", name: "论文写作", content: "学术语气", enabled: true, updatedAt: "" },
@@ -323,6 +323,21 @@ describe("prompt library and diff utilities", () => {
     expect(parsePromptLibrary(JSON.stringify({ schemaVersion: 1, prompts: [draft, null] }))).toEqual([
       { row: 1, draft }, { row: 2, name: "", error: "条目必须是对象" },
     ]);
+  });
+
+  it("keeps the original export and offers a lossless split for large external edits", () => {
+    const source = { ...prompts[0], name: "长".repeat(80), content: "a".repeat(32767) + "🌍\r\n汉".repeat(5000) };
+    const library = [source, prompts[1]];
+    render(<PromptsPanel agent="claude" prompts={library} busy={false} run={vi.fn()} />);
+    expect(screen.getByText(/1 条提示词超过 32 KiB/)).toBeVisible();
+    expect(screen.getByRole("button",{name:"分段导出 JSON"})).toBeEnabled();
+    expect(JSON.parse(serializePromptLibrary("claude",library)).prompts[0].content).toBe(source.content);
+    const parts = splitPromptLibrary(library);
+    expect(parts.at(-1)).toEqual(prompts[1]);
+    const entries=parsePromptLibrary(serializePromptLibrary("claude",parts));
+    expect(entries.every(entry=>"draft" in entry)).toBe(true);
+    expect(parts.slice(0,-1).map(p=>p.content).join("")).toBe(source.content);
+    expect(parts.slice(0,-1).every(p=>!p.enabled && Array.from(p.name).length<=80)).toBe(true);
   });
 
   it("preserves exact line endings and aligns an unchanged line inside a large rewrite", () => {

@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -96,24 +94,24 @@ func (a *App) gatewayPOST(ctx context.Context, path string, body any, auth strin
 	return req, nil
 }
 
-func classifyNet(err error) error {
-	var ne net.Error
-	var ue *url.Error
-	if errors.As(err, &ne) || errors.As(err, &ue) {
-		return errNetwork
-	}
-	return errNetwork
-}
+var errAuthWrite = errors.New("本机登录授权未能保存，未更改助手配置。请检查文件权限后回网页重新接上。")
+
+type ticketSource uint8
+
+const (
+	webTicket ticketSource = iota
+	currentLoginTicket
+)
 
 // claim redeems the one-time ticket for the connection secret (M1).
-func (a *App) claim(ticket string) (string, error) {
+func (a *App) claim(ticket string, source ticketSource) (string, error) {
 	body := map[string]any{"token": ticket, "client": true}
 	if d := a.thisDevice(); d != nil {
 		body["device"] = d
 	}
 	resp, err := a.post("/api/install/claim", body)
 	if err != nil {
-		return "", classifyNet(err)
+		return "", errNetwork
 	}
 	defer resp.Body.Close()
 	switch {
@@ -131,11 +129,19 @@ func (a *App) claim(ticket string) (string, error) {
 			ClientAuth string `json:"client_auth"`
 		}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil || !out.Success || out.Data.Key == "" {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&out); err != nil || !out.Success || !validBearerValue(out.Data.Key) {
 		return "", errExpired
 	}
 	if out.Data.ClientAuth != "" {
-		a.saveClientAuth(out.Data.ClientAuth)
+		if err := a.saveClientAuth(out.Data.ClientAuth); err != nil {
+			return "", err
+		}
+	} else if source != currentLoginTicket {
+		// A key-only web import can belong to another account. Only tickets
+		// requested via /client/token are tied to our existing login.
+		if err := a.clearClientAuth(); err != nil {
+			return "", errAuthWrite
+		}
 	}
 	return out.Data.Key, nil
 }
@@ -147,7 +153,7 @@ func (a *App) issueClientTicket(agent string) (string, error) {
 	}
 	resp, err := a.postAuth("/api/install/client/token", map[string]any{"agent": agent}, auth)
 	if err != nil {
-		return "", classifyNet(err)
+		return "", errNetwork
 	}
 	defer resp.Body.Close()
 	switch {
@@ -195,7 +201,7 @@ func (a *App) connectFromAuth(agent string) {
 	a.retries = map[string]int{}
 	a.current = session{} // do not reuse a key that claim may have replaced
 	a.mu.Unlock()
-	a.connect(agent, ticket)
+	a.connect(agent, ticket, currentLoginTicket)
 }
 
 func (a *App) progress(ticket string, beat int, status, code string) {
@@ -273,7 +279,9 @@ func (a *App) checkConnectionContext(ctx context.Context, agent, secret string) 
 		}
 		a.mu.Unlock()
 		if errors.Is(err, errExpired) {
-			a.revokeDesktopCatalog(agent, secret, epoch)
+			a.revokeDesktopCatalog(agent, secret, epoch, func() bool {
+				return a.desktopChecks[agent].started == start
+			})
 		}
 	}
 	return err
@@ -327,13 +335,19 @@ func (a *App) checkContext(ctx context.Context, secret string) error {
 	return errors.Join(errOther, failure)
 }
 
-// fetchDesktopCatalog retrieves the authorized multi-brand desktop model catalog
-// for a connected assistant without treating empty/failed payloads as valid.
-func (a *App) fetchDesktopCatalog(secret string) (*DesktopCatalogPayload, error) {
-	return a.fetchDesktopCatalogContext(context.Background(), secret, gatewayReadAttempts)
+// Older gateways omitted the agent or used claude_code. An explicit
+// different assistant must not populate local menus or authorize a probe.
+func catalogMatchesAgent(cat *DesktopCatalogPayload, agent string) bool {
+	return cat != nil && (cat.Agent == "" || cat.Agent == agent || agent == "claude" && cat.Agent == "claude_code")
 }
 
-func (a *App) fetchDesktopCatalogContext(ctx context.Context, secret string, attempts int) (*DesktopCatalogPayload, error) {
+// fetchDesktopCatalog retrieves the authorized multi-brand desktop model catalog
+// for a connected assistant without treating empty/failed payloads as valid.
+func (a *App) fetchDesktopCatalog(agent, secret string) (*DesktopCatalogPayload, error) {
+	return a.fetchDesktopCatalogContext(context.Background(), agent, secret, gatewayReadAttempts)
+}
+
+func (a *App) fetchDesktopCatalogContext(ctx context.Context, agent, secret string, attempts int) (*DesktopCatalogPayload, error) {
 	resp, failure := a.gatewayGetAttempts(ctx, "/api/install/catalog", secret, 1<<18, attempts)
 	if failure != nil && failure.kind == gatewayResponse {
 		return nil, errors.Join(errOther, failure)
@@ -362,6 +376,9 @@ func (a *App) fetchDesktopCatalogContext(ctx context.Context, secret string, att
 	}
 	cat := out.Data.DesktopCatalogPayload
 	cat.Enabled = *out.Data.Enabled
+	if !catalogMatchesAgent(&cat, agent) {
+		return nil, errors.New("模型列表与当前助手不匹配，请重新检查连接")
+	}
 	// A valid empty array replaces the authorized set; a missing array is
 	// malformed and must not invalidate a previously authorized catalog.
 	if cat.Enabled && cat.Models == nil {
@@ -772,32 +789,19 @@ func configuredCodexModel() string {
 	return strings.TrimSpace(string(m[1]))
 }
 
-// testChat sends a minimal real inference request (max_tokens=8) to verify the user can
-// actually send their first message, not just list /v1/models.
-func (a *App) testChat(agent string) (string, time.Duration, error) {
-	r := a.beginDesktopRead(a.reserveDesktopRead(agent, false), "")
-	secret := r.secret
+// Read the authorized set immediately before each probe. A failed read or
+// a withdrawal cannot silently fall back to a different billable model.
+func (a *App) prepareChatModel(r desktopRead) (string, error) {
+	agent, secret := r.agent, r.secret
 	if secret == "" {
-		return "", 0, errors.New("请先接上这个助手再测试对话")
+		return "", errChatChanged
 	}
-	model := "claude-sonnet-4-5"
-	if agent == "codex" {
-		model = configuredCodexModel()
-		if model == "" {
-			model = core.DefaultCodexModel
-		}
-	}
-	cat, err := a.fetchDesktopCatalog(secret)
+	cat, err := a.fetchDesktopCatalog(agent, secret)
 	a.connectionMu.Lock()
 	current := a.applyDesktopRead(r, true, func(bool) {})
 	recorded := a.recordCatalogResultLocked(r, cat, err)
-	if recorded && cat != nil && cat.Enabled {
-		snapshot := cloneDesktopCatalog(cat)
-		a.decorateCatalog(agent, secret, snapshot)
-		a.mu.Lock()
-		a.publishCatalogLocked(r, snapshot)
-		a.mu.Unlock()
-	} else if current && !recorded {
+	publish := recorded && cat != nil && cat.Enabled
+	if current && !recorded {
 		a.mu.Lock()
 		newer := a.catalogObserved[agent]
 		a.mu.Unlock()
@@ -805,30 +809,37 @@ func (a *App) testChat(agent string) (string, time.Duration, error) {
 			cat, recorded = cloneDesktopCatalog(newer.catalog), true
 		}
 	}
-	a.connectionMu.Unlock()
-	if !current {
-		return "", 0, errors.New("线路或账号已变化，请刷新后再测试")
-	}
-	if errors.Is(err, errExpired) {
-		return "", 0, errors.New("连接凭证已失效，请点「一键修复」或重新接上")
-	}
-	if recorded && cat == nil {
-		return "", 0, errors.New("当前线路的模型授权已变化，请刷新后再测试")
-	}
+	// Choose once while the credential and its preferences are pinned. Never
+	// reload after publishing the model that the user will see in the menu.
 	if recorded && cat != nil && cat.Enabled {
-		if len(cat.Models) == 0 {
-			return "", 0, errors.New("当前线路暂无授权模型，请切换线路或联系管理员")
-		}
-		decorateCatalogWithPrefs(agent, cat, loadConnectionModelPrefs(agent, a.origin, secret))
-		if cat.ActiveModel != "" {
-			model = cat.ActiveModel
-		} else if cat.DefaultModel != "" {
-			model = cat.DefaultModel
-		} else if cat.Models[0].ID != "" {
-			model = cat.Models[0].ID
+		a.decorateCatalog(agent, secret, cat)
+		if publish {
+			a.mu.Lock()
+			a.publishCatalogLocked(r, cat)
+			a.mu.Unlock()
 		}
 	}
+	if !recorded {
+		cat = nil
+	}
+	var model string
+	switch {
+	case !current:
+		err = errors.New("线路或账号已变化，请刷新后再测试")
+	case errors.Is(err, errExpired):
+		err = errors.New("连接凭证已失效，请点「一键修复」或重新接上")
+	case err != nil:
+		err = errors.New("未能确认模型权限，未发送测试消息。请联网后重新检查。")
+	case recorded && cat == nil, !recorded:
+		err = errors.New("当前线路的模型授权已变化，请刷新后再测试")
+	default:
+		model, err = desktopTestChatModel(cat)
+	}
+	a.connectionMu.Unlock()
+	return model, err
+}
 
+func (a *App) sendChatProbe(agent, secret, model string) (string, time.Duration, error) {
 	path := "/v1/responses"
 	payload := map[string]any{"model": model, "max_output_tokens": 16, "input": "Reply OK"}
 	if agent == "claude" {
@@ -863,19 +874,12 @@ func (a *App) testChat(agent string) (string, time.Duration, error) {
 	if err := classifyChatProbeFailure(resp.status, resp.body); err != nil {
 		return "", 0, err
 	}
-	var out struct {
-		Model      string `json:"model"`
-		Content    []any  `json:"content"`
-		Output     []any  `json:"output"`
-		OutputText string `json:"output_text"`
+	replyModel, err := parseChatReply(agent, resp.body)
+	if err != nil {
+		return "", 0, err
 	}
-	if err := json.Unmarshal(resp.body, &out); err != nil ||
-		(agent == "claude" && len(out.Content) == 0) ||
-		(agent == "codex" && len(out.Output) == 0 && strings.TrimSpace(out.OutputText) == "") {
-		return "", 0, errors.New("服务器返回了异常响应，可切换其他线路后再试")
-	}
-	if out.Model != "" {
-		model = out.Model
+	if replyModel != "" {
+		model = replyModel
 	}
 	return model, resp.timing.total, nil
 }
@@ -951,15 +955,18 @@ type tierMeta struct {
 	lockReason string
 }
 
-// fetchBalance reads the balance and, with it, whether the web stopped this
-// connection (401 + stopped:true → 已停用).
-func (a *App) fetchBalance(secret string) (*Balance, *balanceMeta, connState) {
-	bal, meta, _, cs := a.fetchBalanceAndTier(secret)
-	return bal, meta, cs
-}
-
-func (a *App) fetchBalanceAndTier(secret string) (*Balance, *balanceMeta, tierMeta, connState) {
-	return a.fetchBalanceAndTierContext(context.Background(), secret, gatewayReadAttempts)
+// Single-action balance reads can also report that the connection was
+// revoked. A newer home refresh owns the result once it has taken over.
+// A login-only wallet has no assistant credential to revoke.
+func (a *App) checkDesktopBalance(agent, secret string, attempts int) (*Balance, *balanceMeta, tierMeta, connState) {
+	a.mu.Lock()
+	epoch, request := a.catalogEpoch[agent], a.statusRequest
+	a.mu.Unlock()
+	b, meta, tier, state := a.fetchBalanceAndTierContext(context.Background(), secret, attempts)
+	if a.desktop && validAgent(agent) && (state == connExpired || state == connDisabled || state == connStopped) {
+		a.revokeDesktopCatalog(agent, secret, epoch, func() bool { return a.statusRequest == request })
+	}
+	return b, meta, tier, state
 }
 
 func (a *App) fetchBalanceAndTierContext(ctx context.Context, secret string, attempts int) (*Balance, *balanceMeta, tierMeta, connState) {
@@ -1194,7 +1201,7 @@ func (a *App) switchTier(agent, group string) (string, error) {
 			} else {
 				r := a.reserveDesktopRead(agent, false)
 				r.secret = secret
-				current, err := a.fetchDesktopCatalogContext(context.Background(), secret, 1)
+				current, err := a.fetchDesktopCatalogContext(context.Background(), agent, secret, 1)
 				a.recordCatalogResultLocked(r, current, err)
 				if err != nil {
 					return "", err
@@ -1368,17 +1375,22 @@ func connecting(agent string, step int) View {
 	return v
 }
 
-func (a *App) connect(agent, ticket string) {
-	name := agentName(agent)
-	_ = name
+func (a *App) connect(agent, ticket string, source ticketSource) {
 	a.setView(connecting(agent, 1))
 	// Every new claim starts clean: a lost claim response must not let retry reuse
 	// the previous key that the server may already have replaced.
 	a.mu.Lock()
 	a.current = session{}
 	a.mu.Unlock()
-	secret, err := a.claim(ticket)
+	secret, err := a.claim(ticket, source)
 	if err != nil {
+		if errors.Is(err, errAuthWrite) {
+			// This ticket was consumed. Do not replay it or use a prior key.
+			a.mu.Lock()
+			a.current = session{agent: agent, ticket: ticket}
+			a.ticket = ""
+			a.mu.Unlock()
+		}
 		a.fail(agent, err, "claim-failed", ticket)
 		return
 	}
@@ -1447,6 +1459,11 @@ func (a *App) finish(agent string, write bool) {
 		a.fail(agent, errCLI, "cli-install-failed", s.ticket)
 		return
 	}
+	a.verifyConnection(s, cli)
+}
+
+func (a *App) verifyConnection(s session, cli string) {
+	agent := s.agent
 	a.setView(connecting(agent, 3))
 	if !a.desktop {
 		a.progress(s.ticket, 4, "running", "")
@@ -1510,12 +1527,26 @@ func (a *App) fail(agent string, err error, code, ticket string) {
 		kind = "network-again"
 	}
 	v := errorView(kind, agent)
+	if a.desktop && code == "claim-failed" {
+		v.Action, v.Button = "switch-account", "回网页重新接上"
+		v.Line = "没有收到有效的连接。请回网页重新授权，原来已保存的助手配置会保留。"
+	}
+	if a.desktop && code == "config-write-failed" && !errors.Is(err, errCodexRollback) {
+		a.offerWriteRetry(&v)
+	}
+	if errors.Is(err, errAuthWrite) {
+		v = errorView("reauth", agent)
+		v.Line = errAuthWrite.Error()
+	}
 	if agent == "codex" && code == "config-write-failed" {
 		switch {
 		case errors.Is(err, errCodexEnvWrite):
 			v.Line = errCodexEnvWrite.Error()
 		case errors.Is(err, errCodexRollback):
 			v.Line = errCodexRollback.Error()
+			if a.desktop {
+				v.Action, v.Button = "home", "返回首页核对设置"
+			}
 		}
 	}
 	var failure *gatewayError
@@ -1654,7 +1685,7 @@ func (a *App) act(action, agent string) {
 			a.setView(connecting(agent, 1))
 			go a.connectFromAuth(agent)
 		} else if ticket != "" {
-			go a.connect(agent, ticket)
+			go a.connect(agent, ticket, webTicket)
 		} else {
 			a.setView(errorView("reauth", agent))
 		}
@@ -1912,6 +1943,7 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 				st.Tier, st.Tiers, st.TierLocked, st.TierLockReason = tm.tier, tm.tiers, tm.locked, tm.lockReason
 				c.active, c.balance, c.meta = true, b, m
 				if a.desktop && m != nil {
+					st.payerKey = walletIdentityKey(agent, m)
 					st.AccountLabel = m.accountLabel
 					if m.workspace != nil {
 						st.WorkspaceLabel = m.workspace.Label
@@ -1934,16 +1966,16 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 			}
 		}
 		if a.desktop && (st.State == "expired" || st.State == "disabled" || st.State == "stopped") && ctx.Err() == nil {
-			a.revokeDesktopCatalog(agent, secret, epochs[i])
+			a.revokeDesktopCatalog(agent, secret, epochs[i], func() bool { return a.statusRequest == request })
 		}
 		c.status = st
 	}
-	if hydration {
+	if hydration || a.desktop {
 		var wg sync.WaitGroup
 		for i, agent := range agents {
 			wg.Go(func() {
 				fetch(i, agent)
-				if a.desktop && ctx.Err() == nil {
+				if hydration && a.desktop && ctx.Err() == nil {
 					a.publishAssistant(ctx, cards[i].status, cards[i].secret, request, epochs[i])
 				}
 			})
@@ -1952,9 +1984,7 @@ func (a *App) refreshStatusContext(ctx context.Context, withBalance, hydration b
 	} else {
 		// Desktop startup and manual refresh fetch support details during
 		// hydration. Connecting a tool should never wait for that endpoint.
-		if !a.desktop {
-			a.fetchSiteStatusContext(ctx)
-		}
+		a.fetchSiteStatusContext(ctx)
 		for i, agent := range agents {
 			fetch(i, agent)
 		}

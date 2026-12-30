@@ -43,11 +43,9 @@ func openDir(which string) error {
 	return exec.Command("explorer.exe", dir).Start()
 }
 
-// launch opens an interactive terminal running the assistant: Windows Terminal
-// first, then PowerShell, then cmd. Codex gets its env var explicitly because
-// our own process environment predates install.ps1. The secret never appears on
-// any command line — it travels through process env or the ACL-protected
-// wrapper that the Windows Terminal tier uses.
+// A pre-existing Windows Terminal process can have the previous account's
+// environment. For Codex start a child with the verified key in its environment
+// only. Never put the key in a script, command line, or persistent launch file.
 func launch(agent, secret string) error {
 	return launchWindowsCLI(agent, secret, toolEntry{})
 }
@@ -56,35 +54,40 @@ func launchWindowsCLI(agent, secret string, entry toolEntry) error {
 	if !validAgent(agent) {
 		return errors.New("invalid assistant")
 	}
-	extra := []string(nil)
-	if agent == "codex" && secret != "" {
-		extra = append(extra, "JIESHANGAI_CODEX_KEY="+secret)
-	}
 	workDir := resolveLaunchWorkDir()
-	extra = append(extra, "JIESHANGAI_WORKDIR="+workDir)
 	// A successful wt.exe exit only means the tab was created. Its wrapper
 	// calls our .cmd shim, which does not exist for an external CLI. Older
 	// shims also embed UTF-8 paths which cmd may decode in a legacy code page.
 	shim := filepath.Join(toolRoot(), "bin", agent+".cmd")
 	st, err := os.Stat(shim)
 	managed := entry.Program == "" || pathInside(toolRoot(), entry.Program)
-	if wt := windowsTerminalPath(); wt != "" && managed && err == nil && st.Mode().IsRegular() &&
-		cmdSafeEnvValue(secret) && cmdSafeEnvValue(shim) && !strings.Contains(workDir, ";") {
-		if err := launchWindowsTerminal(wt, agent, secret, workDir); err == nil {
+	if agent == "claude" && managed && err == nil && st.Mode().IsRegular() &&
+		cmdSafeEnvValue(shim) && !strings.Contains(workDir, ";") {
+		if wt := windowsTerminalPath(); wt != "" && launchWindowsTerminal(wt, workDir) == nil {
 			return nil
 		}
 	}
-	command, extra := windowsCLICommand(agent, entry, extra)
-	if err := launchPowerShellTerminal(command, extra); err == nil {
-		return nil
+	if agent == "codex" && entry.Program == "" && err == nil && st.Mode().IsRegular() {
+		entry.Program = shim
 	}
-	return launchCmdTerminal(agent, extra)
+	command, extra := windowsCLICommand(agent, entry, []string{"JIESHANGAI_WORKDIR=" + workDir})
+	if command == agent && entry.Program != "" {
+		return errors.New("无法核对命令行入口，请重新检查安装状态")
+	}
+	if agent == "codex" && secret != "" {
+		extra = append(extra, "JIESHANGAI_CODEX_KEY="+secret)
+	}
+	if err := launchPowerShellTerminal(command, extra); err == nil || command == agent {
+		return err
+	}
+	return launchCmdTerminal(len(entry.Args) == 1, extra)
 }
 
 // Prefer the entry already verified by the version probe if the shim is
 // unavailable. Paths travel as data, never as PowerShell source.
 func windowsCLICommand(agent string, entry toolEntry, extra []string) (string, []string) {
-	if !filepath.IsAbs(entry.Program) || len(entry.Args) > 1 || len(entry.Args) == 1 && !filepath.IsAbs(entry.Args[0]) {
+	valid := func(path string) bool { return filepath.IsAbs(path) && !strings.ContainsAny(path, "\"\r\n\x00") }
+	if !valid(entry.Program) || len(entry.Args) > 1 || len(entry.Args) == 1 && !valid(entry.Args[0]) {
 		return agent, extra
 	}
 	extra = append(extra, "JIESHANGAI_CLI_FILE="+entry.Program)
@@ -109,16 +112,13 @@ func windowsTerminalPath() string {
 	return ""
 }
 
-// launchWindowsTerminal hands the tab to the terminal process, and a tab in an
-// already-running Windows Terminal inherits that process's environment — not
-// ours. The wrapper script re-establishes PATH and the Codex session key.
-func launchWindowsTerminal(wt, agent, secret, workDir string) error {
+func launchWindowsTerminal(wt, workDir string) error {
 	dir := filepath.Join(homeDir(), ".jieshangai", "launch")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	wrapper := filepath.Join(dir, agent+"-terminal.cmd")
-	if err := writePrivateFile(wrapper, []byte(terminalWrapperScript(agent, secret))); err != nil {
+	wrapper := filepath.Join(dir, "claude-terminal.cmd")
+	if err := writePrivateFile(wrapper, []byte(claudeTerminalWrapper)); err != nil {
 		return err
 	}
 	target := wrapper
@@ -134,23 +134,15 @@ func launchWindowsTerminal(wt, agent, secret, workDir string) error {
 	if workDir == "" {
 		workDir = homeDir()
 	}
-	c := exec.Command(wt, "-w", "0", "new-tab", "--title", agentName(agent), "--startingDirectory", workDir, "cmd", "/k", target)
+	c := exec.Command(wt, "-w", "0", "new-tab", "--title", agentName("claude"), "--startingDirectory", workDir, "cmd", "/d", "/k", target)
+	c.Env = cmdEnv()
 	return c.Run()
 }
 
-// terminalWrapperScript is executed by the Windows Terminal tab. Every path is
-// expanded at runtime (%~dp0 is the script's own directory), keeping the file
-// pure ASCII so cmd's codepage cannot corrupt a non-ASCII profile or workDir
-// path (wt already sets the working directory via --startingDirectory). The
-// caller must reject non-cmd-safe secrets (see cmdSafeEnvValue).
-func terminalWrapperScript(agent, secret string) string {
-	s := "@echo off\r\n" +
-		"set \"PATH=%~dp0..\\tools\\bin;%PATH%\"\r\n"
-	if agent == "codex" && secret != "" {
-		s += "set \"JIESHANGAI_CODEX_KEY=" + secret + "\"\r\n"
-	}
-	return s + "call \"%~dp0..\\tools\\bin\\" + agent + ".cmd\"\r\n"
-}
+// Keep paths relative and ASCII so cmd's codepage cannot corrupt the profile.
+const claudeTerminalWrapper = "@echo off\r\n" +
+	"set \"PATH=%~dp0..\\tools\\bin;%PATH%\"\r\n" +
+	"call \"%~dp0..\\tools\\bin\\claude.cmd\"\r\n"
 
 // cmdSafeEnvValue reports whether a value survives batch-file parsing: cmd
 // expands %...% sequences and decodes batch files in the console codepage.
@@ -195,8 +187,17 @@ func launchPowerShellTerminal(command string, extra []string) error {
 	return cmd.Run()
 }
 
-func launchCmdTerminal(agent string, extra []string) error {
-	script := "$wd = if ($env:JIESHANGAI_WORKDIR) { $env:JIESHANGAI_WORKDIR } else { $env:USERPROFILE }; Start-Process -FilePath $env:ComSpec -WorkingDirectory $wd -ArgumentList '/k " + agent + "' -ErrorAction Stop"
+// Do not search the selected workspace for an executable named codex/claude.
+// Keep the probed executable and optional Node entry on the fallback path too.
+func cmdTerminalArgs(hasEntry bool) string {
+	if hasEntry {
+		return `/d /v:off /s /k ""%JIESHANGAI_CLI_FILE%" "%JIESHANGAI_CLI_ENTRY%""`
+	}
+	return `/d /v:off /s /k ""%JIESHANGAI_CLI_FILE%""`
+}
+
+func launchCmdTerminal(hasEntry bool, extra []string) error {
+	script := "$wd = if ($env:JIESHANGAI_WORKDIR) { $env:JIESHANGAI_WORKDIR } else { $env:USERPROFILE }; Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\\cmd.exe') -WorkingDirectory $wd -ArgumentList '" + cmdTerminalArgs(hasEntry) + "' -ErrorAction Stop"
 	cmd := hidden(exec.Command(powershell(), "-NoProfile", "-NonInteractive", "-Command", script))
 	cmd.Env = cmdEnv(extra...)
 	return cmd.Run()

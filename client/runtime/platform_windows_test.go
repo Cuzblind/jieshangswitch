@@ -4,33 +4,30 @@ package clientruntime
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestTerminalWrapperScriptStaysASCIIRelativeAndScoped(t *testing.T) {
-	for _, agent := range []string{"claude", "codex"} {
-		s := terminalWrapperScript(agent, "key-"+agent)
-		for i := 0; i < len(s); i++ {
-			if s[i] > 0x7e {
-				t.Fatalf("%s: non-ASCII byte %q would be corrupted by cmd codepages", agent, s[i])
-			}
+	const agent = "claude"
+	s := claudeTerminalWrapper
+	for i := 0; i < len(s); i++ {
+		if s[i] > 0x7e {
+			t.Fatalf("%s: non-ASCII byte %q would be corrupted by cmd codepages", agent, s[i])
 		}
-		// Paths must come from runtime expansion, never embedded absolutes that
-		// break on non-ASCII profile directories.
-		if !strings.Contains(s, "set \"PATH=%~dp0..\\tools\\bin;%PATH%\"") {
-			t.Fatalf("%s: PATH line is not runtime-relative: %q", agent, s)
-		}
-		if !strings.Contains(s, "call \"%~dp0..\\tools\\bin\\"+agent+".cmd\"") {
-			t.Fatalf("%s: shim call missing: %q", agent, s)
-		}
-		if agent == "codex" && !strings.Contains(s, "JIESHANGAI_CODEX_KEY=key-codex") {
-			t.Fatalf("codex session key missing: %q", s)
-		}
-		if agent == "claude" && strings.Contains(s, "JIESHANGAI_CODEX_KEY") {
-			t.Fatalf("claude wrapper must not carry the codex key: %q", s)
-		}
+	}
+	// Paths must come from runtime expansion, never embedded absolutes that
+	// break on non-ASCII profile directories.
+	if !strings.Contains(s, "set \"PATH=%~dp0..\\tools\\bin;%PATH%\"") {
+		t.Fatalf("%s: PATH line is not runtime-relative: %q", agent, s)
+	}
+	if !strings.Contains(s, "call \"%~dp0..\\tools\\bin\\"+agent+".cmd\"") {
+		t.Fatalf("%s: shim call missing: %q", agent, s)
+	}
+	if strings.Contains(s, "JIESHANGAI_CODEX_KEY") {
+		t.Fatalf("claude wrapper must not carry the codex key: %q", s)
 	}
 }
 
@@ -76,6 +73,28 @@ func TestWindowsCLIUsesProbedEntryWithoutInterpolatingPaths(t *testing.T) {
 		if len(env) != 1+len(entry.Args) || env[0] != "JIESHANGAI_CLI_FILE="+entry.Program ||
 			len(entry.Args) == 1 && (env[1] != "JIESHANGAI_CLI_ENTRY="+entry.Args[0] || !strings.Contains(command, "CLI_ENTRY")) {
 			t.Fatal("verified entry lost", env)
+		}
+	}
+}
+
+func TestCmdFallbackUsesOnlyVerifiedProgramAndCurrentCredential(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "中文 & 100% !")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(dir, "launcher.cmd")
+	if err := os.WriteFile(f, []byte("@echo off\r\nif not \"%JIESHANGAI_CODEX_KEY%\"==\"current\" exit /b 3\r\nif not \"%~1\"==\"%JIESHANGAI_CLI_ENTRY%\" exit /b 4\r\necho ok\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JIESHANGAI_CLI_ENTRY", "wrong")
+	t.Setenv("JIESHANGAI_CODEX_KEY", "old")
+	for _, args := range [][]string{nil, {filepath.Join(dir, "codex.js")}} {
+		_, extra := windowsCLICommand("codex", toolEntry{Program: f, Args: args}, []string{"JIESHANGAI_CODEX_KEY=current"})
+		c := hidden(exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")))
+		c.SysProcAttr.CmdLine = "cmd.exe " + strings.Replace(cmdTerminalArgs(len(args) == 1), "/k ", "/c ", 1)
+		c.Env = cmdEnv(extra...)
+		if out, err := c.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "ok" {
+			t.Fatal("verified CLI fallback failed", err)
 		}
 	}
 }

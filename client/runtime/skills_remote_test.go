@@ -202,6 +202,57 @@ func TestDesktopRemoteSkillsCatalogAndInstall(t *testing.T) {
 	}
 }
 
+func TestRemoteCatalogAndRechargeFollowSelectedAccount(t *testing.T) {
+	var calls atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/install/skills":
+			calls.Add(1)
+			w.Write([]byte(`{"success":true,"data":{"agent":"claude","accountAgent":"claude","items":[]}}`))
+		case "/api/install/balance":
+			if r.Header.Get("Authorization") == "Bearer codex-user" {
+				w.Write([]byte(`{"success":true,"data":{"account_label":"a***","workspace":{"kind":"personal","label":"个人"},"balance_cny":12}}`))
+			} else {
+				w.Write([]byte(`{"success":true,"data":{"account_label":"b***","workspace":{"kind":"team","label":"工作室","team_id":4},"balance_cny":15}}`))
+			}
+		default:
+			t.Error("unexpected endpoint")
+		}
+	}))
+	defer gw.Close()
+	a, _ := testDesktopApp(t, gw)
+	a.env.Configured = func(agent, _ string) (string, bool) { return agent + "-user", true }
+	a.env.FindCLI = func(string) bool { return true }
+	var opened []string
+	a.env.Open = func(url string) error { opened = append(opened, url); return nil }
+	a.refreshStatus(true)
+	// The scanner receives Claude, then Codex. Goroutine scheduling is reversed.
+	first := a.reserveDesktopRequest(DesktopRequest{Action: "skills-catalog-load", Agent: "claude"})
+	last := a.reserveDesktopRequest(DesktopRequest{Action: "skills-catalog-load", Agent: "codex"})
+	for _, req := range []DesktopRequest{last, first} {
+		if err := a.DesktopAction(req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cat := a.DesktopState().SkillCatalog
+	if calls.Load() != 1 || cat == nil || cat.Agent != "codex" || cat.AccountAgent != "codex" {
+		t.Fatal("wrong skill catalog or repeated read")
+	}
+	if err := a.DesktopAction(DesktopRequest{Action: "recharge", Agent: "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DesktopAction(DesktopRequest{Action: "recharge"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(opened) != 2 || opened[0] != a.web()+"/account" || opened[1] != a.web()+"/team" {
+		t.Fatal("wrong billing page")
+	}
+	a.env.Configured = func(agent, _ string) (string, bool) { return "new-key", true }
+	if a.DesktopAction(DesktopRequest{Action: "recharge", Agent: "codex"}) == nil || len(opened) != 2 {
+		t.Fatal("opened stale account")
+	}
+}
+
 func TestRemoteSkillInstallVerifiesCatalogAndHeaderDigests(t *testing.T) {
 	data, actual := buildTestSkillZipBytes(t, "sample", "body")
 	bad := strings.Repeat("0", 64)

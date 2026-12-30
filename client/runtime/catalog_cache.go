@@ -57,7 +57,7 @@ func readCatalogCache(origin, agent, secret string) catalogCacheEntry {
 		return entry
 	}
 	entry.Tier = *cache.ActiveTier
-	if cat := cache.Tiers[entry.Tier]; !cache.Withdrawn && cat != nil && cat.Enabled && cat.Models != nil && cat.Tier == entry.Tier {
+	if cat := cache.Tiers[entry.Tier]; !cache.Withdrawn && catalogMatchesAgent(cat, agent) && cat.Enabled && cat.Models != nil && cat.Tier == entry.Tier {
 		entry.Catalog = cat
 	}
 	return entry

@@ -21,7 +21,7 @@ export function ToolVersions({ tool, catalog, disabled, onUpdate, windows, detai
   const key = [warnings.gui, warnings.cli, tool.guiVersion, tool.runtimeAt].join("|");
   const warning = !!(warnings.gui || warnings.cli);
   const claude = tool.agent === "claude";
-  const historical = !claude && !!warnings.gui && !!tool.runtimeAt;
+  const historical = warnings.historical;
   const check = claude
     ? `在 Claude 的${windows ? "「帮助」" : "「Claude」"}菜单检查更新，重新打开并新建会话。输入 /status 查看会话版本。`
     : "请在桌面应用中检查更新，重新打开并新建会话。";

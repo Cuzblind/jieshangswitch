@@ -1,7 +1,8 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { useClientUpdateCheck } from "./hooks/use-client-update-check";
 import { goTo, openDetail, pickMenu } from "./test-ui";
 import type { DesktopState } from "./lib/desktop";
 
@@ -18,6 +19,8 @@ const api = vi.hoisted(() => ({
   selectModel: vi.fn(),
   usage: vi.fn(),
   catalog: vi.fn(),
+  skills: vi.fn(),
+  remoteSkills: vi.fn(),
   setWorkDir: vi.fn(),
 }));
 vi.mock("./lib/desktop", async (original) => ({
@@ -28,6 +31,8 @@ vi.mock("./lib/desktop", async (original) => ({
   desktopSelectModel: api.selectModel,
   desktopUsage: api.usage,
   desktopCatalog: api.catalog,
+  desktopSkillAction: api.skills,
+  desktopSkillsCatalog: api.remoteSkills,
   desktopSetWorkDir: api.setWorkDir,
   onDesktopState: api.subscribe,
   checkAppUpdate: api.appCheck,
@@ -70,6 +75,99 @@ beforeEach(() => {
 });
 
 describe("desktop assistant flow", () => {
+  it("loads each Skill catalog once and uses its account when local lists return in reverse order", async () => {
+    let release!: (s: DesktopState) => void;
+    const state = fixture();
+    state.statuses[1] = { ...state.statuses[1], state: "ok", configured: true, accountLabel: "codex***", workspaceLabel: "个人" };
+    state.workspace = { kind:"team", teamId:2, label:"团队" };
+    api.state.mockResolvedValue(state);
+    api.skills.mockImplementation(async (_action, agent) =>
+      agent === "claude" ? new Promise<DesktopState>(resolve => { release = resolve; }) : state);
+    api.remoteSkills.mockImplementation(async agent => ({ ...state, skillCatalog: {
+      agent, accountAgent: agent, categories: [],
+      items: [{ id:1, slug:"claude-only", title:"专属技能", tier:"free", supported_agents:["claude"], unlocked:true, has_zip:true },
+        {id:2,slug:"premium",title:agent+" 精品",tier:"premium",supported_agents:[],unlocked:false,has_zip:true}],
+      entitlement: {authenticated:true,paid_fen:0,threshold_fen:3000,premium_unlocked:false} } }));
+    render(<App />);
+    await goTo("Skills");
+    await screen.findByText("claude 精品");
+    await userEvent.click(within(screen.getByRole("group", {name:"选择助手"})).getByRole("button", {name:"Codex"}));
+    await screen.findByText("codex 精品");
+    await act(async () => { release(state); });
+    expect(api.remoteSkills.mock.calls).toEqual([["claude"], ["codex"]]);
+    expect(screen.queryByRole("button",{name:"一键安装 · 专属技能"})).toBeNull();
+    expect(screen.getByText("不支持 Codex")).toBeVisible();
+    await userEvent.click(screen.getByRole("button",{name:"去充值解锁 · codex 精品"}));
+    expect(api.action).toHaveBeenCalledWith("recharge","codex",false);
+  });
+  it("continues a failed local write with its original confirmation instead of a refresh", async () => {
+    api.state.mockResolvedValue({ ...fixture(), view: { screen: "error", agent: "codex", action: "resume-write", resumeId: "one-dialog", button: "继续保存设置", line: "设置没能保存" } });
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "继续保存设置" }));
+    expect(api.action).toHaveBeenCalledWith("resume-write", "codex", true, undefined, "one-dialog");
+    expect(api.action.mock.calls.some(([action]) => ["refresh", "connect", "test-chat"].includes(action))).toBe(false);
+  });
+  it("reschedules a failed manual check even after a recent success, without duplicating requests", async () => {
+    vi.useFakeTimers();
+    try {
+      const ui = renderHook(useClientUpdateCheck);
+      const tick = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await tick(6000);
+      api.appCheck.mockRejectedValueOnce(new Error("offline"));
+      const first = ui.result.current.check();
+      expect(ui.result.current.check()).toBe(first);
+      await expect(first).rejects.toThrow("offline");
+      await tick(29 * 60_000);
+      expect(api.appCheck).toHaveBeenCalledTimes(1);
+      await tick(60_000);
+      expect(api.appCheck).toHaveBeenCalledTimes(2);
+      expect(api.appInstall).not.toHaveBeenCalled();
+      ui.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries failed client checks, only records success and keeps checking in the tray", async () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.removeItem("jieshangai:client-update-check");
+      api.appCheck.mockRejectedValueOnce(new Error("offline"));
+      const ui = render(<App />);
+      const tick = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await tick(5000);
+      expect(api.appCheck).toHaveBeenCalledTimes(1);
+      expect(localStorage.getItem("jieshangai:client-update-check")).toBeNull();
+      ui.unmount();
+      const mounted = render(<App />);
+      await tick(29 * 60_000);
+      expect(api.appCheck).toHaveBeenCalledTimes(1);
+      await tick(60_000);
+      expect(api.appCheck).toHaveBeenCalledTimes(2);
+      expect(Number(localStorage.getItem("jieshangai:client-update-check"))).toBe(Date.now());
+      await tick(86_400_000);
+      expect(api.appCheck).toHaveBeenCalledTimes(3);
+      expect(api.appInstall).not.toHaveBeenCalled();
+      mounted.unmount();
+      await tick(86_400_000);
+      expect(api.appCheck).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not recommend a model that the running desktop cannot use even with a recent CLI", async () => {
+    api.state.mockResolvedValue({
+      ...fixture(),
+      tools: [{ agent: "claude", guiInstalled: true, guiAvailable: true, runtimeVersion: "2.1.121", cliInstalled: true, cliVersion: "2.1.347" }],
+      catalogs: { claude: { enabled: true, tier: "balanced", default_model: "claude-opus-5-5",
+        models: [{ id: "claude-opus-5-5" }, { id: "claude-too-new", is_recommended: true, min_runtime_version: "2.1.340" },
+          { id: "claude-sonnet-5-5", is_recommended: true }] } },
+    });
+    render(<App />);
+    expect(await screen.findByRole("button", { name: /使用推荐模型/ })).toHaveAccessibleName("使用推荐模型 claude-sonnet-5-5");
+    expect(api.selectModel).not.toHaveBeenCalled();
+  });
   it("cancels a client update and closes its dialog while downloading", async () => {
     api.appCheck.mockResolvedValue({ available: true, version: "0.2.1" });
     api.appInstall.mockReturnValue(new Promise(() => {}));
@@ -496,35 +594,51 @@ describe("desktop assistant flow", () => {
     expect(api.switchTier).toHaveBeenCalledTimes(1);
   });
 
-  it("invalidates a paid test confirmation when a new wallet arrives", async () => {
+  function approvedTest(): DesktopState {
+    const s=fixture();
+    s.statuses[0].testProof="opaque-approval";
+    s.catalogs={claude:{agent:"claude",tier:"balanced",version:1,enabled:true,default_model:"claude-sonnet-4-5",models:[{id:"claude-sonnet-4-5"}]}};
+    return s;
+  }
+
+  it.each(["wallet","same-label","replacement","tier","model"])("invalidates a paid test confirmation on %s change", async change => {
     let publish!: (state: DesktopState) => void;
     api.subscribe.mockImplementationOnce(async callback => { publish = callback; return api.unlisten; });
+    api.state.mockResolvedValue(approvedTest());
     render(<App />);
     await pickMenu("Claude Code", /测试模型回复/);
     const send = await screen.findByRole("button", { name: "确认发送并计费" });
     expect(send).toBeEnabled();
-    act(() => publish({ ...fixture(), walletEpoch: 77, workspace: { kind: "team", teamId: 7, label: "研究组" } }));
+    const next=approvedTest();
+    if (change==="wallet") next.walletEpoch=77;
+    if (change==="same-label") next.statuses[0].testProof="same-label-new-credential";
+    if (change==="replacement") next.catalogs!.claude!.needs_replacement=true;
+    if (change==="tier") next.catalogs!.claude!.tier="stable";
+    if (change==="model") next.catalogs!.claude!.active_model="new";
+    act(() => publish(next));
     expect(send).toBeDisabled();
-    expect(api.action).not.toHaveBeenCalledWith("test-chat", "claude", false);
+    expect(api.action.mock.calls.some(([action]) => action === "test-chat")).toBe(false);
   });
 
   it("runs a real test-chat probe from the connected assistant card", async () => {
+    api.state.mockResolvedValue(approvedTest());
+    api.catalog.mockResolvedValue(approvedTest());
     api.action.mockResolvedValue({
-      ...fixture(),
+      ...approvedTest(),
       view: { screen: "home", agent: "claude", notice: "对话已通（claude-sonnet-4-5 · 1.1s），打开 Claude Code 就能直接发话。" },
     });
     render(<App />);
     const detail = within(await openDetail("Claude Code", "连接与排障"));
     const btn = detail.getByRole("button", { name: "发送测试消息… · Claude Code" });
     await userEvent.click(btn);
-    expect(api.action).not.toHaveBeenCalledWith("test-chat", "claude", false);
+    expect(api.action.mock.calls.some(([action]) => action === "test-chat")).toBe(false);
     const dialog = await screen.findByRole("dialog", { name: "发送一条测试消息？" });
     expect(dialog).toHaveTextContent("按实际用量计费");
     await userEvent.click(within(dialog).getByRole("button", { name: "取消" }));
-    expect(api.action).not.toHaveBeenCalledWith("test-chat", "claude", false);
+    expect(api.action.mock.calls.some(([action]) => action === "test-chat")).toBe(false);
     await userEvent.click(btn);
     await userEvent.click(await screen.findByRole("button", { name: "确认发送并计费" }));
-    expect(api.action).toHaveBeenCalledWith("test-chat", "claude", false);
+    expect(api.action).toHaveBeenCalledWith("test-chat", "claude", true, undefined, "opaque-approval");
     expect(await screen.findByText(/对话已通（claude-sonnet-4-5/)).toBeInTheDocument();
   });
 

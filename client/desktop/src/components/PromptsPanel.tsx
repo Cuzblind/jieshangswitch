@@ -19,7 +19,7 @@ const ORDERED_TEMPLATES = [
 ];
 import {
   PROMPT_MAX_BYTES, PROMPT_MAX_NAME_LENGTH, diffPromptLines, exportPromptLibrary,
-  measurePrompt, parsePromptLibrary, validatePromptName, type PromptDiffLine, type PromptImportEntry,
+  measurePrompt, parsePromptLibrary, splitPromptLibrary, validatePromptName, type PromptDiffLine, type PromptImportEntry,
 } from "@/lib/prompt-transfer";
 import { typeClass } from "@/lib/size-context";
 import { cn } from "@/lib/utils";
@@ -134,21 +134,31 @@ function PromptComparison({ active, content }: { active?: Prompt; content: strin
   );
 }
 
+// The owning window keeps unfinished drafts in memory across panel changes.
+export type PromptDrafts = Partial<Record<Agent, { editing: string; name: string; content: string }>>;
+
 // Prompts are local files projected into CLAUDE.md / AGENTS.md by the engine.
 export function PromptsPanel({
   agent,
+  drafts,
   prompts,
   busy,
   run,
 }: {
   agent: Agent;
+  drafts?: PromptDrafts;
   prompts: Prompt[];
   busy: boolean;
   run: Run;
 }) {
-  const [editing, setEditing] = useState<string | null>(null);
-  const [name, setName] = useState("");
-  const [content, setContent] = useState("");
+  const [editing, setEditing] = useState<string | null>(() => drafts?.[agent]?.editing ?? null);
+  const [name, setName] = useState(() => drafts?.[agent]?.name ?? "");
+  const [content, setContent] = useState(() => drafts?.[agent]?.content ?? "");
+  useLayoutEffect(() => {
+    if (!drafts) return;
+    if (editing === null) delete drafts[agent];
+    else drafts[agent] = { editing, name, content };
+  }, [drafts, agent, editing, name, content]);
   const [editorView, setEditorView] = useState<(typeof editorViews)[number]["value"]>("edit");
   const [comparisonId, setComparisonId] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState("");
@@ -189,6 +199,10 @@ export function PromptsPanel({
     && (!query || prompt.name.toLowerCase().includes(query) || prompt.content.toLowerCase().includes(query)),
   );
   const locked = busy || importing;
+  const oversized = useMemo(() => {
+    const encoder = new TextEncoder();
+    return new Set(prompts.filter((p) => encoder.encode(p.content).length > PROMPT_MAX_BYTES).map((p) => p.id));
+  }, [prompts]);
   const metrics = useMemo(() => measurePrompt(content), [content]);
   const overLimit = metrics.bytes > PROMPT_MAX_BYTES;
   const nameError = validatePromptName(name);
@@ -213,12 +227,16 @@ export function PromptsPanel({
 
   async function save() {
     if (locked || nameError || overLimit) return;
-    if (await run("prompt-save", { promptId: editing || undefined, name, content })) setEditing(null);
+    const saving = drafts?.[agent];
+    if (await run("prompt-save", { promptId: editing || undefined, name, content })) {
+      if (drafts && drafts[agent] === saving) delete drafts[agent];
+      if (mountedRef.current) setEditing(null);
+    }
   }
 
-  async function exportLibrary() {
+  async function exportLibrary(split = false) {
     try {
-      const destination = await exportPromptLibrary(agent, prompts);
+      const destination = await exportPromptLibrary(agent, split ? splitPromptLibrary(prompts) : prompts);
       setExportMessage(destination === "clipboard" ? "提示词库 JSON 已复制到剪贴板" : "已开始下载提示词库 JSON");
     } catch {
       setExportMessage("无法复制或下载提示词库，请重试。");
@@ -290,6 +308,12 @@ export function PromptsPanel({
           导出提示词库 (JSON)
         </Button>
       </div>
+      {oversized.size > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span>有 {oversized.size} 条提示词超过 32 KiB。原始 JSON 保留全文，无法整条导入。分段导入后会保存为多条草稿，每次只能启用一条。</span>
+          <Button variant="tertiary" size="compact" disabled={locked} onClick={() => void exportLibrary(true)}>分段导出 JSON</Button>
+        </div>
+      )}
       {exportMessage && <p role="status" className={cn(typeClass("caption"), "m-0 text-muted-foreground")}>{exportMessage}</p>}
 
       {importOpen && (
@@ -425,6 +449,7 @@ export function PromptsPanel({
                             {prompt.name}
                           </span>
                           {prompt.enabled && <Badge variant="dot" color="green" size="compact">使用中</Badge>}
+                          {oversized.has(prompt.id) && <span className="text-xs text-muted-foreground">完整备份 · 超过 32 KiB</span>}
                         </div>
                         <span className={cn(typeClass("caption"), "block truncate text-muted-foreground")}>
                           {prompt.content.split("\n", 1)[0] || "（空）"}
@@ -432,8 +457,8 @@ export function PromptsPanel({
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
-                      <Button variant="ghost" size="compact" disabled={locked} onClick={() => begin(prompt, prompt.id)}>编辑</Button>
-                      <Button variant="ghost" size="compact" leadingIcon={CopyPlus} disabled={locked} onClick={() => duplicate(prompt)}>复制一份</Button>
+                      <Button variant="ghost" size="compact" disabled={locked || editing !== null} onClick={() => begin(prompt, prompt.id)}>编辑</Button>
+                      <Button variant="ghost" size="compact" leadingIcon={CopyPlus} disabled={locked || editing !== null} onClick={() => duplicate(prompt)}>复制一份</Button>
                       {!prompt.enabled && (
                         <Button variant="ghost" size="compact" disabled={locked} aria-expanded={comparisonId === prompt.id}
                           onClick={() => setComparisonId(comparisonId === prompt.id ? "" : prompt.id)}>
@@ -453,7 +478,7 @@ export function PromptsPanel({
                           <Button variant="ghost" size="compact" disabled={locked} onClick={() => setConfirmDeleteId("")}>取消</Button>
                         </>
                       ) : (
-                        <Button variant="ghost" size="compact" disabled={locked} onClick={() => setConfirmDeleteId(prompt.id)}>删除</Button>
+                        <Button variant="ghost" size="compact" disabled={locked || editing === prompt.id} onClick={() => setConfirmDeleteId(prompt.id)}>删除</Button>
                       ))}
                     </div>
                   </div>

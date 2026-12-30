@@ -220,14 +220,15 @@ func (m *manifest) backupOnce(path string) error {
 // A model refresh can carry project trust, MCP servers or manual shell
 // changes forward. Keep the last known clean fingerprint so restore still
 // warns and saves the edited file, including after subsequent refreshes.
-func (m *manifest) recordCodexUpdate(path, previous, next string) error {
+func (m *manifest) recordUpdate(path, previous string, next []byte) error {
 	if e := m.Files[m.key(path)]; e != nil && e.Written != "" {
 		h := hashBytes([]byte(previous))
 		if h != e.Written && (!e.HadOriginal || h != e.Original) {
-			return nil
+			// A Claude connection can change origin while retaining local edits.
+			return m.save()
 		}
 	}
-	return m.recordWrite(path, []byte(next))
+	return m.recordWrite(path, next)
 }
 
 // recordWrite mirrors record_write in install.sh.
@@ -257,7 +258,7 @@ type RestoreReport struct {
 	Edited         []string     // files changed after our write (need/used Confirm)
 	Restored       []string     // replaced from backup
 	Cleaned        []string     // no usable backup: only our entries removed
-	RecoveryCopies []string     // private copies of malformed user edits replaced during restore
+	RecoveryCopies []string     // private copies of user edits replaced during restore
 }
 
 // Message is the closing line /u prints for this outcome.
@@ -368,36 +369,23 @@ func (p Paths) restore(o RestoreOpts, agent string) (RestoreReport, error) {
 		}
 	}
 	for _, path := range r.Edited {
-		key := m.key(path)
-		if agent != "" {
-			data, readErr := os.ReadFile(path)
-			if os.IsNotExist(readErr) {
-				continue
-			}
-			if readErr != nil {
-				return r, readErr
-			}
-			copyPath, copyErr := p.saveRecoveryCopy(filepath.Base(path), data)
-			if copyErr != nil {
-				return r, copyErr
-			}
-			r.RecoveryCopies = append(r.RecoveryCopies, copyPath)
+		// A full restore with a verified backup replaces the file wholesale,
+		// including valid edits. Without one the fallback removes only our keys.
+		if _, ok := backups[m.key(path)]; !ok && agent == "" {
 			continue
 		}
-		if _, ok := backups[key]; !ok || (key != claudeKey && key != codexKey) {
+		data, readErr := os.ReadFile(path)
+		if os.IsNotExist(readErr) {
 			continue
 		}
-		live, state := inspectArtifact(p.Root, key)
-		if state == ConfigUnreadable {
-			return r, ErrConfigUnreadable
+		if readErr != nil {
+			return r, readErr
 		}
-		if state == ConfigMalformed {
-			copyPath, err := p.saveRecoveryCopy(filepath.Base(path), live)
-			if err != nil {
-				return r, err
-			}
-			r.RecoveryCopies = append(r.RecoveryCopies, copyPath)
+		copyPath, copyErr := p.saveRecoveryCopy(filepath.Base(path), data)
+		if copyErr != nil {
+			return r, copyErr
 		}
+		r.RecoveryCopies = append(r.RecoveryCopies, copyPath)
 	}
 	// Validate and clean fallback files before consuming any backups.
 	if err := p.clearFiles(m, backups, o.Origin, agent); err != nil {

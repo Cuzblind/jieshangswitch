@@ -143,6 +143,7 @@ function toInput(d: Draft): McpInput | string {
 
 function summary(s: McpServer): string {
   if (s.external) return "你自己添加的服务，这里只显示，不会改动";
+  if (s.summaryOnly) return "配置较大，编辑或复制时读取完整内容";
   if (s.type === "sse") return `SSE · ${redactMcpUrl(s.url ?? "")}`;
   if (s.type === "http") return redactMcpUrl(s.url ?? "");
   return [s.command, ...redactMcpArgs(s.args ?? [])].join(" ");
@@ -361,12 +362,14 @@ function McpImportPanel({
 export function McpPanel({
   agent,
   servers,
+  readDetail,
   busy,
   claudeRunning = false,
   run,
 }: {
   agent: Agent;
   servers: McpServer[];
+  readDetail?: (id: string) => Promise<McpServer>;
   busy: boolean;
   claudeRunning?: boolean;
   run: Run;
@@ -387,12 +390,15 @@ export function McpPanel({
   const shape = useShape();
 
   const target = agent === "claude" ? "~/.claude.json" : "~/.codex/config.toml";
-  const blocked = busy || importing;
+  const [reading, setReading] = useState(false);
+  const [readError, setReadError] = useState("");
+  const editingSource = useRef<McpServer | null>(null);
+  const blocked = busy || importing || reading;
   const needle = query.trim().toLowerCase();
   const visible = servers.filter((s) =>
     filter.match(s) && [s.name, s.command, s.url].some((field) => field?.toLowerCase().includes(needle)),
   );
-  const exportable = servers.some((s) => s.type === "stdio" ? s.command : (s.type === "http" || s.type === "sse") && s.url);
+  const exportable = servers.some((s) => s.summaryOnly || (s.type === "stdio" ? s.command : (s.type === "http" || s.type === "sse") && s.url));
   const saveMcp = (mcp: McpInput) => run("mcp-save", { mcp });
   const openDraft = (next: Draft) => {
     setFormError("");
@@ -410,6 +416,30 @@ export function McpPanel({
     openDraft({ ...next, nameOnlyClone: server.external && !next.command && !next.url });
   };
   const edit = (patch: Partial<Draft>) => setDraft((d) => (d ? { ...d, ...patch } : d));
+  const complete = async (row: McpServer) => {
+    if (!row.summaryOnly) return row;
+    const detail = await readDetail?.(row.id);
+    if (!detail || detail.id !== row.id || detail.summaryOnly || detail.external || detail.name !== row.name) {
+      throw new Error("MCP 配置已变化");
+    }
+    return detail;
+  };
+  async function selectRow(row: McpServer, duplicate: boolean) {
+    setReading(true);
+    setReadError("");
+    try {
+      const detail = row.summaryOnly ? await complete(row) : row;
+      if (duplicate) clone(detail);
+      else {
+        editingSource.current = detail;
+        openDraft(storedDraft(detail));
+      }
+    } catch {
+      setReadError("未能读取完整配置，请刷新列表后再试。");
+    } finally {
+      setReading(false);
+    }
+  }
   const ready =
     !!draft?.name.trim() && (draft.type === "stdio" ? !!draft.command.trim() : !!draft.url.trim());
   const save = async () => {
@@ -418,6 +448,18 @@ export function McpPanel({
     if (typeof input === "string") {
       setFormError(input);
       return;
+    }
+    const original = input.id && editingSource.current;
+    if (original && original.id === input.id) {
+      const remote = input.type !== "stdio";
+      const changed = original.type !== input.type || (original.url ?? "") !== (input.url ?? "") || (original.command ?? "") !== (input.command ?? "") ||
+        (original.cwd ?? "") !== (input.cwd ?? "") || JSON.stringify(original.args ?? []) !== JSON.stringify(input.args ?? []);
+      const values = remote ? input.headers : input.env;
+      const previous = remote ? original.headers : original.env;
+      if (changed && Object.entries(values ?? {}).some(([key, value]) => !value && Object.hasOwn(previous ?? {}, key))) {
+        setFormError(remote ? "地址或连接方式已更改，请重新填写请求头或删除对应行。" : "命令、参数或工作目录已更改，请重新填写环境变量或删除对应行。");
+        return;
+      }
     }
     const sizeError = validateMcpSaveSize(input);
     if (sizeError) {
@@ -430,7 +472,16 @@ export function McpPanel({
 
   async function copyExport(format: (typeof exportFormats)[number]) {
     setCopying(true);
-    const snippet = formatMcpExportSnippet(servers, format.target);
+    let snippet: string;
+    try {
+      const rows = [];
+      for (const row of servers) rows.push(row.summaryOnly ? await complete(row) : row);
+      snippet = formatMcpExportSnippet(rows, format.target);
+    } catch {
+      setCopying(false);
+      setExportFeedback({ message: "未能读取完整配置，未复制。请刷新列表后重试。" });
+      return;
+    }
     try {
       await navigator.clipboard.writeText(snippet);
       setExportFeedback({ message: `已复制脱敏 ${format.label}` });
@@ -460,6 +511,7 @@ export function McpPanel({
         </Banner>
       )}
 
+      {readError && <p role="alert" className="text-sm text-destructive">{readError}</p>}
       {servers.length > 0 && (
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -575,7 +627,7 @@ export function McpPanel({
                       variant="ghost"
                       size="compact"
                       disabled={blocked}
-                      onClick={() => clone(s)}
+                      onClick={() => void selectRow(s, true)}
                     >
                       复制一份<span className="sr-only"> · {s.name}</span>
                     </Button>
@@ -585,7 +637,7 @@ export function McpPanel({
                           variant="ghost"
                           size="compact"
                           disabled={blocked}
-                          onClick={() => openDraft(storedDraft(s))}
+                          onClick={() => void selectRow(s, false)}
                         >
                           编辑<span className="sr-only"> · {s.name}</span>
                         </Button>
@@ -793,7 +845,7 @@ export function McpPanel({
                       placeholder="API_KEY=…"
                       onChange={(e) => edit({ env: e.target.value })}
                     />
-                    {draft.id && <FieldDescription>已保存的值不会显示；“名称=”留空表示保留原值。</FieldDescription>}
+                    {draft.id && <FieldDescription>目标不变时，留空保留原值。更换命令、参数或目录后需重新填写或删除对应行。</FieldDescription>}
                   </Field>
                   <Field>
                     <FieldLabel htmlFor="mcp-cwd">工作目录（可选）</FieldLabel>
@@ -825,7 +877,7 @@ export function McpPanel({
                       placeholder="Authorization=Bearer …"
                       onChange={(e) => edit({ headers: e.target.value })}
                     />
-                    {draft.id && <FieldDescription>已保存的值不会显示；“名称=”留空表示保留原值。</FieldDescription>}
+                    {draft.id && <FieldDescription>目标不变时，留空保留原值。更换地址或连接方式后需重新填写或删除对应行。</FieldDescription>}
                   </Field>
                 </>
               )}

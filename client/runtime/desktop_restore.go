@@ -41,7 +41,7 @@ func (a *App) confirmRestore(r DesktopRequest) error {
 		v.Note = "同时清除本机登录授权和余额缓存。再次接入需要重新授权，其他设备不受影响。"
 	}
 	if r.Agent == "" && a.env.Edited() {
-		v.Extra = "检测到接入后修改过的设置，恢复可能覆盖这些修改。"
+		v.Extra = "检测到接入后修改过的设置。用备份覆盖前，会在 .jieshangai 目录保留当前文件的副本。"
 	} else if r.Agent != "" {
 		p := paths()
 		edits, err := p.EditedForAgent(r.Agent)
@@ -129,18 +129,6 @@ func (a *App) restoreAssistant(agent string, target restoreTarget) (err error) {
 		return err
 	}
 	if agent == "claude" {
-		gui, e := readGUIBackups()
-		if e != nil {
-			return e
-		}
-		for _, s := range snapshots {
-			if b, ok := gui[s.path]; ok && s.exists && !sameGUIObject(s.data, b.Applied) {
-				copyPath := filepath.Join(paths().Dir(), filepath.Base(s.path)+".recovery."+randHex(8))
-				if err = writePrivateFile(copyPath, s.data); err != nil {
-					return err
-				}
-			}
-		}
 		if err = restoreDesktopGUI(); err != nil {
 			return err
 		}

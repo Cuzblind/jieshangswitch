@@ -25,14 +25,14 @@ type configChange struct {
 }
 
 func (w *configWrites) write(path string, data []byte, mode os.FileMode) error {
-	return w.publish(path, data, mode, nil)
+	return w.publish(path, data, mode, nil, false)
 }
 
 func (w *configWrites) config(path, previous, next string, fallback os.FileMode) error {
-	return w.publish(path, []byte(next), fallback, &previous)
+	return w.publish(path, []byte(next), fallback, &previous, true)
 }
 
-func (w *configWrites) publish(path string, data []byte, mode os.FileMode, previous *string) error {
+func (w *configWrites) publish(path string, data []byte, mode os.FileMode, previous *string, keepMode bool) error {
 	if w == nil {
 		return atomicWrite(path, data, mode)
 	}
@@ -47,7 +47,7 @@ func (w *configWrites) publish(path string, data []byte, mode os.FileMode, previ
 		if err != nil {
 			return err
 		}
-		if previous != nil {
+		if keepMode {
 			mode = c.mode
 		}
 	} else if !os.IsNotExist(err) {

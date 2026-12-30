@@ -46,7 +46,7 @@ type caskRelease struct {
 	} `json:"variations"`
 }
 
-const storeUnavailableWindow = 24 * time.Hour
+const storeUnavailableWindow = 5 * time.Minute
 
 func guiPlatformKey(goos, arch, agent string) (string, string, error) {
 	osToken := map[string]string{"windows": "win", "darwin": "mac"}[goos]
@@ -118,16 +118,39 @@ func (m *toolManager) loadGUIMirrorConfig(ctx context.Context) *guiMirrorConfig 
 	if origin == "" {
 		return nil
 	}
-	m.mirrorMu.Lock()
-	ttl := m.mirrorCacheTTL
-	if ttl <= 0 {
-		ttl = guiMirrorSuccessTTL
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		m.mirrorMu.Lock()
+		ttl := m.mirrorCacheTTL
+		if ttl <= 0 {
+			ttl = guiMirrorSuccessTTL
+		}
+		if !m.mirrorCheckedAt.IsZero() && time.Since(m.mirrorCheckedAt) < ttl {
+			cfg := m.mirrorCache
+			m.mirrorMu.Unlock()
+			return cfg
+		}
+		if wait := m.mirrorLoading; wait != nil {
+			m.mirrorMu.Unlock()
+			select {
+			case <-wait:
+				// The owner may have canceled; recheck before taking over.
+				continue
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		m.mirrorLoading = make(chan struct{})
+		break
 	}
-	if !m.mirrorCheckedAt.IsZero() && time.Since(m.mirrorCheckedAt) < ttl {
-		cfg := m.mirrorCache
+	defer func() {
+		m.mirrorMu.Lock()
+		close(m.mirrorLoading)
+		m.mirrorLoading = nil
 		m.mirrorMu.Unlock()
-		return cfg
-	}
+	}()
 	fetchTimeout := m.mirrorFetchTimeout
 	if fetchTimeout <= 0 {
 		fetchTimeout = guiMirrorFetchTimeout
@@ -155,10 +178,10 @@ func (m *toolManager) loadGUIMirrorConfig(ctx context.Context) *guiMirrorConfig 
 			return http.ErrUseLastResponse
 		},
 	}
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	var cfg *guiMirrorConfig
 	cacheTTL := failureTTL
-	cacheResult := ctx.Err() == nil
 	if err == nil {
 		defer resp.Body.Close()
 		switch resp.StatusCode {
@@ -171,7 +194,7 @@ func (m *toolManager) loadGUIMirrorConfig(ctx context.Context) *guiMirrorConfig 
 			cacheTTL = guiMirrorSuccessTTL
 		}
 	}
-	if cacheResult {
+	if ctx.Err() == nil {
 		m.mirrorMu.Lock()
 		m.mirrorCache = cfg
 		m.mirrorCheckedAt = time.Now()
@@ -238,12 +261,15 @@ func isZIPFile(path string) bool {
 }
 
 func (m *toolManager) overrideDownloader() *toolDownloader {
-	return &toolDownloader{
-		client: newDownloadClientWithAllow(allowedOverrideMirrorURL),
-		cache:  m.download.cache,
-		allow:  allowedOverrideMirrorURL,
-		slots:  m.download.slots,
-	}
+	m.overrideOnce.Do(func() {
+		m.overrideDownload = &toolDownloader{
+			client: newDownloadClientWithAllow(allowedOverrideMirrorURL),
+			cache:  m.download.cache,
+			allow:  allowedOverrideMirrorURL,
+			slots:  m.download.slots,
+		}
+	})
+	return m.overrideDownload
 }
 
 // winget 1.9.x accepts --name for source list. The --source option belongs to
@@ -262,8 +288,16 @@ func (m *toolManager) storeUnavailableFor(agent string) bool {
 	return until.After(time.Now())
 }
 
-// The Store is one channel: a failure seen for one app also saves the other
-// from waiting through the same outage.
+// Cache only a missing client/source or a timed-out probe. A package failure
+// (including disk, permissions, registration and cancellation) is local.
+func (m *toolManager) recordStoreResult(agent, code string, success bool) {
+	if success {
+		m.clearStoreUnavailable(agent)
+	} else if code == "unavailable" || code == "source-unavailable" {
+		m.markStoreUnavailable(agent)
+	}
+}
+
 func (m *toolManager) markStoreUnavailable(string) {
 	until := time.Now().Add(storeUnavailableWindow)
 	for _, agent := range []string{"claude", "codex"} {

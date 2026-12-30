@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"time"
 )
 
 var (
@@ -31,6 +30,8 @@ var uiFS embed.FS
 // View is what the page renders. Only user-facing copy lives here: never
 // secrets, origins, paths or raw errors.
 type View struct {
+	retryWrite    *pendingWrite
+	ResumeID      string                 `json:"resumeId,omitempty"`
 	registration  *registrationChallenge // one local confirmation, never a renderer-supplied path
 	claudeImport  *claudeImport          // private, scoped to the current import prompt
 	ClaudeLaunch  string                 `json:"claudeLaunch,omitempty"`
@@ -63,6 +64,8 @@ type TierOption struct {
 }
 
 type AgentStatus struct {
+	payerKey       string
+	TestProof      string       `json:"testProof,omitempty"`
 	AccountLabel   string       `json:"accountLabel,omitempty"`
 	WorkspaceLabel string       `json:"workspaceLabel,omitempty"`
 	BalanceText    string       `json:"balanceText,omitempty"`
@@ -164,6 +167,7 @@ type App struct {
 	pickerWatch      *claudePickerWatch
 	failedSeal       string
 	statuses         []AgentStatus
+	chatApprovals    map[string]chatApproval
 	balance          *Balance
 	walletAgent      string
 	walletKey        string
@@ -416,10 +420,5 @@ func (a *App) HandleURL(raw string) {
 	a.ticket = ticket
 	a.retries = map[string]int{}
 	a.mu.Unlock()
-	go a.connect(agent, ticket)
-}
-
-func (a *App) refreshLoop() {
-	a.refreshStatus(true) // once on open; afterwards only the manual refresh icon
-	_ = time.Second
+	go a.connect(agent, ticket, webTicket)
 }

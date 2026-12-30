@@ -8,12 +8,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"jieshangai/client/core"
 )
 
 const fakeKey = "sk-FAKECLIENTKEY0123456789abcdef"
@@ -356,20 +359,31 @@ func TestPS1EngineMatchesCoreClaude(t *testing.T) {
 		t.Fatalf("%v %s", err, out)
 	}
 	r2 := t.TempDir()
-	t.Setenv("RELAY_HOME", r2)
-	if err := engineWrite("claude", origin, fakeKey); err != nil {
+	// Always compare PowerShell against the Go implementation, including
+	// on Windows where engineWrite would call the same script again.
+	if err := (core.Paths{Root: r2}).WriteClaude(core.ClaudeOpts{Origin: origin, Secret: fakeKey}); err != nil {
 		t.Fatal(err)
 	}
-	a, _ := os.ReadFile(filepath.Join(r1, ".claude", "settings.json"))
-	b, _ := os.ReadFile(filepath.Join(r2, ".claude", "settings.json"))
-	var ja, jb any
-	_ = json.Unmarshal(a, &ja)
-	_ = json.Unmarshal(b, &jb)
-	sa, _ := json.Marshal(ja)
-	sb, _ := json.Marshal(jb)
-	if string(sa) != string(sb) {
-		t.Fatalf("ps1 vs core differ:\n%s\n%s", a, b)
+	read := func(root string) map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(root, ".claude", "settings.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err = json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		env, ok := doc["env"].(map[string]any)
+		if !ok || env["ANTHROPIC_BASE_URL"] != origin || env["ANTHROPIC_AUTH_TOKEN"] != fakeKey {
+			t.Fatal("missing required Claude environment")
+		}
+		return doc
 	}
+	if !reflect.DeepEqual(read(r1), read(r2)) {
+		t.Fatal("PowerShell and core created different Claude settings")
+	}
+
 }
 
 func TestHelloCORS(t *testing.T) {

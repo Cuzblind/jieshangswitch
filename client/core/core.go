@@ -188,11 +188,12 @@ func (p Paths) WriteClaude(o ClaudeOpts) (result error) {
 	if err := m.backupOnce(path); err != nil {
 		return err
 	}
-	if err := m.writes.write(path, out, 0o600); err != nil {
+	// Recheck the bytes we merged without inheriting a public mode for credentials.
+	if err := m.writes.publish(path, out, 0o600, &cur, false); err != nil {
 		return err
 	}
 	m.claudeOrigin = origin
-	return m.recordWrite(path, out)
+	return m.recordUpdate(path, cur, out)
 }
 
 type CatalogModel struct {
@@ -389,7 +390,7 @@ func (p Paths) WriteCodex(o CodexOpts) (result error) {
 	if err := m.writes.config(path, cur, out, 0o600); err != nil {
 		return err
 	}
-	if err := m.recordCodexUpdate(path, cur, out); err != nil {
+	if err := m.recordUpdate(path, cur, []byte(out)); err != nil {
 		return err
 	}
 	if !o.SkipShellEnv {
@@ -416,7 +417,7 @@ func (p Paths) WriteCodex(o CodexOpts) (result error) {
 		if err := m.writes.config(rc, cur, rcOut, 0o644); err != nil {
 			return err
 		}
-		if err := m.recordCodexUpdate(rc, cur, rcOut); err != nil {
+		if err := m.recordUpdate(rc, cur, []byte(rcOut)); err != nil {
 			return err
 		}
 	}
@@ -540,7 +541,46 @@ func (p Paths) clearFiles(m *manifest, backups map[string]originalBackup, origin
 	return nil
 }
 
+// Legacy Windows Terminal scripts carried a second copy of the key. Match
+// the entire generated file, never remove a user's similarly named script.
+const legacyTerminalPath = ".jieshangai/launch/codex-terminal.cmd"
+
+func (p Paths) removeLegacyTerminal() error {
+	if err := checkContainedFile(p.Root, legacyTerminalPath); err != nil {
+		return err
+	}
+	path := filepath.Join(p.Root, legacyTerminalPath)
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if st.Size() > 512 {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	key, ok := strings.CutPrefix(string(raw), "@echo off\r\nset \"PATH=%~dp0..\\tools\\bin;%PATH%\"\r\nset \"JIESHANGAI_CODEX_KEY=")
+	if !ok {
+		return nil
+	}
+	key, ok = strings.CutSuffix(key, "\"\r\ncall \"%~dp0..\\tools\\bin\\codex.cmd\"\r\n")
+	if !ok || !reSecret.MatchString(key) {
+		return nil
+	}
+	return removeFile(path)
+}
+
 func (p Paths) clearSiteFiles(agent string) error {
+	if agent == "" || agent == "codex" {
+		if err := p.removeLegacyTerminal(); err != nil {
+			return err
+		}
+	}
 	for _, name := range siteFiles {
 		if !siteInScope(name, agent) {
 			continue

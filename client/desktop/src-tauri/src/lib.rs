@@ -60,6 +60,7 @@ async fn desktop_action(
     action: Action,
     agent: Option<String>,
     confirm: bool,
+    approval: Option<String>,
     prompt_id: Option<String>,
     name: Option<String>,
     content: Option<String>,
@@ -103,7 +104,7 @@ async fn desktop_action(
             .map_err(|_| "没能复制，请手动选中并复制。")?;
         return Ok(state);
     }
-    // The engine reads one JSON line of at most 64 KB, so keep prompt text well below it.
+    // The engine accepts 32 KiB per prompt and 256 KiB per encoded request.
     let (prompt_id, name, content) = (
         prompt_id.unwrap_or_default(),
         name.unwrap_or_default(),
@@ -126,6 +127,10 @@ async fn desktop_action(
     };
     if mcp.as_ref().is_some_and(policy::McpServer::too_large) {
         return Err("MCP 服务的内容过长".into());
+    }
+    let approval = approval.unwrap_or_default();
+    if approval.len() > 64 {
+        return Err("请重新确认本次操作".into());
     }
     let tier = tier.unwrap_or_default();
     if tier.len() > 32 {
@@ -159,6 +164,7 @@ async fn desktop_action(
             "action": action.name(),
             "agent": agent.unwrap_or_default(),
             "confirm": confirm,
+            "approval": approval,
             "promptId": prompt_id,
             "name": name,
             "content": content,

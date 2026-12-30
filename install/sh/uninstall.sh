@@ -596,16 +596,12 @@ main() {
          edit_codex "$path" validate || return 1
        fi ;;
   esac
-  for rel in .claude/settings.json .codex/config.toml; do
+  for rel in .claude/settings.json .codex/config.toml .bashrc .zshrc; do
     case "$edited" in *"|$rel|"*) ;; *) continue ;; esac
     case "$restores" in *"|$rel|"*) ;; *) continue ;; esac
     path="$root/$rel"
     [ -f "$path" ] || continue
-    if [ "$rel" = '.claude/settings.json' ]; then
-      valid_claude_json "$path" || save_recovery_copy "$path" || return 1
-    else
-      { validate_toml "$path" && edit_codex "$path" validate; } || save_recovery_copy "$path" || return 1
-    fi
+    save_recovery_copy "$path" || return 1
   done
 
   say '正在清掉本站写上的连接……'

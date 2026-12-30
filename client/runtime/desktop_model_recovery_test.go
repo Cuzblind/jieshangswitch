@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -71,6 +72,21 @@ func TestDesktopSealedCredentialPreservesLiveMenuAndOfflineAccess(t *testing.T) 
 	if err != nil || profile[guiKey] != sealed || installedClaudeDesktopModel(origin, fakeKey) != gui.DefaultModel {
 		t.Fatal("updating the menu replaced the seal or lost the selection")
 	}
+	if !desktopGUIEdited() {
+		t.Fatal("changing models erased the user's edit warning")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreDesktopGUI(); err != nil {
+		t.Fatal(err)
+	}
+	copies, err := filepath.Glob(filepath.Join(paths().Dir(), filepath.Base(path)+".recovery.*"))
+	if err != nil || len(copies) != 1 {
+		t.Fatalf("recovery copies: %v, %v", copies, err)
+	}
+	assertRuntimeFile(t, copies[0], string(raw))
 }
 
 func TestDesktopTierRejectionAndAmbiguousResultSurviveRestart(t *testing.T) {

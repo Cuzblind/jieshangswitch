@@ -184,13 +184,20 @@ func (m *toolManager) rgAdguardGUI(ctx context.Context, agent string) (guiReleas
 
 func (m *toolManager) installStore(ctx context.Context, agent string, progress func(string)) winInstallResult {
 	winget, err := exec.LookPath("winget.exe")
+	if err != nil && !errors.Is(err, exec.ErrNotFound) {
+		return winInstallResult{Code: "probe-failed", Err: err}
+	}
 	if err != nil {
 		return winInstallResult{Code: "unavailable", Err: err}
 	}
 	progress("正在检查微软商店安装通道……")
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	probe, probeErr := runToolCommand(probeCtx, winget, wingetStoreProbeArgs(), m.environment(), true)
+	timedOut := errors.Is(probeCtx.Err(), context.DeadlineExceeded)
 	cancel()
+	if probeErr != nil && !timedOut {
+		return winInstallResult{Output: probe, Code: "probe-failed", Err: probeErr}
+	}
 	if probeErr != nil || !strings.Contains(strings.ToLower(probe), "msstore") {
 		return winInstallResult{Output: probe, Code: "source-unavailable", Err: probeErr}
 	}
@@ -259,27 +266,24 @@ func (m *toolManager) latestGUIVersion(ctx context.Context, agent string) (strin
 	state := m.state(agent)
 	current := state.GUIVersion
 	channel := state.appxChannel()
-	var mirror string
-	overrideDL := m.overrideDownloader()
-	for _, fn := range []func(context.Context, string) (guiRelease, bool){
-		m.overrideGUIRelease,
-		m.fallbackOverrideGUIRelease,
-	} {
-		if r, ok := fn(ctx, agent); ok {
-			if version, err := overrideDL.remoteMSIXVersionFor(ctx, r.URL, agent, m.arch, channel); err == nil {
-				// A valid but stale mirror is not proof that the app is current.
-				if newerVersion(version, current) {
-					return version, nil
-				}
-				mirror = version
-				break
-			} else {
-				failures = append(failures, err)
-			}
-		}
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
+	channel.Version = current
+	var sources []string
+	if r, ok := m.overrideGUIRelease(ctx, agent); ok {
+		sources = append(sources, r.URL)
+	}
+	if r, ok := m.fallbackOverrideGUIRelease(ctx, agent); ok && (len(sources) == 0 || r.URL != sources[0]) {
+		sources = append(sources, r.URL)
+	}
+	mirror, err := m.overrideDownloader().firstRemoteMSIXVersion(ctx, sources, agent, m.arch, channel)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		failures = append(failures, err)
+	}
+	// A valid but stale mirror is not proof that the app is current.
+	if newerVersion(mirror, current) {
+		return mirror, nil
 	}
 	lookup := m.latestGUI
 	if channel.PackageName == "AnthropicPBC.Claude" {
@@ -413,18 +417,16 @@ func (m *toolManager) installGUIPlatform(ctx context.Context, agent string, upda
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if store.Err == nil && store.Code == "" {
+		success := store.Err == nil && store.Code == ""
+		m.recordStoreResult(agent, store.Code, success)
+		if success {
 			info, err := m.probeDesktop(ctx, agent, true)
 			if err != nil {
 				return err
 			}
 			if info.Path != "" {
-				m.clearStoreUnavailable(agent)
 				return nil
 			}
-		}
-		if store.Code == "unavailable" || store.Code == "source-unavailable" || store.Err != nil {
-			m.markStoreUnavailable(agent)
 		}
 		if store.Err != nil && store.Code == "" {
 			f := processFailure("install", "msstore", store.Output, store.Err)

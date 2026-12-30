@@ -187,7 +187,7 @@ func TestGatewayMutationsNeverRetryOrReplay(t *testing.T) {
 			defer gw.Close()
 			app, _ := testDesktopApp(t, gw)
 			app.env.Configured = func(string, string) (string, bool) { return fakeKey, true }
-			if _, err := app.claim("test-ticket"); err == nil {
+			if _, err := app.claim("test-ticket", webTicket); err == nil {
 				t.Fatal("claim succeeded")
 			}
 			if _, err := app.requestDesktopTier(fakeKey, "stable"); err == nil {

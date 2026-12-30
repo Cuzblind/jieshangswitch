@@ -15,6 +15,33 @@ use tokio::sync::oneshot;
 
 type Reply = oneshot::Sender<Result<Value, String>>;
 
+// Protect the transition between the last check and installer handoff.
+// Request admission checks this flag under the same pending-request lock.
+fn with_idle_helper(
+    pending: &Mutex<HashMap<String, Reply>>,
+    installing: &AtomicBool,
+    install: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    {
+        let pending = pending.lock().unwrap();
+        if !pending.is_empty() || installing.swap(true, Ordering::SeqCst) {
+            return Err("请等待当前操作完成，再更新接上AI。".into());
+        }
+    }
+    let result = install();
+    installing.store(false, Ordering::SeqCst);
+    result
+}
+
+fn encode_request(request: Value) -> Result<Vec<u8>, String> {
+    let mut frame = serde_json::to_vec(&request).map_err(|_| "请求无效")?;
+    if frame.len() > 256 * 1024 {
+        return Err("请求过大（上限 256 KiB），请缩减内容。".into());
+    }
+    frame.push(b'\n');
+    Ok(frame)
+}
+
 pub struct Engine {
     app: AppHandle,
     cache: Mutex<Value>,
@@ -23,6 +50,9 @@ pub struct Engine {
     pending: Mutex<HashMap<String, Reply>>,
     sequence: AtomicU64,
     revision: AtomicU64,
+    generation: Mutex<u64>,
+    exiting: AtomicBool,
+    installing: AtomicBool,
     alive: AtomicBool,
     ready: AtomicBool,
 }
@@ -39,6 +69,9 @@ impl Engine {
             pending: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),
             revision: AtomicU64::new(1),
+            generation: Mutex::new(0),
+            exiting: AtomicBool::new(false),
+            installing: AtomicBool::new(false),
             alive: AtomicBool::new(false),
             ready: AtomicBool::new(false),
         })
@@ -64,7 +97,18 @@ impl Engine {
     pub fn start(self: &Arc<Self>) {
         // The web page's presence hint only. Without the port (an old client or any
         // other program) deep links and every local feature still work.
-        let listener = bind_probe("127.0.0.1:47391");
+        if let Some(listener) = bind_probe("127.0.0.1:47391") {
+            self.start_probe(listener);
+        }
+        self.start_helper();
+    }
+
+    pub(crate) fn start_helper(self: &Arc<Self>) {
+        let generation = self.generation.lock().unwrap();
+        if self.exiting.load(Ordering::SeqCst) || self.alive.load(Ordering::SeqCst) {
+            return;
+        }
+        let current = *generation;
         let name = if cfg!(windows) {
             "jieshangai-engine.exe"
         } else {
@@ -115,9 +159,6 @@ impl Engine {
         *self.input.lock().unwrap() = child.stdin.take();
         *self.child.lock().unwrap() = Some(child);
         self.alive.store(true, Ordering::SeqCst);
-        if let Some(listener) = listener {
-            self.start_probe(listener);
-        }
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -135,6 +176,12 @@ impl Engine {
                     Ok(value) => value,
                     Err(_) => break,
                 };
+                // A late reply or EOF from a stopped helper must not invalidate
+                // its replacement after an installer failed to start.
+                let generation = engine.generation.lock().unwrap();
+                if *generation != current {
+                    return;
+                }
                 if let Some(state) = reply.get("state").filter(|s| s.is_object()) {
                     let mut state = state.clone();
                     state["revision"] = json!(engine.revision.fetch_add(1, Ordering::SeqCst));
@@ -146,14 +193,22 @@ impl Engine {
                 if let Some(id) = reply.get("id").and_then(Value::as_str) {
                     if let Some(sender) = engine.pending.lock().unwrap().remove(id) {
                         let error = reply.get("error").and_then(Value::as_str).unwrap_or("");
-                        let result = if error.is_empty() {
-                            Ok(engine.state())
-                        } else {
+                        let result = if !error.is_empty() {
                             Err(error.to_string())
+                        } else if let Some(detail) =
+                            reply.get("mcpDetail").filter(|d| d.is_object())
+                        {
+                            Ok(detail.clone())
+                        } else {
+                            Ok(engine.state())
                         };
                         let _ = sender.send(result);
                     }
                 }
+            }
+            let generation = engine.generation.lock().unwrap();
+            if *generation != current {
+                return;
             }
             engine.alive.store(false, Ordering::SeqCst);
             engine.fail("客户端服务已停止。请在菜单栏（Windows 在右下角托盘）选择「完全退出接上AI」，再重新打开；未完成的操作不会自动重试。");
@@ -164,7 +219,7 @@ impl Engine {
         let engine = Arc::clone(self);
         let _ = listener.set_nonblocking(true);
         std::thread::spawn(move || {
-            while engine.alive.load(Ordering::SeqCst) {
+            while !engine.exiting.load(Ordering::SeqCst) {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
@@ -192,9 +247,14 @@ impl Engine {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed).to_string();
         request["id"] = json!(id);
         let (sender, receiver) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id.clone(), sender);
-        let mut frame = serde_json::to_vec(&request).map_err(|_| "请求无效")?;
-        frame.push(b'\n');
+        let frame = encode_request(request)?;
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if self.installing.load(Ordering::SeqCst) || !self.alive.load(Ordering::SeqCst) {
+                return Err("客户端正在切换，请稍后重试。".into());
+            }
+            pending.insert(id.clone(), sender);
+        }
         let written = self
             .input
             .lock()
@@ -214,10 +274,36 @@ impl Engine {
         }
     }
 
+    // Reserve the final install step only. Assistant actions can still run
+    // during the download. Never cancel or replay an outstanding request.
+    pub(crate) fn install_when_idle(
+        &self,
+        install: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        with_idle_helper(&self.pending, &self.installing, install)
+    }
+
     pub fn stop(&self) {
+        self.exiting.store(true, Ordering::SeqCst);
+        self.stop_helper();
+    }
+
+    pub(crate) fn stop_helper(&self) {
+        let mut generation = self.generation.lock().unwrap();
+        *generation += 1;
         self.alive.store(false, Ordering::SeqCst);
-        self.input.lock().unwrap().take();
-        if let Some(mut child) = self.child.lock().unwrap().take() {
+        self.ready.store(false, Ordering::SeqCst);
+        // A blocked write must not keep quit waiting for the child to
+        // consume its pipe. The bounded shutdown below also releases it.
+        if let Ok(mut input) = self.input.try_lock() {
+            input.take();
+        }
+        for (_, reply) in self.pending.lock().unwrap().drain() {
+            let _ = reply.send(Err("客户端服务正在退出。".into()));
+        }
+        let child = self.child.lock().unwrap().take();
+        drop(generation);
+        if let Some(mut child) = child {
             // Let the helper cancel and reap its own installer process groups.
             for _ in 0..40 {
                 if matches!(child.try_wait(), Ok(Some(_))) {
@@ -277,6 +363,33 @@ fn probe_response(request: &str, origin: &str, ready: bool) -> (&'static str, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn install_waits_for_requests_and_releases_the_slot_on_failure() {
+        let busy = AtomicBool::new(false);
+        let pending = Mutex::new(HashMap::new());
+        let (tx, _rx) = oneshot::channel();
+        pending.lock().unwrap().insert("request".into(), tx);
+        assert!(with_idle_helper(&pending, &busy, || panic!("busy")).is_err());
+        assert!(!busy.load(Ordering::SeqCst));
+        assert!(pending.lock().unwrap().remove("request").is_some());
+        let result = with_idle_helper(&pending, &busy, || {
+            assert!(busy.load(Ordering::SeqCst));
+            assert!(with_idle_helper(&pending, &busy, || panic!("duplicate")).is_err());
+            Err("installer failed".into())
+        });
+        assert_eq!(result.unwrap_err(), "installer failed");
+        assert!(!busy.load(Ordering::SeqCst));
+        assert!(with_idle_helper(&pending, &busy, || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn request_limit_counts_json_escaping_before_registration() {
+        let at_limit = json!("x".repeat(256 * 1024 - 2));
+        let frame = encode_request(at_limit).unwrap();
+        assert_eq!(frame.len(), 256 * 1024 + 1);
+        assert_eq!(frame.last(), Some(&b'\n'));
+        assert!(encode_request(json!("\n".repeat(128 * 1024))).is_err());
+    }
     #[test]
     fn occupied_probe_port_is_not_fatal() {
         let held = TcpListener::bind("127.0.0.1:0").unwrap();

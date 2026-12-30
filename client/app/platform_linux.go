@@ -11,8 +11,6 @@ import (
 
 // Linux is the dev / e2e host: deep links arrive in argv, UI opens in a browser.
 
-func osLabel() string { return "Linux" }
-
 func platformPrepare() {}
 
 func platformRun(app *App, uiURL string) {
